@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+repository = "https://github.com/oleary-labs/verified-tee-order-book"
+
+[workspace.dependencies]
+detrand = { path = "crates/detrand" }
+workload = { path = "crates/workload" }
+replay = { path = "crates/replay" }
+stagetrace = { path = "crates/stagetrace" }
+loadgen = { path = "crates/loadgen" }
+faults = { path = "crates/faults" }
+
+borsh = { version = "1.8", features = ["derive"] }
+sha2 = "0.11"
+hdrhistogram = { version = "7.5", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
+criterion = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+debug = 1

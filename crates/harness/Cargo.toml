@@ -1,0 +1,22 @@
+[package]
+name = "harness"
+description = "vtob: command-line front end for the chunk 0 harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vtob"
+path = "src/main.rs"
+
+[dependencies]
+workload.workspace = true
+replay.workspace = true
+stagetrace.workspace = true
+loadgen.workspace = true
+faults.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

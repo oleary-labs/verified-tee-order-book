@@ -498,8 +498,17 @@ Each boot creates a new output key, which settlement must learn about. With on-c
 Use one Cargo workspace. The deterministic crates have no I/O dependencies, so they can be tested, fuzzed and later run in a zkVM unchanged.
 
 ```
-verified-book/
+verified-tee-order-book/
   crates/
+    # Test and measurement harness (implementation plan, chunk 0)
+    detrand/      # deterministic PRNG, integer-only distributions
+    workload/     # seeded workload generator + canonical workload log
+    replay/       # replay runner, per-height digests, first-divergence diff
+    stagetrace/   # per-stage timestamps, latency histograms
+    loadgen/      # open-loop load generator
+    faults/       # deterministic fault injection
+    harness/      # `vtob` CLI
+    # System
     types/        # wire formats, canonical encoding, hashing (no I/O)
     book/         # matching core (no I/O, no_std-friendly)
     state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, change sets
@@ -510,10 +519,12 @@ verified-book/
     td-node/      # TD binary: stream in, apply, sign, snapshot, serve sessions
     attest/       # configfs-tsm quote generation, REPORTDATA binding
     kms/          # dcap-qvl verification, policy, epoch-key release
-    client/       # order signing + encryption SDK, load generator
+    client/       # order signing + encryption SDK
     feed/         # market-data relay: fan-out, history, gap fill (untrusted)
   image/          # reproducible TD guest image build + expected measurements
   tests/          # replay equivalence, cross-replica, property tests
+  fuzz/           # cargo-fuzz targets
+  bench/results/  # recorded measurements, per chunk
 ```
 
 **Key dependencies**

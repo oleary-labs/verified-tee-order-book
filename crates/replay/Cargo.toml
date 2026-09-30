@@ -1,0 +1,18 @@
+[package]
+name = "replay"
+description = "Replay runner: feed an input log through a stage, record per-height digests, find the first divergence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+workload.workspace = true
+borsh.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+
+[lints]
+workspace = true

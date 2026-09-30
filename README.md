@@ -1,0 +1,67 @@
+# Verified TEE Order Book
+
+A private, verifiable limit order book: matching runs deterministically inside Intel TDX trust domains, over encrypted orders sequenced by a BFT sequencer.
+
+- [Design](verified-tee-order-book-design.md)
+- [Implementation plan](verified-tee-order-book-implementation-plan.md)
+- [Benchmark results](bench/results/)
+
+## Status
+
+Chunk 0 (test and measurement harness) is in place. No order-book code exists yet.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/detrand` | Deterministic PRNG and integer-only distributions, identical on every platform |
+| `crates/workload` | Seeded workload generator (10 profiles) and the canonical workload log format |
+| `crates/replay` | Replay runner: per-height input and output digests, first-divergence diffing |
+| `crates/stagetrace` | Per-stage timestamps and stage-to-stage latency histograms |
+| `crates/loadgen` | Open-loop load generator that doesn't suffer from coordinated omission |
+| `crates/faults` | Deterministic fault injection: crash points, faulty readers and writers |
+| `crates/harness` | The `vtob` command-line tool |
+| `fuzz/` | `cargo-fuzz` targets (nightly) |
+| `scripts/bench-compare.py` | Benchmark regression check used by CI |
+
+## Build and test
+
+```sh
+cargo test --workspace --release   # all tests and chunk 0 gates
+cargo bench --workspace            # microbenchmarks
+cd fuzz && cargo +nightly fuzz run workload_log
+```
+
+The full 10-minute load-generator rate gate:
+
+```sh
+LOADGEN_GATE_SECS=600 cargo test --release -p loadgen --test gates reproduces_target_rate -- --nocapture
+```
+
+## Using the harness
+
+```sh
+cargo build --release
+V=target/release/vtob
+
+$V gen --profile market-maker --seed 1 --duration-secs 60 --rate 10000 -o mm.wlog
+$V info mm.wlog
+
+# Replay in two processes and compare per-height digests.
+$V replay mm.wlog -o a.trace
+$V replay mm.wlog -o b.trace
+$V diff a.trace b.trace
+
+# Corruption drill: flip one bit and find the first affected height.
+$V flip mm.wlog --bit 800000 -o bad.wlog
+$V replay bad.wlog -o c.trace; $V diff a.trace c.trace
+
+# Open-loop load: constant rate, or a workload's own arrival times.
+$V loadgen --rate 50000 --duration-secs 10
+$V loadgen --log mm.wlog --target mock --service-us 20 --stall-at-ms 5000 --stall-ms 1000
+
+# Kill test: abort the process on the 3rd write to the log.
+VTOB_FAULTS="mode=abort;log.write:nth=3:crash" $V gen -o crash.wlog
+```
+
+Profiles: `market-maker`, `taker`, `mixed`, `burst`, `single-level`, `deep-levels`, `cancel-all-storm`, `whale`, `max-blocks`, `adversarial`.

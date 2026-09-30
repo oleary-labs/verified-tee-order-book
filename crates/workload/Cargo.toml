@@ -1,0 +1,23 @@
+[package]
+name = "workload"
+description = "Seeded, versioned workload generator and canonical workload log format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+detrand.workspace = true
+borsh.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "generate"
+harness = false
+
+[lints]
+workspace = true

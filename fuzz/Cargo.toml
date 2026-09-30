@@ -1,0 +1,35 @@
+[package]
+name = "vtob-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+workload = { path = "../crates/workload" }
+replay = { path = "../crates/replay" }
+faults = { path = "../crates/faults" }
+
+[[bin]]
+name = "workload_log"
+path = "fuzz_targets/workload_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trace"
+path = "fuzz_targets/trace.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fault_plan"
+path = "fuzz_targets/fault_plan.rs"
+test = false
+doc = false
+bench = false

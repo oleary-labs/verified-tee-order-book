@@ -1,0 +1,13 @@
+[package]
+name = "faults"
+description = "Deterministic fault injection: crash points and faulty I/O wrappers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+detrand.workspace = true
+
+[lints]
+workspace = true

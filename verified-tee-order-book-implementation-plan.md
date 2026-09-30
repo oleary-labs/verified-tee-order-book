@@ -102,6 +102,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Build the tools that every later chunk uses to measure and break the system.
 
+**Status.** Built. Gates pass locally; the cross-machine determinism gate is confirmed once CI runs on Linux x86_64. Results are in [`bench/results/chunk0`](bench/results/chunk0/results.md). The workload log holds abstract order intents (place, cancel, cancel-all, plus a fault marker) rather than wire types, which don't exist until chunk 1. An adapter in chunks 1 and 5 turns intents into signed, encrypted envelopes and realizes each fault.
+
 **Build**
 
 - **Workload generator.** Seeded and versioned; it emits canonical input logs. Profiles:
