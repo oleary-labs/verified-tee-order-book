@@ -1,0 +1,332 @@
+# Verified TEE Order Book — Design & PoC Bootstrap
+
+Sep 30, 2026 · Paul O'Leary
+
+## Summary
+
+We are building a private, verifiable limit order book. Matching runs inside Intel TDX trust domains (TDs) on GCP. Ordering happens outside the TD, over encrypted orders, by a BFT sequencer that emits Malachite-shaped blocks. Every TD replica consumes the same finalized, sequenced input and deterministically produces the same fills and state commitments.
+
+The PoC starts with a validator set of one. The TD code verifies commit certificates from day one, so moving to a real Malachite validator set changes operators, not TD code.
+
+**Goals for the PoC**
+
+- Deterministic matching: the same input log always yields byte-identical fills and state roots, across replicas and restarts.
+- Order privacy: order contents are visible only inside attested TDs, never to the sequencer or host.
+- Verifiable outputs: each batch produces a state commitment signed by a TD key that is bound to a TDX quote.
+- Consensus-ready inputs: the TD accepts only blocks carrying a valid commit certificate from a pinned validator set.
+- Realistic latency numbers: end-to-end order-to-ack on GCP TDX, not just matcher microbenchmarks.
+
+**Non-goals for the PoC**
+
+- A production multi-validator deployment (the interfaces must support it; operating it comes later).
+- Settlement contracts beyond a minimal verifier stub.
+- Perps-specific risk: margin, funding and liquidations are designed for but not implemented.
+- ZK proofs of batches (the replayable log keeps this path open).
+- Censorship resistance beyond noting where forced inclusion plugs in.
+
+## Architecture
+
+Ordering, execution and authorization are separate roles. Validators order ciphertexts they cannot read; TDs decrypt and match; attestors decide which code gets keys. Validators and attestors may be run by the same operators, but the roles stay logically distinct.
+
+```mermaid
+flowchart LR
+  C[Clients<br/>sign, then encrypt orders] -->|Envelopes| S[Sequencer / validators<br/>order ciphertexts, finalize blocks]
+  O[Oracles and deposit attestors] -->|Signed inputs| S
+  S -->|FinalizedBlock + commit cert| T1[TD replica A<br/>verify, decrypt, match]
+  S -->|FinalizedBlock + commit cert| T2[TD replica B<br/>verify, decrypt, match]
+  K[Attestors / KMS<br/>approve measurements, release epoch keys] -->|Epoch key after quote check| T1
+  K -->|Epoch key after quote check| T2
+  T1 -->|Signed BlockCommitment| X[Settlement / verifiers]
+  T2 -->|Signed BlockCommitment| X
+  T1 -->|Per-order results over RA-TLS| C
+```
+
+**Data flow for one order**
+
+1. The client signs the order, encrypts it to the current epoch key, and submits the envelope.
+2. The sequencer includes the envelope in a block and finalizes it with a commit certificate.
+3. Every TD replica verifies the certificate, decrypts, validates and matches, in block order.
+4. Each replica emits the same signed `BlockCommitment`. The owning client receives its fill or rejection privately.
+5. Settlement consumes periodic checkpoints signed by an attested TD key.
+
+## Trust and threat model
+
+The system is correct if a TD runs approved code on genuine TDX hardware and more than two-thirds of validator voting power is honest. Encryption provides privacy only; authenticity always comes from signatures.
+
+| Party | Trusted for | Can still do | Mitigation |
+| --- | --- | --- | --- |
+| Client | Signing its own orders | Spam, replay its own orders | Nonces inside the signed payload; envelope fee or rate limit |
+| Sequencer / validators | Liveness; ordering with >2/3 honest | Censor, order by metadata (IP, timing, size), halt if >1/3 offline | Fixed-size ciphertexts, proposer rotation, forced inclusion (later) |
+| Single proposer | Nothing beyond its round | Pick and order txs within its block | Rotation; inclusion lists (later) |
+| Host / cloud (GCP) | Nothing | Drop or delay I/O, read disk and network, restart TDs | TLS terminated in the TD, encrypted log and snapshots, attestation on every restart |
+| TD code | Correct matching | Bugs are replicated to every replica | Deterministic tests, replay equivalence, review before measurement approval |
+| Intel (TDX, DCAP) | Hardware isolation, quote signing | TCB revocations invalidate quotes | Policy on TCB status; operational plan for TCB recovery |
+| Attestors / KMS | Code approval, key release | Release keys to the wrong measurement if compromised | Threshold key release; measurements pinned in policy |
+| Oracles | Price inputs (perps, later) | Push bad prices | Signed inputs via the sequenced log; multiple sources |
+
+The design goal is that no single party above can forge an order, reorder finalized input, read order contents, or make replicas diverge.
+
+## Wire formats
+
+There are three layers: a signed order, an encrypted envelope around it, and a block of envelopes finalized by consensus. Orders are sign-then-encrypt, so the sequencer can neither read nor alter them. Serialization is a canonical binary encoding with no maps or floats (borsh or bincode with fixed-int encoding; pick one and freeze it).
+
+**1. Signed order (plaintext, only ever seen inside a TD)**
+
+```rust
+struct Order {
+    account: AccountId,     // registered pubkey hash
+    market: MarketId,
+    side: Side,             // Bid | Ask
+    kind: OrderKind,        // Limit | Market | Ioc | PostOnly | Cancel{id} | CancelAll
+    price_ticks: u64,       // integer ticks; ignored for Market
+    qty_lots: u64,          // integer lots
+    client_id: u64,
+    nonce: u64,             // strictly increasing per account
+    expiry_ns: u64,         // compared against block time, never the TD clock
+    key_epoch: u32,         // TD encryption epoch this was encrypted to
+}
+struct SignedOrder { order: Order, sig: Ed25519Sig }
+```
+
+The signature covers the canonical encoding of `Order` plus a domain separator naming the chain ID and market. That binding stops cross-market and cross-deployment replay.
+
+**2. Encrypted envelope (what the sequencer sees)**
+
+```rust
+struct Envelope {
+    key_epoch: u32,
+    enc: [u8; 32],             // HPKE encapsulated key
+    ciphertext: [u8; N],       // padded to a fixed size class
+    anti_spam: AntiSpam,       // open question: fee proof, rate token or account sig
+}
+```
+
+Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305). Ciphertexts are padded to fixed size classes so size does not leak order type.
+
+**3. Malachite-shaped block (the TD's only input)**
+
+```rust
+struct Block {
+    height: u64,
+    prev_hash: [u8; 32],
+    time_ns: u64,              // BFT time; the only clock the book sees
+    validator_set_hash: [u8; 32],
+    txs: Vec<Tx>,              // Envelope | OracleUpdate | Deposit | ValidatorSetChange
+}
+struct CommitCertificate {
+    height: u64,
+    round: u32,
+    block_hash: [u8; 32],
+    sigs: Vec<(ValidatorIndex, Ed25519Sig)>,  // >2/3 voting power
+}
+struct FinalizedBlock { block: Block, cert: CommitCertificate }
+```
+
+The exact field layout should follow Malachite's own certificate types where practical, so the TD can reuse its verification code. Treat the structs above as the contract, and adapt names when wiring Malachite in.
+
+## Sequencer
+
+The sequencer orders opaque envelopes and finalizes blocks; it never decrypts, validates order contents, or executes. For the PoC it is a single process acting as a validator set of one, emitting the same `FinalizedBlock` type a Malachite network would.
+
+**PoC behavior**
+
+1. Accept envelopes over an ingress API and run stateless checks only: size class, known `key_epoch`, anti-spam field.
+2. Cut a block on a fixed interval or size cap, whichever comes first.
+3. Assign `height`, `prev_hash` and `time_ns` (monotonic, never behind the previous block).
+4. Sign a `CommitCertificate` with its single validator key.
+5. Append the finalized block to a durable log and stream it to every TD replica.
+
+**Path to Malachite**
+
+- Replace the single signer with a Malachite validator set. The block and certificate types stay the same.
+- BFT time replaces the single sequencer clock.
+- Validator-set changes become `ValidatorSetChange` txs, finalized by the outgoing set.
+- The durable log becomes the validators' block store, which doubles as the data-availability and replay source.
+
+**Rules that hold in both modes**
+
+- The TD consumes finalized blocks only. There are no proposals, no soft state, and no rollback path.
+- Every input that can affect the book arrives through blocks: orders, oracle updates, deposits, validator-set changes.
+- An optional pre-confirmation (the proposer's signed receipt) may give clients a fast ack; a fill is final only at block finality.
+
+## TD runtime
+
+The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs)`. It is a pure function of its inputs. Everything that is not pure (network, disk, clocks, randomness) stays outside it.
+
+**Per-block pipeline**
+
+1. **Verify finality.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current validator set's voting power over `block_hash`. On failure, reject the block and stop; never skip it.
+2. **Apply set changes.** Apply `ValidatorSetChange` txs only after the block that carries them is verified under the old set.
+3. **Process txs in order.** For each tx in block order:
+    1. Envelope: HPKE-decrypt with the epoch key, decode, verify the account signature, then check nonce, expiry against `block.time_ns`, market and epoch.
+    2. OracleUpdate: verify against pinned oracle keys.
+    3. Deposit: verify the attestor-quorum signature or an inclusion proof against settlement-chain state.
+4. **Match.** Pass valid orders to the matching core in block order.
+5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
+
+**Deterministic rejections**
+
+Every failure is a recorded outcome, never a silent skip. Replicas must agree on what happened at every position in the log.
+
+| Reason | Code | Visible to |
+| --- | --- | --- |
+| Decryption failed | `DECRYPT` | Public (the sender is unknown) |
+| Bad signature | `SIG` | Public |
+| Replayed or stale nonce | `NONCE` | Account |
+| Expired against block time | `EXPIRED` | Account |
+| Unknown market or wrong epoch | `CONTEXT` | Account |
+| Insufficient balance or margin | `FUNDS` | Account |
+| Book rule (post-only would cross, etc.) | `BOOK` | Account |
+
+**Determinism rules**
+
+- No wall-clock reads, no randomness, no `HashMap` iteration order, no floats, no threads inside `apply`.
+- The only time source is `block.time_ns`.
+- Panics are bugs. Arithmetic uses checked or saturating operations with defined outcomes.
+
+## Matching core
+
+We write a small, single-writer, price-time-priority book rather than adopting a lock-free concurrent crate. Concurrency lives around the book (ingress, crypto, sharding across markets), never inside one. That is what makes replay exact.
+
+**Data structures**
+
+- Per side: `BTreeMap<PriceTicks, Level>`, which has deterministic ordering.
+- Per level: a FIFO of resting orders, as an index-linked list over a slab arena (O(1) cancel by handle).
+- An order index keyed by `(account, client_id)` using a `BTreeMap` or a deterministic hasher, never the default `RandomState`.
+
+**Order types in the PoC:** Limit (GTC), Market, IOC, PostOnly, Cancel and CancelAll. Self-trade prevention defaults to cancel-taker. FOK, iceberg, stops and reduce-only come later.
+
+**Arithmetic:** prices in integer ticks, quantities in integer lots, notional as `u128`. Fees are basis points with explicit rounding in the maker's favor. All of it is documented, because rounding is consensus-critical.
+
+**References to borrow from, not depend on:**
+
+- [orderbook-rs](https://github.com/joaquinbejar/OrderBook-rs): order-type semantics, STP and fee handling. Its lock-free core is the wrong fit for deterministic replay.
+- [maslowalex/order_book](https://github.com/maslowalex/order_book): the single-threaded, replay-deterministic shape we want.
+- [heykav/matching-engine](https://github.com/heykav/matching-engine): a performance reference for the one-owner-per-book, sharded-worker pattern.
+- Phoenix (Ellipsis Labs) and OpenBook v2: deterministic, integer-only on-chain Rust CLOBs. They are coupled to Solana, but are good models for rounding and lot/tick design.
+
+## Outputs and state commitments
+
+Each block produces a chained, TD-signed commitment. Any replica, auditor or settlement contract can check it against the finalized input.
+
+```rust
+struct BlockCommitment {
+    height: u64,
+    block_hash: [u8; 32],        // binds the exact finalized input
+    prev_commitment: [u8; 32],
+    outcomes_root: [u8; 32],     // Merkle root of fills + rejections, in order
+    state_root: [u8; 32],        // Merkle root of books, balances, nonces
+    code_measurement: [u8; 48],  // MRTD/RTMR digest this TD attested to
+}
+struct SignedCommitment { c: BlockCommitment, sig: Ed25519Sig } // TD output key
+```
+
+- **Replica agreement.** Honest replicas produce identical `BlockCommitment` bytes. Any difference is a bug or a compromise, and is detectable by comparing hashes.
+- **Settlement.** A settlement contract accepts a checkpoint signed by a TD output key registered via attestation (the Flashtestations/Automata pattern), or by an attestor quorum (Ondo's model). The PoC ships a Rust verifier stub; the contract comes later.
+- **Checkpoints.** Settlement need not act on every block. Post a commitment every N blocks, with net balance deltas since the last checkpoint.
+- **Privacy.** Public outputs are commitments, plus whatever the settlement layer needs (net transfers). Per-order outcomes go only to the owning account, over its session.
+
+## Attestation and key management
+
+A TD proves what it is running before it gets any secret. Keys are released per epoch, by policy, and never to an unapproved measurement.
+
+**Keys a TD holds**
+
+| Key | Generated | Purpose | Bound to quote? |
+| --- | --- | --- | --- |
+| Output signing key | Inside the TD at boot | Signs `BlockCommitment`s | Yes, its hash is in REPORTDATA |
+| TLS key | Inside the TD at boot | RA-TLS for client sessions | Yes, hashed with the output key |
+| Epoch decryption key | Released by the KMS after attestation | HPKE decryption of envelopes | No; released only to attested TDs |
+
+**Boot and key-release flow**
+
+1. The TD generates its output and TLS keys, then requests a quote with `REPORTDATA = SHA-512(output_pk || tls_pk || nonce)`, via configfs-tsm (`/sys/kernel/config/tsm/report`).
+2. The KMS verifies the quote with [dcap-qvl](https://docs.rs/crate/dcap-qvl/latest), then applies policy:
+    1. MRTD and RTMR0–3 match an approved measurement set.
+    2. The TD DEBUG attribute is off.
+    3. TCB status and advisories are within the allowed set.
+    4. REPORTDATA matches the presented keys.
+3. On success, the KMS releases the current epoch key, encrypted to the TD, and registers `output_pk` as a valid signer for that measurement.
+
+**PoC versus later**
+
+- PoC: a single KMS process with a static policy file.
+- Later: an attestor quorum with threshold key generation and release. Approving a new measurement is a quorum-signed policy update.
+
+**Platform notes (GCP)**
+
+- Use GCP confidential VMs with Intel TDX (C3 family); confirm zone availability before provisioning.
+- Measurements must be reproducible. Build the guest image deterministically and publish expected MRTD and RTMR values with each release.
+- Fetch collateral over verified TLS from a PCCS or Intel PCS, and treat collateral freshness as part of policy.
+
+## Replicas, replay and recovery
+
+The finalized block log is the source of truth. Any TD holding the epoch keys can rebuild state from genesis or from a snapshot.
+
+- **Replicas.** Run two or more TDs, ideally in different zones, all consuming the same block stream. One is designated to serve client sessions; the others verify. Commitments are compared per block.
+- **Snapshots.** Every N blocks, a TD writes an encrypted snapshot (state plus the `BlockCommitment` it matches) to untrusted storage. A restarting TD loads the snapshot, checks its `state_root` against the signed commitment, and replays from there.
+- **Divergence.** If replica commitments differ at some height, halt output signing and alert. Replaying from the last agreed snapshot on a fresh TD identifies the faulty replica.
+- **Upgrades.** A new code measurement gets its own output key and epoch-key release. The switchover is a height announced in advance through a finalized block, so every replica flips at the same point.
+- **Auditing.** Auditors holding a key epoch can replay the log offline. Later, the same replay can run in a zkVM to produce proofs per batch.
+
+## Repo layout
+
+Use one Cargo workspace. The deterministic crates have no I/O dependencies, so they can be tested, fuzzed and later run in a zkVM unchanged.
+
+```
+verified-book/
+  crates/
+    types/        # wire formats, canonical encoding, hashing (no I/O)
+    book/         # matching core (no I/O, no_std-friendly)
+    state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, roots
+    lightclient/  # commit-certificate + validator-set verification
+    crypto/       # HPKE envelope, signatures, domain separation
+    sequencer/    # single-validator block producer (PoC), ingress API
+    td-node/      # TD binary: stream in, apply, sign, snapshot, serve sessions
+    attest/       # configfs-tsm quote generation, REPORTDATA binding
+    kms/          # dcap-qvl verification, policy, epoch-key release
+    client/       # order signing + encryption SDK, load generator
+  image/          # reproducible TD guest image build + expected measurements
+  tests/          # replay equivalence, cross-replica, property tests
+```
+
+**Key dependencies**
+
+| Need | Crate | Notes |
+| --- | --- | --- |
+| Encoding | `borsh` or `bincode` | Pick one, freeze the format, never use serde_json on the hot path |
+| Hashing | `sha2`, `blake3` | SHA-2 where hardware or quotes require it |
+| Signatures | `ed25519-dalek` | Batch verification for certificates |
+| Envelope encryption | `hpke` | X25519 + ChaCha20-Poly1305 |
+| Quote verification | `dcap-qvl` | Pure Rust, SGX and TDX |
+| Consensus (later) | Malachite | Reuse its certificate verification in `lightclient` |
+| Async I/O (outside `state`) | `tokio` | Never inside `apply` |
+| Property tests | `proptest` | Replay and invariant tests |
+
+## Milestones and acceptance tests
+
+Build outside the TEE first, behind traits for quote generation and key release, then move onto TDX. Each milestone has a test that must pass before the next one starts.
+
+1. **M1: Deterministic core.** Build `types`, `book` and `state`, plus a mock light client.
+    - Acceptance: replaying the same 1M-order log twice, and in two processes, yields identical `state_root` at every height. Property tests hold: no crossed book, conserved balances, monotonic nonces.
+2. **M2: Crypto and inputs.** Add HPKE envelopes, order signatures, deterministic rejections, and a single-validator sequencer emitting `FinalizedBlock`s.
+    - Acceptance: tampered, replayed, expired and undecryptable inputs each produce the expected recorded rejection. A block with a bad certificate halts processing.
+3. **M3: Commitments and replicas.** Add signed `BlockCommitment`s, snapshots, and two replicas plus a divergence checker.
+    - Acceptance: killing a replica and restoring from a snapshot reaches the same commitments. Injected nondeterminism is caught at the first divergent height.
+4. **M4: TDX on GCP.** Build a reproducible guest image, configfs-tsm quotes, a dcap-qvl KMS with policy, and epoch-key release.
+    - Acceptance: a TD with a modified binary, or with DEBUG on, is refused a key. Published expected measurements match the running TD's quote.
+5. **M5: Latency and load.** Run the client SDK and load generator end to end.
+    - Acceptance: report p50, p99 and p99.9 for order-to-ack and order-to-final, and throughput, on GCP TDX against a non-TDX baseline. There is no fixed target yet; the goal is real numbers.
+6. **M6: Malachite.** Replace the single validator with a small Malachite validator set.
+    - Acceptance: no changes to `state` or `book`. Validator-set rotation is verified by the TD.
+
+## Open questions
+
+- [ ] Anti-spam envelope: account signature (simple, leaks identity to validators), fee proof, or anonymous rate-limit tokens?
+- [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
+- [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
+- [ ] Canonical encoding: borsh or bincode?
+- [ ] TD guest image: build our own reproducible image, or start on dstack and replace it later?
+- [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.
+- [ ] TCB recovery playbook: what happens to live TDs when Intel downgrades a platform's TCB status.
+- [ ] Where Signet fits: threshold key release for epoch keys as the first integration point.
