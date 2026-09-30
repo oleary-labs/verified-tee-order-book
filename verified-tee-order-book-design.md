@@ -91,10 +91,12 @@ struct Order {
     expiry_ns: u64,         // compared against block time, never the TD clock
     key_epoch: u32,         // TD encryption epoch this was encrypted to
 }
-struct SignedOrder { order: Order, sig: Ed25519Sig }
+struct SignedOrder { order: Order, pubkey: Ed25519Pk, sig: Ed25519Sig }
 ```
 
 The signature covers the canonical encoding of `Order` plus a domain separator naming the chain ID and market. That binding stops cross-market and cross-deployment replay.
+
+`SignedOrder` carries the signing public key, so the signature can be checked without reading state (see Pre-validation). `apply` then checks that `pubkey` is the account's currently registered key.
 
 > **Review:** Strictly increasing nonces force clients to submit one order at a time. The proposer can't read orders, but it can still put nonce 6 ahead of nonce 5 within a block, and then 5 fails with `NONCE`. That hurts market makers. Consider a nonce window or bitmap (for example, accept any unused nonce within `[high − W, high + W]`).
 
@@ -174,17 +176,28 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 1. **Verify finality.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current validator set's voting power over `block_hash`. On failure, reject the block and stop; never skip it.
 2. **Apply set changes.** Apply `ValidatorSetChange` txs only after the block that carries them is verified under the old set.
-3. **Process txs in order.** For each tx in block order:
-    1. Envelope: HPKE-decrypt with the epoch key, decode, verify the account signature, then check nonce, expiry against `block.time_ns`, market and epoch.
+3. **Pre-validate (parallel).** Run the stateless checks for every tx in the block, spread across cores (see Pre-validation below):
+    1. Envelope: HPKE-decrypt with the epoch key, decode, and verify the signature against the carried `pubkey`.
     2. OracleUpdate: verify against pinned oracle keys.
-    3. Deposit: verify the attestor-quorum signature or an inclusion proof against settlement-chain state.
-4. **Match.** Pass valid orders to the matching core in block order.
+    3. Deposit: verify the attestor-quorum signature. (An inclusion proof against settlement-chain state would need light-client state, so it would move to `apply`.)
+4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: registered key, nonce, expiry against `block.time_ns`, market and epoch, and balance. Then pass valid orders to the matching core.
 5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
 
 > **Review:**
 > - **Don't halt on an invalid block.** "Reject the block and stop" lets the host halt the TD for good by feeding it garbage. Discard invalid blocks and keep waiting for a valid one at height h. Halt only on two valid certificates for the same height, which proves equivocation.
 > - **Set-change activation.** Specify when a `ValidatorSetChange` takes effect (h+1 or h+2, matching Malachite). Snapshots must include the current validator set.
 > - **Deposits.** Deposit inclusion proofs against settlement-chain state require a settlement-chain light client inside the TD. The attestor-quorum path is much simpler for the PoC.
+
+**Pre-validation**
+
+Crypto, not matching, bounds throughput. Each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
+
+- **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
+- **Key context is fixed per block.** Changes to epoch keys, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
+- **Indexed results.** The stage produces one result per tx position: a decoded, verified payload, or a `DECRYPT` or `SIG` rejection. `apply` consumes the results strictly in block order. Thread count and scheduling therefore cannot affect outputs: `apply(state, block, prevalidate(block))` is still a pure function of the state and the block.
+- **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`.
+- **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order.
+- **Scaling.** Pre-validation scales with cores, and `apply` remains single-threaded per market shard. The system's throughput ceiling is roughly the lower of (pre-validation throughput per core × pre-validation cores) and serial `apply` throughput. Every replica pays the full pre-validation cost, so the ceiling applies to the whole system.
 
 **Deterministic rejections**
 
@@ -205,7 +218,7 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 
 **Determinism rules**
 
-- No wall-clock reads, no randomness, no `HashMap` iteration order, no floats, no threads inside `apply`.
+- No wall-clock reads, no randomness, no `HashMap` iteration order, no floats, no threads inside `apply`. Parallelism lives in pre-validation and Merkle hashing, both of which hand results to `apply` or take results from it in a fixed order.
 - The only time source is `block.time_ns`.
 - Panics are bugs. Arithmetic uses checked or saturating operations with defined outcomes.
 
