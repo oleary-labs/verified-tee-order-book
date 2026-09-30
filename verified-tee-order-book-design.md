@@ -14,7 +14,8 @@ The PoC starts with a validator set of one. The TD code verifies commit certific
 - Order privacy: order contents are visible only inside attested TDs, never to the sequencer or host.
 - Verifiable outputs: each batch produces a state commitment signed by a TD key that is bound to a TDX quote.
 - Consensus-ready inputs: the TD accepts only blocks carrying a valid commit certificate from a pinned validator set.
-- Realistic latency numbers: end-to-end order-to-ack on GCP TDX, not just matcher microbenchmarks.
+- Latency before throughput: order-to-final latency (p50 and p99, including cancels) is the headline metric, measured end to end on GCP TDX. Throughput must comfortably exceed expected load, but is not maximized at latency's expense.
+- Compact transactions: every byte of an envelope is paid for in block size, bandwidth and propagation time, so the wire format is as tight as the trust model allows.
 
 **Non-goals for the PoC**
 
@@ -79,44 +80,96 @@ There are three layers: a signed order, an encrypted envelope around it, and a b
 **1. Signed order (plaintext, only ever seen inside a TD)**
 
 ```rust
-struct Order {
-    account: AccountId,     // registered pubkey hash
-    market: MarketId,
-    side: Side,             // Bid | Ask
-    kind: OrderKind,        // Limit | Market | Ioc | PostOnly | Cancel{id} | CancelAll
-    price_ticks: u64,       // integer ticks; ignored for Market
-    qty_lots: u64,          // integer lots
-    client_id: u64,
-    nonce: u64,             // strictly increasing per account
-    expiry_ns: u64,         // compared against block time, never the TD clock
-    key_epoch: u32,         // TD encryption epoch this was encrypted to
+struct Order {                          // at most 36 bytes
+    account: u32,                       // index into the account registry
+    nonce: u64,                         // replay protection; also this order's ID
+    expiry_height: u32,                 // last block height at which the order may execute
+    body: OrderBody,
 }
-struct SignedOrder { order: Order, pubkey: Ed25519Pk, sig: Ed25519Sig }
+enum OrderBody {                        // 1-byte tag
+    Place {                             // 19 bytes
+        market: u16,
+        side_kind: u8,                  // side (1 bit) | Limit, PostOnly, Ioc, Market (2 bits) | STP mode (2 bits)
+        price_ticks: u64,               // limit price; protection limit for Market
+        qty_lots: u64,
+    },
+    Cancel { target_nonce: u64 },       // 8 bytes
+    CancelAll { market: u16 },          // 2 bytes
+}
+struct SignedOrder { order: Order, sig: Ed25519Sig }   // at most 100 bytes
 ```
 
-The signature covers the canonical encoding of `Order` plus a domain separator naming the chain ID and market. That binding stops cross-market and cross-deployment replay.
+The signature covers the canonical encoding of `Order` plus a domain separator naming the chain ID. That binding stops cross-deployment replay; the market is inside the signed body.
 
-`SignedOrder` carries the signing public key, so the signature can be checked without reading state (see Pre-validation). `apply` then checks that `pubkey` is the account's currently registered key.
+Choices that keep the order small:
+
+- **Account index, not public key.** `account` is a 4-byte index into an account registry, maintained by `RegisterAccount` and `RotateKey` txs. Pre-validation looks up the signing key in the registry as of the start of the block, so it stays stateless within the block (see Pre-validation). This saves 28 bytes over a 32-byte key or key hash.
+- **The nonce is the order ID.** Clients cancel by nonce, so there is no separate `client_id`.
+- **Expiry by height.** `expiry_height` bounds how long a delayed order can still execute, in 4 bytes. Block time is still available to the book for anything that needs a clock.
+- **Price and quantity stay `u64`.** `u32` would save 8 more bytes but would constrain tick and lot ranges per market.
 
 > **Review:** Strictly increasing nonces force clients to submit one order at a time. The proposer can't read orders, but it can still put nonce 6 ahead of nonce 5 within a block, and then 5 fails with `NONCE`. That hurts market makers. Consider a nonce window or bitmap (for example, accept any unused nonce within `[high − W, high + W]`).
 
 **2. Encrypted envelope (what the sequencer sees)**
 
 ```rust
-struct Envelope {
-    key_epoch: u32,
-    enc: [u8; 32],             // HPKE encapsulated key
-    ciphertext: [u8; N],       // padded to a fixed size class
-    anti_spam: AntiSpam,       // open question: fee proof, rate token or account sig
+struct Envelope {                       // 150 bytes
+    key_epoch: u16,
+    enc: [u8; 32],                      // HPKE encapsulated key
+    ciphertext: [u8; 116],              // SignedOrder padded to 100 bytes, plus 16-byte tag
 }
 ```
 
-Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305). Ciphertexts are padded to fixed size classes so size does not leak order type.
+Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305). The envelope header (`key_epoch`) and the chain ID are the AAD, so they are authenticated. Every order type pads to the same 100-byte plaintext, so size does not leak the order type. With the 1-byte `Tx` tag, an order costs **151 bytes** in a block, before anti-spam.
 
 > **Review:**
 > - Put the envelope header (`key_epoch`, chain ID) in the HPKE AAD or info so the outer fields are authenticated, not only the inner `Order.key_epoch`.
 > - A padded `SignedOrder` is essentially fixed-size, so one size class is enough.
 > - Clients need an authenticated way to get the epoch public key, such as a KMS signature or a copy in a finalized block. Define a grace window so orders encrypted to epoch e−1 still land after a rotation.
+>
+> *Resolved:* the header is authenticated as AAD, there is one size class, and the inner `key_epoch` is gone.
+
+**Envelope size**
+
+Every byte per order is paid for in block size, leader bandwidth, propagation time and validator hashing, so envelope size directly affects latency (see Sequencer). The format above keeps the current trust model. Two session-based variants go further:
+
+| Option | Bytes per order in a block | Per-order crypto in the TD | Anti-spam | What validators learn |
+| --- | --- | --- | --- | --- |
+| Original draft (32-byte keys, `u64` fields, separate `client_id`) | ~300–400 | X25519 + Ed25519 | Open | Depends on the anti-spam choice |
+| **Compact** (above) | 151, plus anti-spam | X25519 + Ed25519 | Open; an account signature would add 68 bytes and reveal the account | Depends on the anti-spam choice |
+| **Sessions, signed orders** | 113 | ChaCha20-Poly1305 + Ed25519 | Built in: per-session rate limits | Which orders share a session |
+| **Sessions, unsigned orders** | 49 | ChaCha20-Poly1305 only | Built in | Which orders share a session |
+
+At the 60,000-tx blocks measured for Malachite, those are 18–24 MB, 9.1 MB or more, 6.8 MB and 2.9 MB per block.
+
+**Sessions.** A client does one HPKE exchange per session instead of one per order:
+
+1. The client submits an `OpenSession` tx, HPKE-encrypted to the epoch key and signed by the account, so validators never learn which account opened it. The session ID is derived from the public `enc` (for example, its first 4 bytes), so validators can compute it without decrypting. The TD derives a session key from the HPKE exchange and rejects colliding IDs deterministically.
+2. Each order is then sealed with the session key:
+
+```rust
+struct SessionEnvelope {                // 112 bytes
+    session: u32,
+    seq: u32,                           // AEAD nonce, replay protection and order ID
+    ciphertext: [u8; 104],              // SessionOrder (88 bytes) plus 16-byte tag
+}
+struct SessionOrder {                   // 88 bytes; the account comes from the session
+    expiry_height: u32,
+    body: OrderBody,                    // Cancel targets (session, seq)
+    sig: Ed25519Sig,                    // over chain ID, session, seq and body
+}
+```
+
+What sessions change:
+
+- **Cost.** They remove the X25519 decapsulation from every order, which is the larger part of per-order crypto. Pre-validation becomes a symmetric decryption plus one signature check that can be batch-verified.
+- **Anti-spam.** They answer the open anti-spam question. Validators rate-limit per session ID. Garbage ciphertexts under a session become attributable, because the TD records `DECRYPT` against that session and can close it. Only `OpenSession` itself needs a fee or rate token, and that is a low-frequency tx.
+- **Privacy cost.** Validators can link orders within a session by count and timing, though not to an account. That is better than account-signature anti-spam, which reveals the account on every order, and worse than per-order HPKE with anonymous tokens. Clients limit linkage by rotating sessions.
+- **Key lifetime.** Session keys live in TD state (excluded from `state_root`, included in encrypted snapshots) and expire with the session. A leaked key exposes that session's orders, not an epoch's.
+
+**Unsigned session orders** drop the 64-byte signature and rely on the session AEAD for authenticity. Per-order crypto then drops to about a microsecond, which removes pre-validation as a latency and throughput concern. The cost is independent verifiability of authorization. Anyone holding the session key, including the TD and any auditor given it, could produce an order that authenticates as the account, and an auditor can no longer check each order's authorization without trusting the TD. The TD is already trusted to execute correctly, so the marginal trust cost is about audit, not safety. It is still a change to the rule that authenticity always comes from signatures.
+
+**Recommendation:** adopt sessions with signed orders (113 bytes) as the target format, and keep unsigned orders as an option if latency measurements show per-order signature checks on the critical path.
 
 **3. Malachite-shaped block (the TD's only input)**
 
@@ -149,7 +202,7 @@ The sequencer orders opaque envelopes and finalizes blocks; it never decrypts, v
 
 **PoC behavior**
 
-1. Accept envelopes over an ingress API and run stateless checks only: size class, known `key_epoch`, anti-spam field.
+1. Accept envelopes over an ingress API and run stateless checks only: size, known `key_epoch` or session, and anti-spam.
 2. Cut a block on a fixed interval or size cap, whichever comes first.
 3. Assign `height`, `prev_hash` and `time_ns` (monotonic, never behind the previous block).
 4. Sign a `CommitCertificate` with its single validator key.
@@ -164,9 +217,50 @@ The sequencer orders opaque envelopes and finalizes blocks; it never decrypts, v
 
 **Rules that hold in both modes**
 
-- The TD consumes finalized blocks only. There are no proposals, no soft state, and no rollback path.
+- State transitions consume finalized blocks only. There is no soft state and no rollback path.
+- Pre-validation may run speculatively on proposal parts as they stream in, once the proposer's signature on them checks out. Its results are used only if that block is finalized at that height, and are discarded otherwise. Plaintext never leaves the TD, so this changes latency, not privacy.
 - Every input that can affect the book arrives through blocks: orders, oracle updates, deposits, validator-set changes.
 - An optional pre-confirmation (the proposer's signed receipt) may give clients a fast ack; a fill is final only at block finality.
+
+**Preliminary Malachite measurements**
+
+A Malachite sequencer prototype (4 validators on one laptop, release build, ordering only, 100-byte transactions) gave these results with a 500 ms block-time target and a 60,000-tx block cap (about 6 MB):
+
+| Round trip between validators | Throughput | Actual block interval |
+| --- | --- | --- |
+| 0 ms | 115k tx/s | 569 ms |
+| 50 ms (same region) | 111k tx/s | 591 ms |
+| 100 ms (cross-continent) | 89k tx/s | 739 ms |
+| 200 ms (global) | 59k tx/s | 1,018 ms |
+
+- **200 ms target** (20,000-tx cap, about 2 MB blocks): 95k tx/s with no latency, 69k at 50 ms round trip and 47k at 100 ms. Past about 50 ms round trip it cannot hold 200 ms blocks at all; the fastest possible block time is roughly 3.3 round trips plus 60 ms.
+- **Ceiling with no latency:** about 185–230k tx/s, with 80,000-tx blocks (about 8 MB) about 434 ms apart. Larger blocks were slower per transaction.
+- **Block time vs throughput:** a longer block time doesn't raise the ceiling. It lets bigger blocks fit on schedule, and bigger blocks spread the fixed per-block latency cost over more transactions.
+- **Remaining costs:** unprofiled application code, about 400 ms for the leader to build a large block and about 550 ms for validators to check it, plus one ingress round trip per block. There is likely room to improve.
+- **Scaling out:** with multiple sequencer instances, these are per-instance figures.
+
+Caveats:
+
+- Only 4 validators. More validators means more vote traffic, and more nodes that must receive every block.
+- No bandwidth limit. A 6 MB block every 500 ms is about 100 Mbps from the leader to each validator.
+- No execution. That matches this design, where validators only order, but it excludes the cost of the ingress checks validators will run.
+- End-to-end latency from submission to commit was not measured.
+
+**What the measurements mean for this design**
+
+- **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and the session variants are 113 or 49 bytes (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
+- **Latency matters more than throughput.** A rough order-to-final estimate at the 500 ms target is half an interval waiting for the next block (about 290 ms), plus block build, propagation and consensus, plus the TD's pre-validation and apply. If the build and check costs are sequential rather than pipelined, that exceeds a second. The 200 ms target trades about a third of throughput for a much shorter wait, and is likely the better fit for an order book. Choose the block-time target from measured submit-to-commit p50 and p99, not from throughput.
+- **Latency levers on our side:** compact envelopes (smaller blocks propagate and verify faster), sessions (cheaper per-order crypto), and speculative pre-validation of streamed proposal parts. Together these remove most of the TD's contribution after finality.
+- **Validator ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every validator. Session-based rate limiting avoids that.
+- **Multiple sequencer instances.** The TD assumes one totally ordered log, because balances, nonces and margin are shared across markets. How instances combine (per-market sharding, lanes merged deterministically into one log, or partitioned collateral) determines the state model, and needs deciding before chunk 3 of the implementation plan.
+
+**Next measurements to ask for**
+
+1. A transaction-size sweep (50, 113, 151, 256 and 400 bytes) at the 200 ms and 500 ms targets.
+2. Submit-to-commit latency, p50 and p99, at both targets.
+3. Runs with bandwidth capped at 1 Gbps and 10 Gbps, and with 7 validators.
+4. The cost of validators' stateless ingress checks.
+5. How multiple sequencer instances combine into ordering.
 
 ## TD runtime
 
@@ -177,10 +271,10 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 1. **Verify finality.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current validator set's voting power over `block_hash`. On failure, reject the block and stop; never skip it.
 2. **Apply set changes.** Apply `ValidatorSetChange` txs only after the block that carries them is verified under the old set.
 3. **Pre-validate (parallel).** Run the stateless checks for every tx in the block, spread across cores (see Pre-validation below):
-    1. Envelope: HPKE-decrypt with the epoch key, decode, and verify the signature against the carried `pubkey`.
+    1. Envelope: decrypt (HPKE with the epoch key, or the session key), decode, and verify the signature against the account's registered key.
     2. OracleUpdate: verify against pinned oracle keys.
     3. Deposit: verify the attestor-quorum signature. (An inclusion proof against settlement-chain state would need light-client state, so it would move to `apply`.)
-4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: registered key, nonce, expiry against `block.time_ns`, market and epoch, and balance. Then pass valid orders to the matching core.
+4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: nonce or session sequence, expiry against the block height, market and epoch, and balance. Then pass valid orders to the matching core.
 5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
 
 > **Review:**
@@ -190,10 +284,10 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 **Pre-validation**
 
-Crypto, not matching, bounds throughput. Each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
+Crypto, not matching, bounds throughput. With per-order HPKE, each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. Sessions remove the decapsulation (see Envelope size). So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
 
-- **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
-- **Key context is fixed per block.** Changes to epoch keys, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
+- **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys, the account registry, the session table, and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
+- **Key context is fixed per block.** Changes to epoch keys, account keys, sessions, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
 - **Indexed results.** The stage produces one result per tx position: a decoded, verified payload, or a `DECRYPT` or `SIG` rejection. `apply` consumes the results strictly in block order. Thread count and scheduling therefore cannot affect outputs: `apply(state, block, prevalidate(block))` is still a pure function of the state and the block.
 - **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`.
 - **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order.
@@ -208,13 +302,15 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 | Decryption failed | `DECRYPT` | Public (the sender is unknown) |
 | Bad signature | `SIG` | Public |
 | Replayed or stale nonce | `NONCE` | Account |
-| Expired against block time | `EXPIRED` | Account |
+| Past its expiry height | `EXPIRED` | Account |
 | Unknown market or wrong epoch | `CONTEXT` | Account |
 | Insufficient balance or margin | `FUNDS` | Account |
 | Book rule (post-only would cross, etc.) | `BOOK` | Account |
 
 
 > **Review:** Add a rejection for a duplicate `client_id`. The order index is keyed on `(account, client_id)`, but uniqueness isn't enforced anywhere.
+>
+> *Resolved:* the nonce is now the order ID, and nonces are unique per account.
 
 **Determinism rules**
 
@@ -250,7 +346,7 @@ We write a small, single-writer, price-time-priority book rather than adopting a
 
 - Per side: `BTreeMap<PriceTicks, Level>`, which has deterministic ordering.
 - Per level: a FIFO of resting orders, as an index-linked list over a slab arena (O(1) cancel by handle).
-- An order index keyed by `(account, client_id)` using a `BTreeMap` or a deterministic hasher, never the default `RandomState`.
+- An order index keyed by `(account, nonce)` using a `BTreeMap` or a deterministic hasher, never the default `RandomState`.
 
 **Order types in the PoC:** Limit (GTC), Market, IOC, PostOnly, Cancel and CancelAll. Self-trade prevention defaults to cancel-taker. FOK, iceberg, stops and reduce-only come later.
 
@@ -559,7 +655,10 @@ Build outside the TEE first, behind traits for quote generation and key release,
 
 ## Open questions
 
-- [ ] Anti-spam envelope: account signature (simple, leaks identity to validators), fee proof, or anonymous rate-limit tokens?
+- [ ] Anti-spam envelope: account signature (simple, leaks identity to validators), fee proof, anonymous rate-limit tokens, or per-session rate limits (see Envelope size)?
+- [ ] Envelope format: compact per-order HPKE (151 bytes), sessions with signed orders (113 bytes, recommended), or sessions with unsigned orders (49 bytes)?
+- [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
+- [ ] Multiple sequencer instances: how they combine into ordering, given shared balances and nonces.
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
 - [ ] Canonical encoding: borsh or bincode?
