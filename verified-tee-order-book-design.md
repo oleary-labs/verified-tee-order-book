@@ -66,6 +66,12 @@ The system is correct if a TD runs approved code on genuine TDX hardware and mor
 
 The design goal is that no single party above can forge an order, reorder finalized input, read order contents, or make replicas diverge.
 
+> **Review (critical):** The table has no row for *a single compromised TD* (side channel, bad TCB, physical attack). Two things fail together today:
+> - Every replica holds the same epoch key, so breaking one TD exposes every order in that epoch.
+> - Settlement accepts a checkpoint signed by one TD output key, so breaking one TD lets an attacker forge checkpoints and drain funds.
+>
+> Add the row, and either narrow the "no single party" claim or require k-of-n replica signatures on checkpoints (see Outputs).
+
 ## Wire formats
 
 There are three layers: a signed order, an encrypted envelope around it, and a block of envelopes finalized by consensus. Orders are sign-then-encrypt, so the sequencer can neither read nor alter them. Serialization is a canonical binary encoding with no maps or floats (borsh or bincode with fixed-int encoding; pick one and freeze it).
@@ -90,6 +96,8 @@ struct SignedOrder { order: Order, sig: Ed25519Sig }
 
 The signature covers the canonical encoding of `Order` plus a domain separator naming the chain ID and market. That binding stops cross-market and cross-deployment replay.
 
+> **Review:** Strictly increasing nonces force clients to submit one order at a time. The proposer can't read orders, but it can still put nonce 6 ahead of nonce 5 within a block, and then 5 fails with `NONCE`. That hurts market makers. Consider a nonce window or bitmap (for example, accept any unused nonce within `[high − W, high + W]`).
+
 **2. Encrypted envelope (what the sequencer sees)**
 
 ```rust
@@ -102,6 +110,11 @@ struct Envelope {
 ```
 
 Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305). Ciphertexts are padded to fixed size classes so size does not leak order type.
+
+> **Review:**
+> - Put the envelope header (`key_epoch`, chain ID) in the HPKE AAD or info so the outer fields are authenticated, not only the inner `Order.key_epoch`.
+> - A padded `SignedOrder` is essentially fixed-size, so one size class is enough.
+> - Clients need an authenticated way to get the epoch public key, such as a KMS signature or a copy in a finalized block. Define a grace window so orders encrypted to epoch e−1 still land after a rotation.
 
 **3. Malachite-shaped block (the TD's only input)**
 
@@ -123,6 +136,10 @@ struct FinalizedBlock { block: Block, cert: CommitCertificate }
 ```
 
 The exact field layout should follow Malachite's own certificate types where practical, so the TD can reuse its verification code. Treat the structs above as the contract, and adapt names when wiring Malachite in.
+
+> **Review:**
+> - **Missing `Tx` variants.** Every input must flow through blocks, but there is nothing for account registration or key rotation (how does an `AccountId` get "registered"?), withdrawals, or market configuration (tick and lot sizes, listing and halting).
+> - **Pin the signature verification rule.** In `ed25519-dalek`, batch verify and single verify (and `verify_strict`) accept slightly different sets of signatures. The TD light client must accept exactly what Malachite accepts. Use ZIP-215 (`ed25519-consensus`) everywhere.
 
 ## Sequencer
 
@@ -164,6 +181,11 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 4. **Match.** Pass valid orders to the matching core in block order.
 5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
 
+> **Review:**
+> - **Don't halt on an invalid block.** "Reject the block and stop" lets the host halt the TD for good by feeding it garbage. Discard invalid blocks and keep waiting for a valid one at height h. Halt only on two valid certificates for the same height, which proves equivocation.
+> - **Set-change activation.** Specify when a `ValidatorSetChange` takes effect (h+1 or h+2, matching Malachite). Snapshots must include the current validator set.
+> - **Deposits.** Deposit inclusion proofs against settlement-chain state require a settlement-chain light client inside the TD. The attestor-quorum path is much simpler for the PoC.
+
 **Deterministic rejections**
 
 Every failure is a recorded outcome, never a silent skip. Replicas must agree on what happened at every position in the log.
@@ -177,6 +199,9 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 | Unknown market or wrong epoch | `CONTEXT` | Account |
 | Insufficient balance or margin | `FUNDS` | Account |
 | Book rule (post-only would cross, etc.) | `BOOK` | Account |
+
+
+> **Review:** Add a rejection for a duplicate `client_id`. The order index is keyed on `(account, client_id)`, but uniqueness isn't enforced anywhere.
 
 **Determinism rules**
 
@@ -197,6 +222,10 @@ We write a small, single-writer, price-time-priority book rather than adopting a
 **Order types in the PoC:** Limit (GTC), Market, IOC, PostOnly, Cancel and CancelAll. Self-trade prevention defaults to cancel-taker. FOK, iceberg, stops and reduce-only come later.
 
 **Arithmetic:** prices in integer ticks, quantities in integer lots, notional as `u128`. Fees are basis points with explicit rounding in the maker's favor. All of it is documented, because rounding is consensus-critical.
+
+> **Review:**
+> - "Rounding in the maker's favor" is ambiguous. The invariant to state is that the protocol never credits more than it debits (rounding favors the protocol), and a property test should check it.
+> - Market orders with `price_ticks` ignored are dangerous in a book no one else can see. Require a protection limit, which effectively makes them IOC-with-limit.
 
 **References to borrow from, not depend on:**
 
@@ -225,6 +254,11 @@ struct SignedCommitment { c: BlockCommitment, sig: Ed25519Sig } // TD output key
 - **Settlement.** A settlement contract accepts a checkpoint signed by a TD output key registered via attestation (the Flashtestations/Automata pattern), or by an attestor quorum (Ondo's model). The PoC ships a Rust verifier stub; the contract comes later.
 - **Checkpoints.** Settlement need not act on every block. Post a commitment every N blocks, with net balance deltas since the last checkpoint.
 - **Privacy.** Public outputs are commitments, plus whatever the settlement layer needs (net transfers). Per-order outcomes go only to the owning account, over its session.
+
+> **Review:**
+> - **Single-signer checkpoints (critical).** A checkpoint signed by one TD key is a single point of failure for funds. Require k-of-n replica signatures, ideally from different operators, or add a challenge window before settlement acts.
+> - **Proofs leak neighbours.** Clients will get inclusion proofs against `outcomes_root` and `state_root`. The sibling hashes in those proofs cover fills and balances, which are easy to guess: the account set is known and prices and quantities fall in small ranges. Someone could brute-force their neighbours' leaves. Salt each leaf with a blinding value the TD derives from a secret.
+> - **`code_measurement` must match across replicas.** If RTMR3 or any runtime-extended register includes instance-specific data, replicas' commitment bytes will differ. Commit only to the measurements that are identical across replicas.
 
 ## Attestation and key management
 
@@ -259,6 +293,10 @@ A TD proves what it is running before it gets any secret. Keys are released per 
 - Measurements must be reproducible. Build the guest image deterministically and publish expected MRTD and RTMR values with each release.
 - Fetch collateral over verified TLS from a PCCS or Intel PCS, and treat collateral freshness as part of policy.
 
+> **Review:**
+> - The client SDK must verify TD quotes too (`dcap-qvl` in `client/`) for RA-TLS to mean anything. Reconnecting to another replica means re-attesting.
+> - The PoC KMS is a single point of trust for every epoch key. Moving to threshold release (Signet) narrows both the single-TD and forward-secrecy risks, so it's worth scheduling earlier than "later".
+
 ## Replicas, replay and recovery
 
 The finalized block log is the source of truth. Any TD holding the epoch keys can rebuild state from genesis or from a snapshot.
@@ -268,6 +306,12 @@ The finalized block log is the source of truth. Any TD holding the epoch keys ca
 - **Divergence.** If replica commitments differ at some height, halt output signing and alert. Replaying from the last agreed snapshot on a fresh TD identifies the faulty replica.
 - **Upgrades.** A new code measurement gets its own output key and epoch-key release. The switchover is a height announced in advance through a finalized block, so every replica flips at the same point.
 - **Auditing.** Auditors holding a key epoch can replay the log offline. Later, the same replay can run in a zkVM to produce proofs per batch.
+
+> **Review:**
+> - **No forward secrecy (critical).** The ciphertext log is kept forever, and epoch keys are fixed and shared with auditors. A future TDX break or a leaked auditor key would reveal all order history. Decide on a privacy lifetime and design rotation to match. Letting auditors replay the log also contradicts the goal that order contents are "visible only inside attested TDs". Either auditors replay inside a TD, or the goal should name them.
+> - **Snapshot key.** TDX has no SGX-style sealing, so snapshots need a KMS-released snapshot key that survives upgrades. A new measurement can't decrypt old snapshots unless the KMS hands the key across.
+> - **Replay across upgrades.** Replaying history needs version-aware code: old code before the switch height, new code after it. Any state format migration must itself be deterministic.
+> - **Correlated failures.** Replicas in different zones still share one cloud and one operator. That's fine for the PoC, but it matters for any k-of-n trust argument.
 
 ## Repo layout
 
@@ -330,3 +374,10 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.
 - [ ] TCB recovery playbook: what happens to live TDs when Intel downgrades a platform's TCB status.
 - [ ] Where Signet fits: threshold key release for epoch keys as the first integration point.
+
+
+> **Review — suggested answers:**
+> - **Encoding:** borsh. It is specified and designed to be canonical; bincode's defaults vary by version. Either way, reject trailing or non-canonical bytes when decoding.
+> - **Client acks:** ack only at finality for the PoC. Pre-confirmations add a trust story you don't need yet.
+> - **Guest image:** start on dstack to reach M4 faster, but only if it still produces reproducible, publishable measurements.
+> - **Signet:** threshold epoch-key release is the right first integration point. Do it early (see Attestation).
