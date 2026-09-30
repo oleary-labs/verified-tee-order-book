@@ -209,6 +209,26 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 - The only time source is `block.time_ns`.
 - Panics are bugs. Arithmetic uses checked or saturating operations with defined outcomes.
 
+## TD I/O boundary
+
+`apply` is pure, but the TD process around it moves a fair amount of data. Every flow crosses the untrusted host, so each one needs its own integrity and confidentiality story. Nothing in this table runs inside `apply`.
+
+| Direction | Flow | Counterparty | Protection | Frequency |
+| --- | --- | --- | --- | --- |
+| In | `FinalizedBlock` | Sequencer / validators | Commit certificate, hash chain | Every block |
+| In | Epoch, snapshot and blinding keys | KMS | Released only after a quote check, encrypted to the TD | Boot, key rotation |
+| In | Snapshot | Untrusted storage | AEAD, checked against a signed commitment | Boot only |
+| Out | `SignedCommitment` | Replicas, settlement | TD output-key signature | Every block |
+| Out | Market data feed | Public relays | Hash committed in `BlockCommitment` | Every block |
+| Out | Per-account results and queries | Clients | RA-TLS session | Per order or query |
+| Out | Snapshot | Untrusted storage | AEAD with a KMS-released snapshot key | Every N blocks |
+| Out | Quote and key registration | KMS, settlement | TDX quote | Boot |
+
+Two rules follow from this:
+
+- A TD serves clients only after it has caught up to the latest certified height. Before that point its book is stale, even though it is correct.
+- Output work (hashing, snapshot encryption, feed serialization, session I/O) runs on threads outside `apply`, and is fed immutable per-block change sets. It must never block matching of the next block.
+
 ## Matching core
 
 We write a small, single-writer, price-time-priority book rather than adopting a lock-free concurrent crate. Concurrency lives around the book (ingress, crypto, sharding across markets), never inside one. That is what makes replay exact.
@@ -245,6 +265,7 @@ struct BlockCommitment {
     prev_commitment: [u8; 32],
     outcomes_root: [u8; 32],     // Merkle root of fills + rejections, in order
     state_root: [u8; 32],        // Merkle root of books, balances, nonces
+    market_data_hash: [u8; 32],  // hash of this block's public feed message (see Market data)
     code_measurement: [u8; 48],  // MRTD/RTMR digest this TD attested to
 }
 struct SignedCommitment { c: BlockCommitment, sig: Ed25519Sig } // TD output key
@@ -259,6 +280,105 @@ struct SignedCommitment { c: BlockCommitment, sig: Ed25519Sig } // TD output key
 > - **Single-signer checkpoints (critical).** A checkpoint signed by one TD key is a single point of failure for funds. Require k-of-n replica signatures, ideally from different operators, or add a challenge window before settlement acts.
 > - **Proofs leak neighbours.** Clients will get inclusion proofs against `outcomes_root` and `state_root`. The sibling hashes in those proofs cover fills and balances, which are easy to guess: the account set is known and prices and quantities fall in small ranges. Someone could brute-force their neighbours' leaves. Salt each leaf with a blinding value the TD derives from a secret.
 > - **`code_measurement` must match across replicas.** If RTMR3 or any runtime-extended register includes instance-specific data, replicas' commitment bytes will differ. Commit only to the measurements that are identical across replicas.
+
+## State merkleization
+
+Every block commits to `state_root` and `outcomes_root`. The hashing that produces them sits directly on the critical path from fill to commitment, and a naive design can cost more than matching itself. The rules below keep it proportional to what changed in each block.
+
+**Requirements**
+
+- **Canonical and history-independent.** The root depends only on the state, never on the order of the updates that produced it. A TD that restores a snapshot and rebuilds its tree must get the same root as one that replayed from genesis. This rules out trees whose shape depends on insertion order (AVL, B-tree or skip-list Merkle trees). Sparse Merkle trees keyed by hashed keys qualify.
+- **Incremental.** The cost per block scales with the number of distinct leaves that changed, not with the size of the state.
+- **Private proofs.** Sibling hashes must not let a proof holder guess neighbouring leaves (see Leaf blinding).
+- **zkVM-friendly.** The same hashing must be affordable inside a future zkVM replay.
+
+**Tree shape**
+
+A binary sparse Merkle tree over 256-bit keys, with path compression: each leaf sits at the shortest prefix that makes it unique, as in Jellyfish or Aptos-style trees. With 1M leaves, a leaf is about 20 levels deep. That gives:
+
+- About 20 hashes of 64 bytes for each updated leaf, in the worst case. Updates in the same block that share a path prefix share hashing.
+- Inclusion and non-inclusion proofs of about 20 × 32 bytes.
+
+A 16-ary tree has fewer levels, but hashes more bytes per update (16 children per node) and its proofs are about four times larger. Stay binary unless profiling says otherwise.
+
+`state_root` is a small fixed top level over separate subtrees, so each subsystem can be proven and rebuilt on its own:
+
+```
+state_root = H(0x02 || accounts_root || orders_root || markets_root)
+```
+
+| Subtree | Key | Leaf value |
+| --- | --- | --- |
+| Accounts | `H("acct" \|\| account \|\| asset)` | Balance, locked amount |
+| Nonces | `H("nonce" \|\| account)` | Nonce high-water mark and window (kept under `accounts_root`) |
+| Orders | `H("ord" \|\| market \|\| order_id)` | Account, side, price, remaining qty, priority sequence, flags |
+| Markets | `H("mkt" \|\| market)` | Config, next sequence number, status |
+
+Price levels and book ordering are *not* committed separately. They are fully determined by the order leaves (price plus priority sequence), so committing them would only add hashing. The in-memory `BTreeMap` book stays the matching structure, and the tree stores its committed image.
+
+`order_id` is assigned deterministically, as `(height, tx_index)` or a per-market counter. It never comes from the client.
+
+**Hashing**
+
+- Use SHA-256 for both trees. C3 (Sapphire Rapids) CPUs accelerate it with SHA-NI, and the main zkVMs have SHA-256 precompiles. BLAKE3 is faster on a CPU but costs more in a zkVM.
+- Domain-separate leaves and internal nodes (`0x00 || …` for leaves, `0x01 || left || right` for internal nodes) to prevent second-preimage attacks on the tree.
+- Rough budget, to be confirmed in M1: on the order of 100 ns per 64-byte hash with SHA-NI gives about 2 µs per changed leaf in the worst case. At 100k leaf changes per second, that is about 0.2 of a core.
+
+**Keeping the per-block cost small**
+
+- **Hash once per block, not once per operation.** `apply` records a change set: the final value of each touched key at the end of the block. The tree is updated from that set once, so a leaf written ten times in a block is hashed once.
+- **Churn nets out.** An order that is placed and cancelled, or fully filled, within the same block never reaches the tree. This matters for market makers who cancel and replace quotes.
+- **Pipeline the commit.** The tree is owned by a commit worker, which consumes change sets in height order. Matching of block h+1 overlaps with hashing of block h. Fills and per-order results can go to clients as soon as `apply` returns. Only the `SignedCommitment` waits for the root. The tree is a pure function of the change-set sequence, so pipelining does not affect determinism.
+- **Keep everything in memory.** Host disk is untrusted and slow, so the tree is never disk-backed. At 1M leaves the tree is roughly 2M nodes, a few hundred MB including pointers.
+- **Rebuild on restore.** Snapshots store leaves, not internal nodes. A restore bulk-builds the tree from sorted leaves: about 2M hashes, well under a second, and parallelizable because the result doesn't depend on build order. The rebuilt root must equal the root in the snapshot's signed commitment.
+
+**Outcomes root**
+
+`outcomes_root` is a plain binary Merkle tree over the block's ordered outcomes (fills and rejections). It is rebuilt from scratch each block in O(k) for k outcomes, and never persisted. Owners get inclusion proofs for their own outcomes.
+
+**Leaf blinding**
+
+Leaf values have little entropy: balances, prices and quantities are easy to guess. So every leaf hash includes a blinding value:
+
+```
+leaf_hash = H(0x00 || key || blind || value)
+blind     = PRF(blinding_key, key || version)
+```
+
+- `version` changes whenever the leaf changes, so an observer can't tell that an unchanged value was written back.
+- `blinding_key` must be identical across replicas, and it must survive restarts and upgrades. It is a long-lived KMS-released secret, separate from the epoch keys, because re-blinding the whole tree whenever an epoch rotates would cost a full rebuild.
+- Auditors and zk replay need `blinding_key` to recompute roots. That is another reason to control who receives it.
+
+**Frequency knob**
+
+If per-block `state_root` computation turns out to be too costly at peak load, compute `state_root` every K blocks and keep `outcomes_root` every block. The chained `outcomes_root` still catches most divergence at the height where it happens. Default to K = 1 and change it only on the evidence of the M5 numbers.
+
+## Market data
+
+The book must be visible from outside to support price discovery, but order-level privacy is the point of the system. What is published is a deliberate disclosure policy, not whatever the implementation happens to expose.
+
+**Disclosure levels**
+
+| Data | Public? | Notes |
+| --- | --- | --- |
+| Individual orders (L3) | Never | Only inside the TD, and to the owning account |
+| Aggregated depth per price level (L2) | Yes, subject to policy | In thin markets, a level changing by one order's size reveals that order |
+| Trades (price, size, aggressor side) | Yes | Needed for marks and charts |
+| Best bid/offer, last price | Yes | Derived from the above |
+| Account identities | Never | Not even in trade prints |
+
+The mitigations for L2 leakage are configurable per market: publish only the top N levels, bucket or round quantities, or publish depth every k blocks instead of every block. The PoC publishes full L2 every block and measures what it reveals; the production policy comes later.
+
+**Mechanism: a pushed, verifiable feed**
+
+The feed is a deterministic output of `apply`. For each block it contains L2 deltas and trades, plus a full L2 image every M blocks. Each replica serializes the same message and puts its hash in `BlockCommitment.market_data_hash`. The TD pushes the message to an untrusted relay tier outside the TD, which handles fan-out (websockets, a CDN) and history.
+
+- **Verifiable.** Relays cannot alter data without breaking the hash in a signed commitment, and consumers can check any relay against any replica.
+- **Small attack surface.** There is no public, unauthenticated query API inside the TD. Scaling to many subscribers happens entirely outside it.
+- **Gap detection.** Messages are sequenced by height. A late joiner fetches the latest full image from a relay and applies deltas from there.
+- **Granularity.** Per block is the finest possible granularity, because matching happens per block.
+
+Private data works the other way: pulled, authenticated and attested. Open orders, balances, fills and nonce state are served by the TD over the account's RA-TLS session. So public data is pushed and verifiable, and private data is pulled and attested.
 
 ## Attestation and key management
 
@@ -313,6 +433,53 @@ The finalized block log is the source of truth. Any TD holding the epoch keys ca
 > - **Replay across upgrades.** Replaying history needs version-aware code: old code before the switch height, new code after it. Any state format migration must itself be deterministic.
 > - **Correlated failures.** Replicas in different zones still share one cloud and one operator. That's fine for the PoC, but it matters for any k-of-n trust argument.
 
+## Persistence, restarts and upgrades
+
+TDs restart during normal operation. Code upgrades are one reason; GCP host maintenance is the other. TDX confidential VMs cannot be live-migrated, so maintenance events stop the VM. Plan for restarts the operator does not schedule.
+
+**What survives a restart**
+
+| State | Survives? | How it comes back |
+| --- | --- | --- |
+| Book, balances, nonces | Yes | Snapshot plus replay of later blocks from the finalized log |
+| Merkle tree | No | Rebuilt from snapshot leaves; root checked against the signed commitment |
+| Output and TLS keys | No | Generated fresh at boot and re-registered via attestation |
+| Epoch, snapshot and blinding keys | Yes (KMS) | Released again after re-attestation |
+| Client sessions | No | Clients reconnect and re-verify the TD's quote |
+| Block log | Not held by the TD | Stored by the sequencer or validators |
+
+Persistence is therefore just snapshots. The log already lives with the validators, and every secret can be re-obtained from the KMS.
+
+**Snapshots**
+
+- Taken at a block boundary every N blocks, from that block's immutable change-set image, and encrypted and written by a background worker. N trades snapshot I/O against replay time on restart.
+- Encrypted with an AEAD under a KMS-released snapshot key. The AAD binds the height, `state_root` and snapshot format version.
+- The host can serve an old snapshot. That is safe, because the TD replays forward from it. But the TD must not serve clients until it reaches the latest certified height (see TD I/O boundary).
+- The snapshot key is released per measurement policy, and must also be released to approved *successor* measurements so upgrades can read old snapshots.
+
+**Restart without downtime**
+
+With two or more replicas, a restart is a failover:
+
+1. The serving role moves to a caught-up replica.
+2. Clients reconnect and re-attest.
+3. The restarted TD attests, gets keys, restores, replays, and rejoins as a verifier.
+
+Recovery time is snapshot load plus tree rebuild plus replay of up to N blocks. M3 measures it.
+
+**Code upgrades (blue/green)**
+
+1. A finalized block announces the new measurement and a switch height H.
+2. TDs with the new measurement boot early, attest, receive keys, restore a snapshot, and replay in shadow mode. They compute commitments but do not sign them as primary.
+3. At height H, the new TDs become primary and the old TDs stop signing.
+4. The new code must read the old state and snapshot formats, or apply a deterministic migration at H. A migration counts as part of block H's state transition, and its result is visible in that block's `state_root`.
+
+Replaying history across an upgrade needs each version's code for its own height range. Tagged releases, with their published measurements, are the replay record.
+
+**Registration cost**
+
+Each boot creates a new output key, which settlement must learn about. With on-chain quote verification (Automata), every restart costs an on-chain transaction. That favors registering keys through an attestor-quorum signature, or later a stable output key that the KMS releases per measurement, so a restart does not change the signer.
+
 ## Repo layout
 
 Use one Cargo workspace. The deterministic crates have no I/O dependencies, so they can be tested, fuzzed and later run in a zkVM unchanged.
@@ -322,7 +489,8 @@ verified-book/
   crates/
     types/        # wire formats, canonical encoding, hashing (no I/O)
     book/         # matching core (no I/O, no_std-friendly)
-    state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, roots
+    state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, change sets
+    merkle/       # sparse Merkle tree, bulk build, proofs, leaf blinding (no I/O)
     lightclient/  # commit-certificate + validator-set verification
     crypto/       # HPKE envelope, signatures, domain separation
     sequencer/    # single-validator block producer (PoC), ingress API
@@ -330,6 +498,7 @@ verified-book/
     attest/       # configfs-tsm quote generation, REPORTDATA binding
     kms/          # dcap-qvl verification, policy, epoch-key release
     client/       # order signing + encryption SDK, load generator
+    feed/         # market-data relay: fan-out, history, gap fill (untrusted)
   image/          # reproducible TD guest image build + expected measurements
   tests/          # replay equivalence, cross-replica, property tests
 ```
@@ -352,11 +521,11 @@ verified-book/
 Build outside the TEE first, behind traits for quote generation and key release, then move onto TDX. Each milestone has a test that must pass before the next one starts.
 
 1. **M1: Deterministic core.** Build `types`, `book` and `state`, plus a mock light client.
-    - Acceptance: replaying the same 1M-order log twice, and in two processes, yields identical `state_root` at every height. Property tests hold: no crossed book, conserved balances, monotonic nonces.
+    - Acceptance: replaying the same 1M-order log twice, and in two processes, yields identical `state_root` at every height. Property tests hold: no crossed book, conserved balances, monotonic nonces. A tree bulk-built from a snapshot's leaves has the same root as one maintained incrementally. A benchmark reports merkleization cost per block at 10k, 100k and 1M leaf changes per second.
 2. **M2: Crypto and inputs.** Add HPKE envelopes, order signatures, deterministic rejections, and a single-validator sequencer emitting `FinalizedBlock`s.
     - Acceptance: tampered, replayed, expired and undecryptable inputs each produce the expected recorded rejection. A block with a bad certificate halts processing.
 3. **M3: Commitments and replicas.** Add signed `BlockCommitment`s, snapshots, and two replicas plus a divergence checker.
-    - Acceptance: killing a replica and restoring from a snapshot reaches the same commitments. Injected nondeterminism is caught at the first divergent height.
+    - Acceptance: killing a replica and restoring from a snapshot reaches the same commitments. Injected nondeterminism is caught at the first divergent height. A blue/green switch at an announced height produces no gap in commitments. Recovery time is reported. The market-data feed hashes match `market_data_hash` across replicas.
 4. **M4: TDX on GCP.** Build a reproducible guest image, configfs-tsm quotes, a dcap-qvl KMS with policy, and epoch-key release.
     - Acceptance: a TD with a modified binary, or with DEBUG on, is refused a key. Published expected measurements match the running TD's quote.
 5. **M5: Latency and load.** Run the client SDK and load generator end to end.
