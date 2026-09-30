@@ -1,0 +1,404 @@
+# Verified TEE Order Book — Implementation Plan
+
+Sep 30, 2026 · Paul O'Leary
+
+## Purpose
+
+This plan breaks the [design](verified-tee-order-book-design.md) into implementation chunks. Each chunk has a defined scope, tests, and validation criteria that must hold before the next chunk depends on it. The design's milestones (M1–M6) are still the outer checkpoints; the chunks here are finer-grained steps toward them.
+
+The two things we most need to learn are **how fast** the system is, and **how it fails**. So the plan front-loads the harness that measures both, and every chunk reports numbers and passes robustness tests. Functionality alone is not done.
+
+## Principles
+
+- **Harness before features.** The workload generator, replay runner, benchmark harness and fault-injection tools come first. Every later chunk plugs into them.
+- **Two kinds of criteria.**
+  - **Gates** are pass/fail: correctness, determinism, and how the system behaves under failure. A chunk is not done until every gate passes.
+  - **Measurements** are numbers the chunk must report against a provisional budget. Missing a budget doesn't fail the chunk. It triggers a decision: optimize, redesign, or revise the budget.
+- **One workload corpus.** Every chunk runs the same seeded, versioned workloads, so numbers are comparable across chunks and over time.
+- **Measure stages, not just totals.** Every stage of the pipeline is timestamped, so a regression can be traced to where it happened.
+- **Outside the TEE first.** Chunks 0–8 run on ordinary machines behind the `Quote` and `KeyRelease` traits. TDX arrives in chunk 9, which lets us compare TDX against a non-TDX baseline directly.
+
+## Chunk map
+
+```mermaid
+flowchart LR
+  C0[0 Harness and workloads] --> C1[1 Types and encoding]
+  C1 --> C2[2 Matching core]
+  C1 --> C4[4 Merkle tree]
+  C1 --> C5[5 Crypto ingress]
+  C2 --> C3[3 State machine]
+  C4 --> C3
+  C5 --> C6[6 Sequencer and light client]
+  C3 --> C7[7 Commitments, snapshots, replicas]
+  C6 --> C7
+  C7 --> C8[8 Market data and sessions]
+  C7 --> C9[9 TDX, attestation, KMS]
+  C8 --> C10[10 End-to-end performance and soak]
+  C9 --> C10
+  C10 --> C11[11 Upgrades]
+  C10 --> C12[12 Malachite]
+```
+
+Chunks 2, 4 and 5 can proceed in parallel once chunk 1 lands.
+
+| Chunk | Design milestone |
+| --- | --- |
+| 0–4 | M1: Deterministic core |
+| 5–6 | M2: Crypto and inputs |
+| 7–8 | M3: Commitments and replicas |
+| 9 | M4: TDX on GCP |
+| 10 | M5: Latency and load |
+| 11–12 | M6: Malachite, plus upgrades |
+
+## Provisional performance budgets
+
+These are starting assumptions to check against, not commitments. Each one is revised once the owning chunk has real numbers.
+
+| Stage | Provisional budget | Owning chunk | Why it matters |
+| --- | --- | --- | --- |
+| Matching (single market, one core) | ≥ 1M order operations/s | 2 | Should never be the bottleneck |
+| `apply` excluding crypto and hashing | ≥ 500k txs/s | 3 | Serial critical path |
+| Merkle update | ≤ 0.2 core at 100k leaf changes/s | 4 | Design estimate, about 2 µs per leaf |
+| Decrypt and verify an envelope | Measure; expect roughly 10–20k/s per core | 5 | **Likely the real bottleneck**; see below |
+| Certificate verification | ≤ 1 ms per block with 100 validators | 6 | Per-block fixed cost |
+| Recovery from snapshot | ≤ 30 s at 1M live orders | 7 | Failover window |
+| Order-to-ack, order-to-final | Report p50/p99/p99.9 | 10 | The headline number |
+
+**Crypto, not matching, is the expected bottleneck.** Each envelope costs an X25519 decapsulation plus an Ed25519 verification, tens of microseconds together, while a match costs well under a microsecond. Because of this, chunk 5 splits processing into two stages:
+
+1. A **parallel pre-validation stage**. It is stateless: decrypt, decode and verify the signature for every tx in a block, across cores.
+2. The **serial `apply` stage**, which runs in block order.
+
+Pre-validation results are indexed by position in the block, so the output is identical regardless of thread scheduling. Every replica pays this cost, so it bounds throughput for the whole system.
+
+## Testing toolkit
+
+| Technique | Used for | Tools |
+| --- | --- | --- |
+| Property tests | Book and state invariants | `proptest` |
+| Differential tests | Book against a naive reference model | Custom `O(n)` reference book |
+| Fuzzing | Decoders, envelope handling, `apply` on arbitrary blocks | `cargo-fuzz` (libFuzzer) |
+| Golden vectors | Encoding, hashing, signatures, HPKE, Merkle roots | Checked-in fixtures |
+| Replay equivalence | Determinism across runs, processes and builds | Replay runner (chunk 0) |
+| Deterministic simulation | Sequencer, replicas and KMS under faults | `turmoil` or `madsim`, seeded |
+| Chaos on real infrastructure | Kills, partitions and disk loss on GCP | Scripts plus the fault injector (chunk 0) |
+| Soak | Leaks, drift and slow degradation | 24h+ runs (chunk 10) |
+| Microbenchmarks | Per-component performance | `criterion`, with CI regression checks |
+| End-to-end load | Latency and throughput | Open-loop generator, HDR histograms |
+
+**Deterministic simulation testing** is the main robustness tool for the distributed parts. The sequencer, replicas, KMS and clients run in one process on a simulated network and clock, with seeded fault schedules: drops, delays, reordering, crashes and restarts. Any failure reproduces exactly from its seed. The approach follows FoundationDB and TigerBeetle.
+
+## Definition of done (every chunk)
+
+- All gates pass in CI.
+- Measurements are recorded in `bench/results/<chunk>/` with machine type, commit, workload version and raw histograms.
+- Microbenchmarks are wired into CI regression checks with an explicit noise threshold.
+- New fuzz targets run for at least 1 CPU-hour with no findings. Their corpora are checked in.
+- The design doc is updated for anything the chunk changed or learned.
+
+---
+
+## Chunk 0: Harness and workloads
+
+**Goal.** Build the tools that every later chunk uses to measure and break the system.
+
+**Build**
+
+- **Workload generator.** Seeded and versioned; it emits canonical input logs. Profiles:
+  - *Market maker*: quote churn, 90%+ cancel/replace.
+  - *Taker flow*: market and IOC orders against resting depth.
+  - *Mixed*: realistic proportions across many markets and accounts.
+  - *Burst*: 10× the base rate for short windows.
+  - *Pathological*: everything at one price level, very deep levels, CancelAll storms, one account generating most of the flow, maximum-size blocks.
+  - *Adversarial*: invalid signatures, replays, stale nonces, undecryptable envelopes, mixed with valid flow.
+- **Replay runner.** Feeds a log through any stage, records a per-height digest of every output, and diffs two runs, reporting the first divergent height.
+- **Stage tracing.** Timestamps at ingress, block inclusion, finality, TD receipt, pre-validation, apply, ack, commitment and snapshot, with low enough overhead to leave on during benchmarks.
+- **Load generator.** Open-loop, so it doesn't suffer from coordinated omission. It records HDR histograms.
+- **Fault injector.** A trait-level hook for dropping, delaying or corrupting I/O and for crashing at named points. Used in simulation and on real machines.
+- **CI.** Tests, fuzz smoke runs, and benchmark regression tracking.
+
+**Gates**
+
+- The same seed and workload version produce byte-identical logs on two machines.
+- The replay runner detects a single injected bit flip at the correct height.
+- The load generator reproduces a target arrival rate within 1% for 10 minutes, and records latencies correctly under a deliberate stall (the coordinated-omission check).
+
+**Measurements**
+
+- Tracing overhead per event, and harness throughput ceilings, so that later results aren't limited by the tooling.
+
+## Chunk 1: Types and canonical encoding
+
+**Goal.** Freeze the wire formats and hashing that every other crate depends on.
+
+**Build**
+
+- `types`: `Order`, `SignedOrder`, `Envelope`, `Block`, `CommitCertificate`, `FinalizedBlock`, `BlockCommitment`, and the `Tx` variants, including account registration, withdrawals and market config (from the review notes).
+- Canonical borsh encoding. Decoding rejects trailing bytes and non-canonical input.
+- Domain-separated hashing helpers.
+
+**Gates**
+
+- Golden vectors for every type: encode, decode and hash.
+- Round-trip property test: `decode(encode(x)) == x`, and every successful decode re-encodes to the same bytes.
+- Decoder fuzzing: no panics, and no input accepted that doesn't re-encode identically.
+
+**Measurements**
+
+- Encode and decode throughput per type, and encoded sizes, which feed the envelope size class.
+
+## Chunk 2: Matching core
+
+**Goal.** A single-threaded price-time book, correct and fast enough never to be the bottleneck.
+
+**Build**
+
+- A `BTreeMap` of price levels per side, with a FIFO over a slab arena at each level. The order index uses a deterministic hasher.
+- Limit, Market (with a protection limit), IOC, PostOnly, Cancel and CancelAll. Self-trade prevention by cancelling the taker. Integer tick, lot and fee arithmetic.
+
+**Gates**
+
+- **Differential test.** Across millions of generated operations, every fill and every book state matches a naive reference book.
+- **Invariants.** The book is never crossed after an operation. Quantity is conserved: filled plus resting plus cancelled equals submitted. Priority holds: no later order at the same price fills before an earlier one. Fees never credit more than they debit.
+- **Pathological workloads.** These finish with bounded memory and no quadratic behavior, confirmed by a scaling test at 10×, 100× and 1000× level depth.
+
+**Measurements**
+
+- Operations/s per order type on a single core; latency distribution per operation, including p99.9, since deep sweeps are the tail.
+- Memory per resting order; cancel cost at deep levels.
+
+## Chunk 3: State machine
+
+**Goal.** A pure `apply(state, FinalizedBlock)` with balances, nonces and deterministic rejections, which produces a per-block change set.
+
+**Build**
+
+- `state` crate: accounts, balances, locked amounts, a nonce window, market config, and a mock light client.
+- Recorded rejections for every reason code.
+- Change-set output: the final value of every key touched in the block, handed to the Merkle worker in chunk 4.
+
+**Gates**
+
+- **Replay determinism.** A 1M-order mixed workload replayed twice in one process, in two processes, and in two builds (debug and release) gives identical per-height output digests.
+- **Invariants.** Balances are conserved across all accounts, including fees. Nonces never go backwards. Every tx produces exactly one recorded outcome.
+- **Determinism lint.** A CI check fails the build on `HashMap` with `RandomState`, floats, `SystemTime`, `Instant` or `rand` inside `state`, `book` or `merkle`.
+- **Fuzzing.** Arbitrary well-formed blocks never panic `apply`.
+
+**Measurements**
+
+- `apply` throughput excluding crypto and hashing.
+- Change-set size per block for each workload profile, which feeds the Merkle budget.
+
+## Chunk 4: Merkle tree
+
+**Goal.** An incremental, history-independent sparse Merkle tree that stays within the hashing budget.
+
+**Build**
+
+- `merkle` crate: a binary sparse Merkle tree with path compression and domain-separated SHA-256. It supports batch updates from change sets, bulk build from sorted leaves, and inclusion and non-inclusion proofs.
+- Leaf blinding with a PRF over a test `blinding_key`.
+- A commit worker that consumes change sets in height order, pipelined behind `apply`.
+
+**Gates**
+
+- **History independence.** Random update sequences that reach the same final state give the same root, including one maintained incrementally against one bulk-built from the final leaves.
+- **Proofs.** Every inclusion proof verifies; proofs for absent keys verify as non-inclusion; proofs against a stale root fail.
+- **Blinding.** Leaves with the same value at different keys or versions hash differently.
+- **Golden roots** for fixed leaf sets.
+
+**Measurements**
+
+- Update cost per changed leaf, at 10k, 100k and 1M leaves in the tree.
+- CPU fraction at 10k, 100k and 1M leaf changes/s, against the 0.2-core budget.
+- Bulk-build time at 1M and 10M leaves; memory per leaf.
+- Pipeline lag between `apply` finishing a block and its root being ready, at peak workload.
+- **Decision point:** if the budget is missed, evaluate the K-block `state_root` knob in the design, or a 16-ary tree.
+
+## Chunk 5: Crypto ingress
+
+**Goal.** Envelope decryption and order verification at the throughput the system needs, with every failure recorded.
+
+**Build**
+
+- `crypto` crate: HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) with the envelope header in the AAD, and Ed25519 using ZIP-215 via `ed25519-consensus`.
+- The parallel pre-validation stage: a thread pool whose results are indexed by position in the block and consumed in order by `apply`.
+- A client SDK for encrypting and signing orders.
+
+**Gates**
+
+- **Adversarial workload.** Every tampered, replayed, expired, wrong-epoch and undecryptable input yields the expected rejection code at the expected position.
+- **Parallel equals serial.** Pre-validation with 1, 2, 8 and 32 threads produces identical outputs.
+- **Test vectors.** HPKE vectors from RFC 9180 and ZIP-215 vectors pass; signatures that single and batch verification disagree on are handled identically everywhere.
+- **Fuzzing.** Arbitrary envelope bytes never panic and always produce a recorded rejection.
+
+**Measurements**
+
+- Decrypt and verify throughput per core, and how it scales from 1 to N cores.
+- Ed25519 batch verification speed-up at the expected batch sizes.
+- **Decision point:** the throughput ceiling for the whole system at a given core count. This number sets the targets for chunk 10.
+
+## Chunk 6: Sequencer and light client
+
+**Goal.** A single-validator sequencer emitting `FinalizedBlock`s, and a TD-side light client that treats them exactly like Malachite output.
+
+**Build**
+
+- `sequencer`: ingress API with stateless checks, block cutting by interval or size, a durable log, and streaming to replicas.
+- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned validator set, and `ValidatorSetChange` with an explicit activation delay.
+- TD-side handling: discard invalid blocks and keep waiting; halt only on proof of equivocation.
+
+**Gates**
+
+- **Invalid input.** A bad signature, insufficient voting power, the wrong `prev_hash`, a height gap, or a non-monotonic time: each is discarded without advancing state, and the TD resumes when a valid block arrives.
+- **Equivocation.** Two valid certificates for one height halt the TD with evidence recorded.
+- **Crash recovery.** Killing the sequencer at every named crash point loses no finalized block and never produces two different blocks at one height.
+- **Simulation.** Across 10k seeded runs with drops, delays and reordering between the sequencer and two TDs, every TD applies the same block sequence.
+
+**Measurements**
+
+- Certificate verification time for validator sets of 1, 4, 16 and 100.
+- Block-cut latency and durable-log write latency (p50/p99).
+- Latency from ingress to finalized block, at a range of block intervals.
+
+## Chunk 7: Commitments, snapshots and replicas
+
+**Goal.** Replicas that agree, survive restarts, and catch divergence at the height where it happens.
+
+**Build**
+
+- `td-node` running outside TDX: the stream-in, pre-validate, apply, commit and sign pipeline, with signed `BlockCommitment`s.
+- Encrypted snapshots every N blocks, restore plus replay, and a rule that the TD serves clients only once it has caught up.
+- Two or more replicas, a divergence checker, and failover of the serving role.
+
+**Gates**
+
+- **Kill tests.** Killing a replica at every named crash point (mid-apply, mid-hash, mid-snapshot-write), then restoring, reproduces identical commitments.
+- **Stale and corrupt snapshots.** An old snapshot restores and replays forward correctly. A corrupted or truncated snapshot is rejected, and the TD falls back to an older snapshot or to genesis.
+- **Divergence injection.** A deliberate nondeterminism bug in one replica is detected at the first divergent height, and signing stops.
+- **Simulation.** Across 10k seeded runs with crashes, restarts and network faults across the sequencer and three replicas, there is no divergence and every replica eventually catches up.
+- **Serving rule.** A replica restored from a stale snapshot refuses client queries until it reaches the latest certified height.
+
+**Measurements**
+
+- Recovery time (snapshot load, tree rebuild, replay) at 100k, 1M and 10M live orders, for several values of N.
+- Snapshot size, and how much snapshot writes slow `apply`, at peak workload.
+- Failover time for the serving role, as seen by a client.
+
+## Chunk 8: Market data and client sessions
+
+**Goal.** A public feed that can be verified, and private per-account sessions.
+
+**Build**
+
+- A market-data message produced by `apply` (L2 deltas, trades, and a full image every M blocks), with its hash in `BlockCommitment`.
+- `feed` relay: fan-out, history, gap fill.
+- Per-account sessions over TLS with a mock attestation (real RA-TLS arrives in chunk 9): open orders, balances, fills.
+
+**Gates**
+
+- **Feed consistency.** Feed hashes match across replicas at every height. A client rebuilding the book from a full image plus deltas matches the TD's L2 view exactly.
+- **Tamper detection.** A relay that alters a message is caught by checking against commitments.
+- **Gap handling.** A subscriber that misses heights detects the gap and recovers from the relay.
+- **Privacy.** No per-account or L3 data appears in the feed. This is checked by scanning feed output for identifiers from the workload.
+
+**Measurements**
+
+- Feed size per block for each workload; relay fan-out capacity; latency from block to subscriber.
+- A leakage study on thin markets: how often an L2 change reveals a single order, under each mitigation (top N levels, bucketing, every k blocks).
+
+## Chunk 9: TDX, attestation and KMS
+
+**Goal.** The same `td-node` running inside GCP TDX, receiving keys only when attested.
+
+**Build**
+
+- A reproducible guest image, with expected MRTD and RTMR values published per build.
+- `attest`: configfs-tsm quotes with the output and TLS keys bound in REPORTDATA.
+- `kms`: `dcap-qvl` verification, a policy file, and release of the epoch, snapshot and blinding keys.
+- Real RA-TLS, including quote verification in the client SDK.
+
+**Gates**
+
+- **Reproducibility.** Two independent builds produce identical measurements, and they match the quote of the running TD.
+- **Negative policy tests.** The KMS refuses keys to:
+  - a modified binary,
+  - a TD with DEBUG enabled,
+  - a quote whose TCB status is outside policy,
+  - a REPORTDATA mismatch,
+  - a replayed quote nonce.
+- **Restart in TDX.** Killing a TDX replica and restoring it reproduces identical commitments.
+- **Clients.** A client refuses to connect to a TD whose quote fails policy.
+
+**Measurements**
+
+- Boot-to-serving time: boot, attestation, key release, restore and catch-up.
+- TDX overhead compared with a non-TDX VM of the same machine type, for each stage from chunks 2–8. TDX-specific costs to watch: memory encryption, and bounce buffering on disk and network I/O.
+
+## Chunk 10: End-to-end performance and soak
+
+**Goal.** The headline numbers, and evidence that they hold up over time and under failures.
+
+**Build**
+
+- The full GCP deployment: a sequencer, three TDX replicas in two or more zones, the KMS, a relay, and load generators in the same region.
+- A matching non-TDX baseline deployment.
+- A dashboard that breaks latency down by stage.
+
+**Gates**
+
+- **Soak.** 24 hours under a mixed workload at 70% of measured peak, with no divergence, no memory growth beyond the steady state, and no increase in p99 latency.
+- **Chaos during the soak.** Replica kills, sequencer restarts, a zone-level network partition between replicas, and a KMS outage during a replica restart. Every failure is followed by recovery with no divergence. During the KMS outage, the restarting replica waits for keys and never serves.
+- **Forced host maintenance.** A GCP maintenance event on a serving replica fails over without the client losing any fills.
+
+**Measurements**
+
+- Order-to-ack and order-to-final latency at p50, p99 and p99.9, across a sweep of offered load up to saturation. Reported for TDX and for the non-TDX baseline.
+- Maximum sustainable throughput, and which stage saturates first.
+- Latency for each workload profile, especially burst and market maker.
+- **Decision point:** set real performance targets from these numbers to replace the provisional budgets.
+
+## Chunk 11: Upgrades
+
+**Goal.** Code upgrades with no gap in commitments.
+
+**Build**
+
+- A switch height announced in a finalized block. Shadow-mode boot of the new measurement. KMS policy that releases the snapshot and blinding keys to approved successor measurements.
+- A deterministic state migration applied at the switch height (tested with a deliberate format change).
+
+**Gates**
+
+- A blue/green switch under load: no gap in commitments, and no client-visible errors beyond reconnecting.
+- A historical replay across the switch, using each version for its own height range, reproduces every commitment.
+- The new measurement cannot get keys before policy approves it. The old measurement stops signing after the switch height.
+
+**Measurements**
+
+- Switchover latency spike, and time spent in shadow mode catching up.
+
+## Chunk 12: Malachite
+
+**Goal.** Replace the single validator with a real validator set, without changing `state` or `book`.
+
+**Build**
+
+- A small Malachite validator set producing the same `FinalizedBlock` type. `lightclient` reuses Malachite's certificate verification.
+
+**Gates**
+
+- There is no diff to `state`, `book` or `merkle`.
+- Validator-set rotation is verified by the TD across several changes.
+- Simulation and chaos: replicas stay consistent when validators crash or partition, as long as more than two-thirds of voting power is up.
+
+**Measurements**
+
+- Latency from ingress to finality at 4 and 7 validators, compared with a single validator. The change in end-to-end latency from chunk 10.
+
+---
+
+## Open questions for the plan
+
+- [ ] Choose between `turmoil` and `madsim` for simulation, or build a thin custom one. This affects how the I/O traits are written in chunks 6–7.
+- [ ] Machine types for benchmarks: pin one C3 size for all comparisons.
+- [ ] Workload realism: is there real order flow (anonymized) we can model the profiles on?
+- [ ] Where benchmark results live over time: files in the repo, or a small time-series store.
