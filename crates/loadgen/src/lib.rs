@@ -8,7 +8,9 @@
 //! known as coordinated omission.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -289,24 +291,51 @@ pub struct MockConfig {
     pub stalls: Vec<Stall>,
 }
 
+/// What a mock target actually did, as opposed to what it was configured to
+/// do. Sleeps overshoot on loaded machines, so tests should check the load
+/// generator against this ground truth.
+#[derive(Debug, Default)]
+pub struct MockObserved {
+    /// For each stall that took effect: (configured start, actual resume),
+    /// both relative to the start of the run.
+    pub stalls: Mutex<Vec<(u64, u64)>>,
+    /// After a stall: requests served until the queue first emptied, and the
+    /// time that took. Their ratio is the service time while the server is hot.
+    pub drain: Mutex<Option<(u64, u64)>>,
+}
+
 /// A single FIFO server on its own thread, with a fixed service time and
 /// optional stalls. Requests queue while it is busy or stalled.
 pub struct MockTarget {
     tx: Option<Sender<Request>>,
+    submitted: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl MockTarget {
     pub fn spawn(cfg: MockConfig, ctx: RunContext) -> Self {
+        Self::spawn_observed(cfg, ctx, Arc::default())
+    }
+
+    pub fn spawn_observed(cfg: MockConfig, ctx: RunContext, observed: Arc<MockObserved>) -> Self {
         let (tx, rx) = mpsc::channel::<Request>();
+        let submitted = Arc::new(AtomicU64::new(0));
+        let queued = submitted.clone();
         let handle = thread::spawn(move || {
             let clock = ctx.clock;
+            let mut served = 0u64;
+            // While draining the backlog after a stall: (resumed at, served at resume).
+            let mut draining: Option<(u64, u64)> = None;
             while let Ok(req) = rx.recv() {
                 let now = clock.now_ns();
                 for s in &cfg.stalls {
                     let (from, to) = (ctx.start_ns + s.at_ns, ctx.start_ns + s.at_ns + s.len_ns);
                     if (from..to).contains(&now) {
                         wait_until(&clock, to);
+                        let resumed = clock.now_ns();
+                        let mut stalls = observed.stalls.lock().unwrap_or_else(|e| e.into_inner());
+                        stalls.push((s.at_ns, resumed - ctx.start_ns));
+                        draining = Some((resumed, served));
                     }
                 }
                 let busy_until = clock.now_ns() + cfg.service_ns;
@@ -317,10 +346,19 @@ impl MockTarget {
                     id: req.id,
                     done_ns: clock.now_ns(),
                 });
+                served += 1;
+                if let Some((resumed, at_resume)) = draining
+                    && served == queued.load(Ordering::Acquire)
+                {
+                    let drain = (served - at_resume, clock.now_ns() - resumed);
+                    *observed.drain.lock().unwrap_or_else(|e| e.into_inner()) = Some(drain);
+                    draining = None;
+                }
             }
         });
         MockTarget {
             tx: Some(tx),
+            submitted,
             handle: Some(handle),
         }
     }
@@ -329,6 +367,7 @@ impl MockTarget {
 impl Target for MockTarget {
     fn submit(&mut self, req: Request) {
         if let Some(tx) = &self.tx {
+            self.submitted.fetch_add(1, Ordering::Release);
             let _ = tx.send(req);
         }
     }

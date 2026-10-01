@@ -1,9 +1,9 @@
 //! Chunk 0 gates for the load generator. These are timing tests: they run
 //! one at a time, and CI runs them in release mode.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use loadgen::{MockConfig, MockTarget, NullTarget, RunOptions, Schedule, Stall, run};
+use loadgen::{MockConfig, MockObserved, MockTarget, NullTarget, RunOptions, Schedule, Stall, run};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -39,15 +39,16 @@ fn reproduces_target_rate_within_one_percent() {
 
 /// Gate: latencies are recorded correctly under a deliberate stall.
 ///
-/// 5k requests/s (one every 200 us) for 4 s against a server with service
-/// time `s` of about 20 us, which stalls for 1 s at t = 2 s. The i-th request
-/// queued behind the stall arrives at 2 s + i * 200 us and completes at
-/// 3 s + i * s, so its latency is 1 s - i * (200 us - s). For s between
-/// 20 and 50 us that gives:
+/// 5k requests/s (one every `g` = 200 us) for 4 s against a FIFO server
+/// that stalls at t = 2 s. The check uses what the server actually did:
+/// its stall lasted `d` (configured as 1 s, but sleeps overshoot on loaded
+/// machines), and it then drained the backlog at `s` per request (about
+/// 20 us of work plus overhead, measured by the server while hot). The
+/// i-th request queued behind the stall waits about
+/// `d - i * (g - s)`, which predicts:
 ///
-/// - p99 (i = 200): 0.960 to 0.970 s
-/// - p90 (i = 2000): 0.640 to 0.700 s
-/// - requests over 0.5 s: 0.5 s / (200 us - s) = 2,778 to 3,333
+/// - p99 (i = 1% of requests) and p90 (i = 10%)
+/// - the number of requests waiting over 0.5 s: (d - 0.5 s) / (g - s)
 ///
 /// A closed-loop generator would record one slow request instead.
 #[test]
@@ -61,22 +62,54 @@ fn stall_is_not_hidden_by_coordinated_omission() {
             len_ns: SEC,
         }],
     };
-    let report = run(&schedule, |ctx| MockTarget::spawn(cfg, ctx), RunOptions::default());
+    let observed = Arc::new(MockObserved::default());
+    let obs = observed.clone();
+    let report = run(
+        &schedule,
+        |ctx| MockTarget::spawn_observed(cfg, ctx, obs),
+        RunOptions::default(),
+    );
     println!("{report}");
     assert_eq!(report.completed, schedule.len());
 
-    let q = |p: f64| report.latency.value_at_quantile(p);
-    assert!(
-        q(0.5) < 2 * MS,
-        "p50 {} ns: requests outside the stall should be fast",
-        q(0.5)
+    let stalls = observed.stalls.lock().unwrap().clone();
+    assert_eq!(stalls.len(), 1, "the stall should take effect exactly once");
+    let d = (stalls[0].1 - stalls[0].0) as f64;
+    assert!((SEC as f64..1.5 * SEC as f64).contains(&d), "stall lasted {d} ns");
+    let p50 = report.latency.value_at_quantile(0.5);
+    assert!(p50 < 2 * MS, "p50 {p50} ns: requests outside the stall should be fast");
+    let (drained, drain_ns) = observed.drain.lock().unwrap().expect("the backlog should drain");
+    let s = drain_ns as f64 / drained as f64;
+    let g = 200_000.0;
+    let n = schedule.len() as f64;
+    println!("observed stall {:.1} ms, service {:.1} us", d / 1e6, s / 1e3);
+
+    let within = |got: u64, want: f64, tol: f64, what: &str| {
+        let err = (got as f64 - want).abs() / want;
+        assert!(
+            err < tol,
+            "{what}: got {got}, model {want:.0} ({:+.1}%)",
+            100.0 * (got as f64 / want - 1.0)
+        );
+    };
+    within(
+        report.latency.value_at_quantile(0.99),
+        d - 0.01 * n * (g - s),
+        0.03,
+        "p99",
     );
-    assert!((940 * MS..1_010 * MS).contains(&q(0.99)), "p99 {} ns", q(0.99));
-    assert!((620 * MS..720 * MS).contains(&q(0.90)), "p90 {} ns", q(0.90));
+    within(
+        report.latency.value_at_quantile(0.90),
+        d - 0.10 * n * (g - s),
+        0.05,
+        "p90",
+    );
     let over_half_second = report.latency.count_between(500 * MS, u64::MAX);
-    assert!(
-        (2_700..3_400).contains(&over_half_second),
-        "{over_half_second} requests over 0.5 s"
+    within(
+        over_half_second,
+        (d - 0.5 * SEC as f64) / (g - s),
+        0.05,
+        "requests over 0.5 s",
     );
 }
 

@@ -10,7 +10,7 @@ Sep 30, 2026. Recorded with the commit that adds this file.
 
 | Gate | Result | Evidence |
 | --- | --- | --- |
-| Same seed and version give byte-identical logs on two machines | **Pass on macOS arm64, debug and release.** Linux x86_64 is confirmed when CI first runs. | `workload/tests/workload.rs::golden_log_digests`: 10 profiles checked against checked-in SHA-256 digests |
+| Same seed and version give byte-identical logs on two machines | **Pass**: macOS arm64 (debug and release, locally and in CI) and Linux x86_64 (CI) | `workload/tests/workload.rs::golden_log_digests`: 10 profiles checked against checked-in SHA-256 digests |
 | Replay runner detects a single injected bit flip at the correct height | **Pass** | `replay/tests/replay.rs::bit_flip_is_detected_at_the_correct_height`: about 4,000 flips (every bit of 11 entries, including 8 that start a block, plus 1,000 random), each checked against an independent oracle for the first affected height |
 | Load generator reproduces a target rate within 1% for 10 minutes | **Pass**: see below | `loadgen/tests/gates.rs::reproduces_target_rate_within_one_percent` with `LOADGEN_GATE_SECS=600` |
 | Load generator records latencies correctly under a deliberate stall | **Pass** | `loadgen/tests/gates.rs::stall_is_not_hidden_by_coordinated_omission` |
@@ -30,6 +30,10 @@ send lag  n=12000000 p50=0.0us p90=0.0us p99=6.0us p99.9=2658.3us max=49840.1us
 The rate is exact over 12M requests, and 99% of sends go out within 6 µs of their intended time. The tail (p99.9 of 2.7 ms, and one 50 ms stall) came from other load on the laptop descheduling the sending thread. Such delays are recorded as send lag and count toward latency, which is the point of an open-loop generator. On the benchmark machines, the tail should be checked with the generator pinned to dedicated cores.
 
 ### Stall gate
+
+The first CI run failed this gate on the macOS runner. The generator was right, but the test's bounds assumed the mock server behaved exactly as configured. On the runner, the mock's 1 s stall lasted about 1.1 s (sleep overshoot), and its per-request time differed from the local machine. The test now checks the generator against what the mock actually did: the mock records when it really resumed, and how fast it drained the backlog while hot. The model then predicts p99, p90 and the number of requests over 0.5 s within 3–5%. It passes locally, and with every core saturated by background load.
+
+The original run:
 
 5,000 requests/s for 4 s against a 20 µs mock server that stalls for 1 s at t = 2 s:
 
@@ -77,6 +81,5 @@ Two fixes came out of this:
 
 ## Not done yet
 
-- **Cross-machine determinism** is confirmed only when CI runs the golden digests on Linux x86_64.
 - **Fuzzing:** the definition of done asks for 1 CPU-hour per new fuzz target (`workload_log`, `trace`, `fault_plan`). CI runs each for 2 minutes. The full run needs `cargo-fuzz` installed locally or a longer CI job.
 - **Benchmark regression check:** `scripts/bench-compare.py` runs on pull requests. It has not run yet, because nothing has been compared against a base.
