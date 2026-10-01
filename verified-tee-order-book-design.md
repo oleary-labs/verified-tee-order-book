@@ -135,45 +135,75 @@ Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519
 
 **Envelope size**
 
-Every byte per order is paid for in block size, leader bandwidth, propagation time and notary hashing, so envelope size directly affects latency (see Ingress, ordering and data availability). The format above keeps the current trust model. Two session-based variants go further:
+Every byte per order is paid for in block size, leader bandwidth, propagation time and notary hashing, so envelope size directly affects latency (see Ingress, ordering and data availability). The per-order HPKE envelope above keeps the original trust model. Order channels (below) go further:
 
 | Option | Bytes per order in a block | Per-order crypto in the TD | Anti-spam | What notaries learn |
 | --- | --- | --- | --- | --- |
 | Original draft (32-byte keys, `u64` fields, separate `client_id`) | ~300–400 | X25519 + Ed25519 | Open | Depends on the anti-spam choice |
-| **Compact** (above) | 151, plus anti-spam | X25519 + Ed25519 | Open; an account signature would add 68 bytes and reveal the account | Depends on the anti-spam choice |
-| **Sessions, signed orders** | 113 | ChaCha20-Poly1305 + Ed25519 | Built in: per-session rate limits | Which orders share a session |
-| **Sessions, unsigned orders** | 49 | ChaCha20-Poly1305 only | Built in | Which orders share a session |
+| **Per-order HPKE** (above): the fallback path | 151 | X25519 + Ed25519 | Per-IP limits at notary endpoints | Nothing beyond arrival metadata |
+| **Order channel, signed orders**: the primary path | 113 | ChaCha20-Poly1305 + Ed25519 | Per-channel limits at the sequencer | Nothing, if headers are blinded; otherwise which orders share a channel |
+| Order channel, unsigned orders: an option | 49 | ChaCha20-Poly1305 only | Per-channel limits at the sequencer | As above |
 
-At the 60,000-tx blocks measured for Malachite, those are 18–24 MB, 9.1 MB or more, 6.8 MB and 2.9 MB per block.
+At the 60,000-tx blocks measured for Malachite, those are 18–24 MB, 9.1 MB, 6.8 MB and 2.9 MB per block.
 
-**Sessions.** A client does one HPKE exchange per session instead of one per order:
+**Order channels**
 
-1. The client submits an `OpenSession` tx, HPKE-encrypted to the epoch key and signed by the account, so notaries never learn which account opened it. The session ID is derived from the public `enc` (for example, its first 4 bytes), so notaries can compute it without decrypting. The TD derives a session key from the HPKE exchange and rejects colliding IDs deterministically.
-2. Each order is then sealed with the session key:
+An order channel (a *channel* for short) is a symmetric key that one account sets up once, through the log, and then uses to seal many orders. It is the TLS or WireGuard pattern of one asymmetric handshake followed by cheap symmetric encryption, with one difference: the handshake is a finalized transaction, so every TD replica, and any auditor replaying the log, derives the same key. A key negotiated directly with one TD would exist only in that replica, and replay could not reproduce it.
+
+A channel is not a network connection: it survives reconnects, sequencer failover and TD restarts, and can be used over any number of connections. It is not a login: the account key still signs every order. An account can hold several channels at once (for example, one per trading process) and can rotate them.
+
+Each TD replica holds, per channel:
+
+| Field | Meaning |
+| --- | --- |
+| `id: u32` | Assigned by the TD, sequentially, so IDs never collide |
+| `account` | The one account the channel belongs to |
+| `key` | 32-byte channel key. Secret: excluded from `state_root`, included in encrypted snapshots |
+| `seq` window | Which sequence numbers have been used |
+| `expires_at` | A block height, capped by policy |
+
+Lifecycle:
+
+1. **Open.** The client submits an `OpenChannel` tx, HPKE-encrypted to the epoch key, so neither the sequencer nor notaries learn which account opened it. When it finalizes, every replica derives the channel key from the HPKE exchange (as an HPKE exported secret), assigns the next ID, and records the channel. The client learns its ID through its private results from the TD. The channel is usable from the next block, like every other change to pre-validation's key context.
+2. **Use.** Each order is sealed with the channel key and signed by the account key.
+3. **End.** A `CloseChannel` tx, or expiry. Replicas then delete the key.
 
 ```rust
-struct SessionEnvelope {                // 112 bytes
-    session: u32,
-    seq: u32,                           // AEAD nonce, replay protection and order ID
-    ciphertext: [u8; 104],              // SessionOrder (88 bytes) plus 16-byte tag
+struct OpenChannel {                    // inside an HPKE envelope; only ever seen inside a TD
+    account: u32,
+    nonce: u64,                         // account nonce: replay protection for the open itself
+    ingress_pk: Ed25519Pk,              // authenticates the client's connections to the sequencer
+    expires_at: u32,                    // requested expiry height, capped by policy
+    sig: Ed25519Sig,                    // account key, over the fields above and the HPKE enc
 }
-struct SessionOrder {                   // 88 bytes; the account comes from the session
+struct ChannelEnvelope {                // 112 bytes
+    channel: u32,                       // header may be blinded by the sequencer (see below)
+    seq: u32,                           // AEAD nonce, replay protection and order ID
+    ciphertext: [u8; 104],              // ChannelOrder (88 bytes) plus 16-byte tag
+}
+struct ChannelOrder {                   // 88 bytes; the account comes from the channel
     expiry_height: u32,
-    body: OrderBody,                    // Cancel targets (session, seq)
-    sig: Ed25519Sig,                    // over chain ID, session, seq and body
+    body: OrderBody,                    // Cancel targets (channel, seq)
+    sig: Ed25519Sig,                    // account key, over chain ID, channel, seq and body
 }
 ```
 
-What sessions change:
+The AEAD uses the channel key, `seq` as its nonce, and the chain ID, `channel` and `seq` as AAD. The TD accepts any unused `seq` within a window, not only the next one, so a proposer reordering two orders in a block can't cause spurious rejections.
 
-- **Cost.** They remove the X25519 decapsulation from every order, which is the larger part of per-order crypto. Pre-validation becomes a symmetric decryption plus one signature check that can be batch-verified.
-- **Anti-spam.** They answer the open anti-spam question. Notaries rate-limit per session ID. Garbage ciphertexts under a session become attributable, because the TD records `DECRYPT` against that session and can close it. Only `OpenSession` itself needs a fee or rate token, and that is a low-frequency tx.
-- **Privacy cost.** Notaries can link orders within a session by count and timing, though not to an account. That is better than account-signature anti-spam, which reveals the account on every order, and worse than per-order HPKE with anonymous tokens. Clients limit linkage by rotating sessions.
-- **Key lifetime.** Session keys live in TD state (excluded from `state_root`, included in encrypted snapshots) and expire with the session. A leaked key exposes that session's orders, not an epoch's.
+**Ingress authentication.** The TD gives the sequencer each new channel's `(id, ingress_pk)`, signed with its output key. Clients authenticate their connections to the sequencer by signing a challenge with the ingress key, and the sequencer accepts a channel's envelopes only over that channel's authenticated connections. The sequencer can therefore rate-limit per channel without learning the account or holding the channel key. And a `DECRYPT` failure under a channel is attributable to its owner (given an honest sequencer), so the TD can close the channel. Without this, anyone could send garbage under a victim's channel ID. Notary endpoints can't authenticate channels, so they rate-limit per IP, and failures on that path are not attributed.
 
-**Unsigned session orders** drop the 64-byte signature and rely on the session AEAD for authenticity. Per-order crypto then drops to about a microsecond, which removes pre-validation as a latency and throughput concern. The cost is independent verifiability of authorization. Anyone holding the session key, including the TD and any auditor given it, could produce an order that authenticates as the account, and an auditor can no longer check each order's authorization without trusting the TD. The TD is already trusted to execute correctly, so the marginal trust cost is about audit, not safety. It is still a change to the rule that authenticity always comes from signatures.
+**Header blinding (optional).** The sequencer already sees connection metadata, so channel IDs tell it nothing new. Notaries, however, would see `(channel, seq)` on every order and could link a channel's orders. To prevent that, the sequencer XORs each header with a pad derived from a header key it shares with the TDs and the order's position in its batch: `PRF(header_key, producer, batch seq, index)`. Notaries see 8 fresh random bytes per order; the TD knows the position and removes the pad before looking up the key. This costs no bytes and one PRF evaluation per order. The header key comes from the KMS, which is one more reason to run the sequencer in a TD. Notaries' own batches are not blinded, so clients on the fallback path who care about linkage use per-order HPKE envelopes.
 
-**Recommendation:** adopt sessions with signed orders (113 bytes) as the target format, and keep unsigned orders as an option if latency measurements show per-order signature checks on the critical path.
+**What channels change:**
+
+- **Size and cost.** 113 bytes instead of 151, and no X25519 decapsulation per order, which is the larger part of per-order crypto. That roughly halves the TD's pre-validation cores.
+- **Anti-spam.** Per-channel limits at the sequencer, on authenticated connections. Only `OpenChannel` needs a fee or rate token, and it is a low-frequency tx.
+- **Key lifetime.** A leaked channel key exposes that channel's orders, not an epoch's. Channel lifetime is capped by policy.
+- **Fallback.** Per-order HPKE envelopes remain valid everywhere, for clients without a channel and on the notary path.
+
+**Unsigned channel orders** drop the 64-byte signature and rely on the channel AEAD for authenticity. That gives 49 bytes and about a microsecond of per-order crypto. The cost is independent verifiability: anyone holding the channel key, including the TD and any auditor given it, could produce an order that authenticates as the account, so an auditor could no longer check each order's authorization without trusting the TD. With batches streaming to the TDs and pre-validated on arrival, signature checks finish before finality as long as there are enough cores: about 1–3 cores at 110k tx/s with batch verification. They cost cores, not latency. So signatures stay, unless measurements show pre-validation can't keep pace.
+
+**Decision:** order channels with signed orders are the primary format. Per-order HPKE envelopes are the fallback. Header blinding and the lifetime cap are open (see open questions).
 
 **3. Batch (what batch producers emit)**
 
@@ -187,7 +217,7 @@ struct BatchHeader {
     sig: Ed25519Sig,                // producer's signature over the fields above
 }
 struct Batch { header: BatchHeader, txs: Vec<Tx> }
-// Tx = Envelope | SessionEnvelope | OpenSession | RegisterAccount | RotateKey
+// Tx = Envelope | ChannelEnvelope | OpenChannel | CloseChannel | RegisterAccount | RotateKey
 //    | OracleUpdate | Deposit | Withdraw | MarketConfig | NotarySetChange
 ```
 
@@ -238,12 +268,12 @@ None of these roles decrypts, validates order contents, or executes.
 
 The sequencer is a service we run, and it is centrally controlled: we concede that, and design so its misbehavior is provable and bounded. It can still be physically distributed, with regional ingress points feeding one logical ordering. It provides the low-latency path.
 
-1. Accept envelopes and run stateless checks only: size, known `key_epoch` or session, and rate limits.
-2. Cut a batch every 10–50 ms or at a size cap, whichever comes first. Sign it and chain it to the previous batch.
+1. Accept envelopes and run stateless checks only: size, known `key_epoch` or channel, and rate limits. Accept a channel's envelopes only over connections authenticated with that channel's ingress key.
+2. Cut a batch every 10–50 ms or at a size cap, whichever comes first. Optionally blind channel headers. Sign the batch and chain it to the previous one.
 3. Deliver the batch to every notary and every TD replica as soon as it is cut. This section describes push delivery; notaries pulling batches is the alternative under discussion (see open questions).
 4. Return a receipt to each client (see Receipts).
 
-Rate limiting and anti-spam happen here, once, instead of on every notary. With sessions, the sequencer limits per session ID without learning identities.
+Rate limiting and anti-spam happen here, once, instead of on every notary. The sequencer limits per order channel without learning identities (see Order channels).
 
 The sequencer can see arrival metadata, delay or reorder envelopes before batching, censor, or go offline. It cannot read, alter or forge orders. Receipts make censorship and reordering provable, and direct submission to notaries bounds their effect. Optionally, the sequencer runs in a TD, so attestation proves it runs strict arrival-order code with no delay logic. The host can still delay packets before they reach it, so receipts remain the backstop.
 
@@ -297,7 +327,7 @@ The fallback path gets a later position. That is acceptable, because it exists f
 
 **Bandwidth**
 
-Every batch goes to every notary and every TD replica. At 110k tx/s of 113-byte session envelopes, that is about 12 MB/s to each recipient, or about 1 Gbps total out of the sequencer with 7 notaries and 3 replicas. At this scale full replication is fine. If sequencer egress becomes the limit, erasure-coding the fan-out is the known next step.
+Every batch goes to every notary and every TD replica. At 110k tx/s of 113-byte channel envelopes, that is about 12 MB/s to each recipient, or about 1 Gbps total out of the sequencer with 7 notaries and 3 replicas. At this scale full replication is fine. If sequencer egress becomes the limit, erasure-coding the fan-out is the known next step.
 
 **Latency path**
 
@@ -343,10 +373,10 @@ Caveats:
 
 **What the measurements mean for this design**
 
-- **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and the session variants are 113 or 49 bytes (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
+- **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and order channels are 113 bytes, or 49 unsigned (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
 - **Latency matters more than throughput.** A rough order-to-final estimate at the 500 ms target is half an interval waiting for the next block (about 290 ms), plus block build, propagation and consensus, plus the TD's pre-validation and apply. If the build and check costs are sequential rather than pipelined, that exceeds a second. The 200 ms target trades about a third of throughput for a much shorter wait, and is likely the better fit for an order book. Choose the block-time target from measured submit-to-commit p50 and p99, not from throughput.
-- **Latency levers on our side:** ordering batch digests instead of transactions (consensus carries kilobytes, not megabytes), compact envelopes, sessions (cheaper per-order crypto), and pre-validation as batches stream in. Together these remove most of the block build and check cost and most of the TD's contribution after finality.
-- **Notary ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every notary. Rate limiting at the sequencer, per session, avoids that.
+- **Latency levers on our side:** ordering batch digests instead of transactions (consensus carries kilobytes, not megabytes), compact envelopes, order channels (cheaper per-order crypto), and pre-validation as batches stream in. Together these remove most of the block build and check cost and most of the TD's contribution after finality.
+- **Notary ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every notary. Rate limiting at the sequencer, per order channel, avoids that.
 - **Multiple sequencer instances.** The TD assumes one totally ordered log, because balances, nonces and margin are shared across markets. Batches offer a natural answer: several sequencer instances each produce a batch chain, and the block's deterministic order merges them into one log. This still needs confirming against the multi-sequencer plan before chunk 3 of the implementation plan.
 
 **Next measurements to ask for**
@@ -367,10 +397,10 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 1. **Verify finality and data.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current notary set's voting power over `block_hash`. Check that every referenced batch's data matches its header's `data_root`, and that each header's producer signature and chain link are valid; fetch missing data from any notary. On failure, reject the block and stop; never skip it.
 2. **Apply set changes.** Apply `NotarySetChange` txs only after the block that carries them is verified under the old set.
 3. **Pre-validate (parallel).** Run the stateless checks for every tx in the block, spread across cores (see Pre-validation below):
-    1. Envelope: decrypt (HPKE with the epoch key, or the session key), decode, and verify the signature against the account's registered key.
+    1. Envelope: decrypt (HPKE with the epoch key, or the channel key after removing any header blinding), decode, and verify the signature against the account's registered key.
     2. OracleUpdate: verify against pinned oracle keys.
     3. Deposit: verify the attestor-quorum signature. (An inclusion proof against settlement-chain state would need light-client state, so it would move to `apply`.)
-4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: nonce or session sequence, expiry against the block height, market and epoch, and balance. Then pass valid orders to the matching core.
+4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: nonce or channel `seq`, expiry against the block height, market and epoch, and balance. Then pass valid orders to the matching core.
 5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
 
 > **Review:**
@@ -380,10 +410,10 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 **Pre-validation**
 
-Crypto, not matching, bounds throughput. With per-order HPKE, each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. Sessions remove the decapsulation (see Envelope size). So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
+Crypto, not matching, bounds throughput. With per-order HPKE, each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. Order channels remove the decapsulation (see Order channels). So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
 
-- **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys, the account registry, the session table, and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
-- **Key context is fixed per block.** Changes to epoch keys, account keys, sessions, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
+- **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys, the account registry, the channel table, and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
+- **Key context is fixed per block.** Changes to epoch keys, account keys, channels, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
 - **Indexed results.** The stage produces one result per tx position: a decoded, verified payload, or a `DECRYPT` or `SIG` rejection. `apply` consumes the results strictly in block order. Thread count and scheduling therefore cannot affect outputs: `apply(state, block, prevalidate(block))` is still a pure function of the state and the block.
 - **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`.
 - **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order.
@@ -422,11 +452,12 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 | --- | --- | --- | --- | --- |
 | In | Batches | Sequencer, notaries | Producer signature, hash chain, `data_root` | Every 10–50 ms per producer |
 | In | `FinalizedBlock` | Notaries | Commit certificate, hash chain | Every block |
-| In | Epoch, snapshot and blinding keys | KMS | Released only after a quote check, encrypted to the TD | Boot, key rotation |
+| In | Epoch, snapshot, Merkle blinding and header keys | KMS | Released only after a quote check, encrypted to the TD | Boot, key rotation |
 | In | Snapshot | Untrusted storage | AEAD, checked against a signed commitment | Boot only |
 | Out | `SignedCommitment` | Replicas, settlement | TD output-key signature | Every block |
 | Out | Market data feed | Public relays | Hash committed in `BlockCommitment` | Every block |
 | Out | Per-account results and queries | Clients | RA-TLS session | Per order or query |
+| Out | New channels' ingress keys | Sequencer | TD output-key signature | Blocks that open channels |
 | Out | Snapshot | Untrusted storage | AEAD with a KMS-released snapshot key | Every N blocks |
 | Out | Quote and key registration | KMS, settlement | TDX quote | Boot |
 
@@ -753,8 +784,10 @@ Build outside the TEE first, behind traits for quote generation and key release,
 
 ## Open questions
 
-- [ ] Anti-spam envelope: account signature (simple, leaks identity to notaries), fee proof, anonymous rate-limit tokens, or per-session rate limits (see Envelope size)?
-- [ ] Envelope format: compact per-order HPKE (151 bytes), sessions with signed orders (113 bytes, recommended), or sessions with unsigned orders (49 bytes)?
+- [x] Envelope format: order channels with signed orders (113 bytes) as the primary path; per-order HPKE (151 bytes) as the fallback.
+- [ ] Anti-spam for `OpenChannel` and for per-order HPKE on notary endpoints: fee proof, anonymous rate-limit tokens, or per-IP limits?
+- [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
+- [ ] Order channel lifetime cap: one key epoch, 24 hours, or other?
 - [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
 - [ ] Batch delivery: does the sequencer push batches, or do notaries pull them? Pull puts notaries in control of their intake; push saves a request round trip.

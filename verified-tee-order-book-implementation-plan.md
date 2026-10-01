@@ -246,7 +246,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Build**
 
-- `sequencer`: ingress API with stateless checks, per-session rate limits, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
+- `sequencer`: ingress API with stateless checks, connection authentication and per-channel rate limits, optional header blinding, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
 - `notary`: durable batch store; a direct-submission endpoint that acts as a batch producer; the availability check before voting; batch acks and availability certificates; the inclusion rule with bound k; deterministic order within a block; block production.
 - The availability and inclusion rules as pure functions of a notary's local view, so the simulation can run them with 4–7 simulated notaries before Malachite arrives in chunk 12.
 - `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned notary set, `NotarySetChange` with an explicit activation delay, and batch-header verification (producer signature, chain link, `data_root`).
