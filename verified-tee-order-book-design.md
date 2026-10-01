@@ -79,7 +79,7 @@ The design goal is that no single party above can forge an order, reorder finali
 
 ## Wire formats
 
-There are four layers: a signed order, an encrypted envelope around it, a signed batch of envelopes from a batch producer, and a block of batch digests finalized by consensus. Orders are sign-then-encrypt, so neither batch producers nor notaries can read or alter them. Serialization is a canonical binary encoding with no maps or floats (borsh or bincode with fixed-int encoding; pick one and freeze it).
+There are four layers: a signed order, an encrypted envelope around it, a signed batch of envelopes from a batch producer, and a block of batch digests finalized by consensus. Orders are sign-then-encrypt, so neither batch producers nor notaries can read or alter them. Serialization is canonical borsh, with no maps or floats (see Encoding and hashing). The `types` crate is the source of truth for every layout, and size tests pin the byte counts given here.
 
 **1. Signed order (plaintext, only ever seen inside a TD)**
 
@@ -97,7 +97,7 @@ enum OrderBody {                        // 1-byte tag
         price_ticks: u64,               // limit price; protection limit for Market
         qty_lots: u64,
     },
-    Cancel { target_nonce: u64 },       // 8 bytes
+    Cancel { target: OrderId },         // 9 bytes: Nonce(u64) | Channel { channel: u32, seq: u32 }
     CancelAll { market: u16 },          // 2 bytes
 }
 struct SignedOrder { order: Order, sig: Ed25519Sig }   // at most 100 bytes
@@ -108,7 +108,7 @@ The signature covers the canonical encoding of `Order` plus a domain separator n
 Choices that keep the order small:
 
 - **Account index, not public key.** `account` is a 4-byte index into an account registry, maintained by `RegisterAccount` and `RotateKey` txs. Pre-validation looks up the signing key in the registry as of the start of the block, so it stays stateless within the block (see Pre-validation). This saves 28 bytes over a 32-byte key or key hash.
-- **The nonce is the order ID.** Clients cancel by nonce, so there is no separate `client_id`.
+- **The nonce is the order ID.** Clients cancel by nonce, so there is no separate `client_id`. Orders sent on an order channel are identified by `(channel, seq)` instead, so a cancel's target is an `OrderId` that covers both.
 - **Expiry by height.** `expiry_height` bounds how long a delayed order can still execute, in 4 bytes. Block time is still available to the book for anything that needs a clock.
 - **Price and quantity stay `u64`.** `u32` would save 8 more bytes but would constrain tick and lot ranges per market.
 
@@ -164,17 +164,26 @@ Each TD replica holds, per channel:
 
 Lifecycle:
 
-1. **Open.** The client submits an `OpenChannel` tx, HPKE-encrypted to the epoch key, so neither the sequencer nor notaries learn which account opened it. When it finalizes, every replica derives the channel key from the HPKE exchange (as an HPKE exported secret), assigns the next ID, and records the channel. The client learns its ID through its private results from the TD. The channel is usable from the next block, like every other change to pre-validation's key context.
+1. **Open.** The client submits an `OpenChannel` account operation, HPKE-encrypted to the epoch key, so neither the sequencer nor notaries learn which account opened it. When it finalizes, every replica derives the channel key from the HPKE exchange (as an HPKE exported secret), assigns the next ID, and records the channel. The client learns its ID through its private results from the TD. The channel is usable from the next block, like every other change to pre-validation's key context.
 2. **Use.** Each order is sealed with the channel key and signed by the account key.
 3. **End.** A `CloseChannel` tx, or one of the collection rules below. Replicas then delete the key.
 
 ```rust
-struct OpenChannel {                    // inside an HPKE envelope; only ever seen inside a TD
+// Account operations travel in their own envelope class: 176-byte padded
+// plaintext, 226-byte envelope. They are rare, so size matters little, and
+// notaries learn only that some account operation happened.
+struct AccountOpEnvelope { key_epoch: u16, enc: [u8; 32], ciphertext: [u8; 192] }
+struct AccountOp {                      // at most 173 bytes; only ever seen inside a TD
     account: u32,
-    nonce: u64,                         // account nonce: replay protection for the open itself
-    ingress_pk: Ed25519Pk,              // authenticates the client's connections to the sequencer
-    expires_at: u32,                    // requested expiry height, capped by policy
-    sig: Ed25519Sig,                    // account key, over the fields above and the HPKE enc
+    nonce: u64,                         // shares the account's nonce space with per-order HPKE orders
+    body: AccountOpBody,
+    sig: Ed25519Sig,                    // account key, over the fields above, key_epoch and the HPKE enc
+}
+enum AccountOpBody {
+    OpenChannel { ingress_pk: Ed25519Pk, expires_at: u32 },  // channel key derives from this envelope's enc
+    CloseChannel { channel: u32 },
+    RotateKey { new_pubkey: Ed25519Pk, possession: Ed25519Sig },  // closes all of the account's channels
+    Withdraw { asset: u16, amount: u64, destination: [u8; 32] },
 }
 struct ChannelEnvelope {                // 112 bytes
     channel: u32,                       // header may be blinded by the sequencer (see below)
@@ -236,6 +245,13 @@ Mechanics:
 
 **Decision:** order channels with signed orders are the primary format. Per-order HPKE envelopes are the fallback. Header blinding and the lifetime cap are open (see open questions).
 
+**Encoding and hashing**
+
+- **Canonical borsh.** Decoding rejects trailing bytes, unknown enum tags and invalid packed fields (`side_kind`'s reserved bits). Lists that must be sorted are checked: certificate signatures and deposit attestations by index, and notary keys for uniqueness. Fixed-size plaintexts are zero-padded, and non-zero padding is rejected. Every accepted encoding re-encodes to the same bytes.
+- **Domain separation.** Every hash and every signed message is tied to one of a fixed set of domains (order, channel order, account op, batch header, block, vote, commitment, Merkle leaf and node, and so on). Signed messages are `len || tag || chain_id || borsh(payload)`. With SHA-256, hashes are `H(len || tag || data)`. With BLAKE3, each domain uses keyed mode with a key derived once from its tag, which keeps a 64-byte Merkle node to a single compression.
+- **Ordered trees.** `data_root` and `outcomes_root` are ordered binary Merkle trees with RFC 6962's shape: an unpaired last node is promoted, not duplicated, so every list has a distinct root. Leaves and internal nodes use different domains. The sparse state tree is separate (see State merkleization).
+- **Protocol hash.** All hashing goes through one alias in the `types` crate, `ProtocolHash`: SHA-256 by default, BLAKE3 behind a feature. Golden vectors are kept for both. The choice is open until the chunk 1 hash spike has x86 numbers (see open questions).
+
 **3. Batch (what batch producers emit)**
 
 ```rust
@@ -248,8 +264,9 @@ struct BatchHeader {
     sig: Ed25519Sig,                // producer's signature over the fields above
 }
 struct Batch { header: BatchHeader, txs: Vec<Tx> }
-// Tx = Envelope | ChannelEnvelope | OpenChannel | CloseChannel | RegisterAccount | RotateKey
-//    | OracleUpdate | Deposit | Withdraw | MarketConfig | NotarySetChange
+// Tx = Order(Envelope) | ChannelOrder(ChannelEnvelope) | AccountOp(AccountOpEnvelope)
+//    | RegisterAccount | Deposit | Admin (market config, channel policy)
+//    | OracleUpdate | NotarySetChange
 ```
 
 Each producer's batches form a hash chain, so a producer that signs two different batches with the same `seq` has equivocated, and the two headers are the proof. `data_root` is a Merkle root, so a client can be given an inclusion proof for its envelope (see Receipts).
@@ -590,7 +607,7 @@ Price levels and book ordering are *not* committed separately. They are fully de
 
 **Hashing**
 
-- Use SHA-256 for both trees. C3 (Sapphire Rapids) CPUs accelerate it with SHA-NI, and the main zkVMs have SHA-256 precompiles. BLAKE3 is faster on a CPU but costs more in a zkVM.
+- Use the protocol hash (SHA-256 or BLAKE3, still open; see Encoding and hashing). On Apple silicon, SHA-256 with hardware instructions is about 1.6× faster than BLAKE3 for our small inputs. The x86 comparison on C3 is pending. ZK-friendliness no longer favors either decisively, since proof systems have moved away from ZK-specialized hashes.
 - Domain-separate leaves and internal nodes (`0x00 || …` for leaves, `0x01 || left || right` for internal nodes) to prevent second-preimage attacks on the tree.
 - Rough budget, to be confirmed in M1: on the order of 100 ns per 64-byte hash with SHA-NI gives about 2 µs per changed leaf in the worst case. At 100k leaf changes per second, that is about 0.2 of a core.
 
@@ -830,7 +847,8 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Retention: how long notaries keep batch data, and whether archival nodes take over after TD snapshots cover it.
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
-- [ ] Canonical encoding: borsh or bincode?
+- [x] Canonical encoding: borsh.
+- [ ] Protocol hash: SHA-256 or BLAKE3. Decide from the chunk 1 spike's x86 numbers and the settlement target (on-chain Merkle proof checks on an EVM chain favor SHA-256).
 - [ ] TD guest image: build our own reproducible image, or start on dstack and replace it later?
 - [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.
 - [ ] TCB recovery playbook: what happens to live TDs when Intel downgrades a platform's TCB status.

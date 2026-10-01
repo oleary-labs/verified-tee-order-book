@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 workload = { path = "../crates/workload" }
 replay = { path = "../crates/replay" }
 faults = { path = "../crates/faults" }
+types = { path = "../crates/types" }
 
 [[bin]]
 name = "workload_log"
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "fault_plan"
 path = "fuzz_targets/fault_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "types_decode"
+path = "fuzz_targets/types_decode.rs"
 test = false
 doc = false
 bench = false

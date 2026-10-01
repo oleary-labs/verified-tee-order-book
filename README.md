@@ -8,7 +8,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunk 0 (test and measurement harness) is in place. No order-book code exists yet.
+Chunks 0 (test and measurement harness) and 1 (wire formats and canonical encoding) are in place. No matching or state code exists yet.
 
 ## Layout
 
@@ -20,6 +20,8 @@ Chunk 0 (test and measurement harness) is in place. No order-book code exists ye
 | `crates/stagetrace` | Per-stage timestamps and stage-to-stage latency histograms |
 | `crates/loadgen` | Open-loop load generator that doesn't suffer from coordinated omission |
 | `crates/faults` | Deterministic fault injection: crash points, faulty readers and writers |
+| `crates/types` | Wire formats, canonical borsh encoding, domain-separated hashing, ordered Merkle trees |
+| `crates/adapter` | Turns workload intents into wire-format orders and genesis transactions |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
@@ -27,7 +29,8 @@ Chunk 0 (test and measurement harness) is in place. No order-book code exists ye
 ## Build and test
 
 ```sh
-cargo test --workspace --release   # all tests and chunk 0 gates
+cargo test --workspace --release   # all tests and gates
+cargo test -p types -p adapter --features types/blake3   # with BLAKE3 as the protocol hash
 cargo bench --workspace            # microbenchmarks
 cd fuzz && cargo +nightly fuzz run workload_log
 ```
@@ -59,6 +62,9 @@ $V replay bad.wlog -o c.trace; $V diff a.trace c.trace
 # Open-loop load: constant rate, or a workload's own arrival times.
 $V loadgen --rate 50000 --duration-secs 10
 $V loadgen --log mm.wlog --target mock --service-us 20 --stall-at-ms 5000 --stall-ms 1000
+
+# SHA-256 vs BLAKE3 on this machine.
+$V hash-spike
 
 # Kill test: abort the process on the 3rd write to the log.
 VTOB_FAULTS="mode=abort;log.write:nth=3:crash" $V gen -o crash.wlog

@@ -16,6 +16,7 @@ replay.workspace = true
 stagetrace.workspace = true
 loadgen.workspace = true
 faults.workspace = true
+types.workspace = true
 clap.workspace = true
 
 [lints]

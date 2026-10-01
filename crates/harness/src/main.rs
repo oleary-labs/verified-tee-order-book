@@ -87,6 +87,8 @@ enum Cmd {
         #[arg(long, default_value_t = 1_000)]
         stall_ms: u64,
     },
+    /// Compare SHA-256 and BLAKE3 on the shapes the protocol hashes.
+    HashSpike,
     /// Measure the cost of recording one stage-trace event.
     TraceBench {
         #[arg(long, default_value_t = 10_000_000)]
@@ -268,6 +270,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             println!("{report}");
         }
+        Cmd::HashSpike => hash_spike(),
         Cmd::TraceBench { events } => {
             let mut t = Tracer::with_capacity(MonotonicClock::new(), events as usize);
             let started = Instant::now();
@@ -284,4 +287,77 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn hash_spike() {
+    use types::hash::{Blake3, Domain, Hash32, HashFunction, Sha256, hash_parts_with};
+    use types::merkle::{DATA, node_hash_with, root_with};
+
+    fn per_op<F: FnMut(u64)>(iters: u64, mut f: F) -> f64 {
+        let t = Instant::now();
+        for i in 0..iters {
+            f(i);
+        }
+        t.elapsed().as_nanos() as f64 / iters as f64
+    }
+
+    fn run<H: HashFunction>(leaves_60k: &[Hash32], leaves_1m: &[Hash32]) {
+        let (mut l, r) = ([1u8; 32], [2u8; 32]);
+        let node = per_op(2_000_000, |_| l = node_hash_with::<H>(DATA, &l, &r));
+        let mut tx = [7u8; 113];
+        let leaf = per_op(2_000_000, |i| {
+            tx[0] = i as u8;
+            std::hint::black_box(hash_parts_with::<H>(Domain::DataLeaf, &[&tx]));
+        });
+        let ms = |leaves: &[Hash32]| {
+            let t = Instant::now();
+            std::hint::black_box(root_with::<H>(DATA, leaves));
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let (r60k, r1m) = (ms(leaves_60k), ms(leaves_1m));
+        println!(
+            "{:<7} node(64B) {node:6.1} ns   leaf(113B) {leaf:6.1} ns   root(60k) {r60k:6.2} ms   root(1M) {r1m:7.1} ms",
+            H::NAME
+        );
+    }
+
+    println!("arch {} ({})", std::env::consts::ARCH, cpu_features());
+    let leaves = |n: u64| -> Vec<Hash32> {
+        (0..n)
+            .map(|i| hash_parts_with::<Sha256>(Domain::DataLeaf, &[&i.to_le_bytes()]))
+            .collect()
+    };
+    let (l60k, l1m) = (leaves(60_000), leaves(1_000_000));
+    for _ in 0..2 {
+        // Second pass is the one to read; the first warms caches and clocks.
+        run::<Sha256>(&l60k, &l1m);
+        run::<Blake3>(&l60k, &l1m);
+    }
+}
+
+fn cpu_features() -> String {
+    #[allow(unused_mut)]
+    let mut f: Vec<&str> = Vec::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sha") {
+            f.push("sha-ni");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            f.push("avx2");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            f.push("avx512f");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            f.push("sha2");
+        }
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            f.push("neon");
+        }
+    }
+    f.join(", ")
 }

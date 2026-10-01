@@ -29,15 +29,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # Release: timing gates (loadgen) and the bit-flip sweep need optimized code.
       - run: cargo test --workspace --release
+      # The alternative protocol hash must stay tested and golden too.
+      - run: cargo test --release -p types -p adapter --features types/blake3
       # Debug: determinism must not depend on the build profile.
-      - run: cargo test -p detrand -p workload
+      - run: cargo test -p detrand -p workload -p types -p adapter
+      # Hash spike (chunk 1): SHA-256 vs BLAKE3 on this runner's CPU. Informational.
+      - run: cargo run --release -q -p harness -- hash-spike
 
   fuzz:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target: [workload_log, trace, fault_plan]
+        target: [workload_log, trace, fault_plan, types_decode]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

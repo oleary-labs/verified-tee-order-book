@@ -134,15 +134,20 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Freeze the wire formats and hashing that every other crate depends on.
 
+**Status.** Built; gates pass. The protocol hash (SHA-256 or BLAKE3) is still open, pending x86 spike numbers. Results are in [`bench/results/chunk1`](bench/results/chunk1/results.md).
+
 **Build**
 
 - `types`: `Order`, `SignedOrder`, `Envelope`, `Block`, `CommitCertificate`, `FinalizedBlock`, `BlockCommitment`, and the `Tx` variants, including account registration, withdrawals and market config (from the review notes).
 - Canonical borsh encoding. Decoding rejects trailing bytes and non-canonical input.
-- Domain-separated hashing helpers.
+- Domain-separated hashing helpers, behind one swappable protocol-hash alias.
+- **Workload adapter:** chunk 0 intents to plaintext `Order`s plus genesis transactions, so chunks 2 and 3 run the shared corpus. Crypto-dependent faults are carried forward for chunk 5.
+- **Hash spike:** SHA-256 vs BLAKE3 on our shapes (64-byte nodes, ~113-byte leaves, 60k- and 1M-leaf roots), locally and on CI's x86 runner.
 
 **Gates**
 
-- Golden vectors for every type: encode, decode and hash.
+- Golden vectors for every type: encode, decode and hash, under both protocol hashes.
+- Byte sizes match the design: 151 bytes per per-order HPKE tx, 113 per channel tx, 100 for a padded `SignedOrder`, 142 per batch header.
 - Round-trip property test: `decode(encode(x)) == x`, and every successful decode re-encodes to the same bytes.
 - Decoder fuzzing: no panics, and no input accepted that doesn't re-encode identically.
 

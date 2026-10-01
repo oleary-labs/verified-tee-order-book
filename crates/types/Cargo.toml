@@ -1,0 +1,32 @@
+[package]
+name = "types"
+description = "Wire formats, canonical encoding and domain-separated hashing (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# Selects BLAKE3 as the protocol hash instead of SHA-256. The choice is
+# global: every crate in a build must agree on it.
+blake3 = []
+
+[dependencies]
+borsh.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "codec"
+harness = false
+
+[[bench]]
+name = "hash_spike"
+harness = false
+
+[lints]
+workspace = true

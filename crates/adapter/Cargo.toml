@@ -1,0 +1,15 @@
+[package]
+name = "adapter"
+description = "Turns workload intents into wire-format orders and genesis transactions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+workload.workspace = true
+types.workspace = true
+borsh.workspace = true
+
+[lints]
+workspace = true

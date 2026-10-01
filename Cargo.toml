@@ -17,9 +17,12 @@ replay = { path = "crates/replay" }
 stagetrace = { path = "crates/stagetrace" }
 loadgen = { path = "crates/loadgen" }
 faults = { path = "crates/faults" }
+types = { path = "crates/types" }
+adapter = { path = "crates/adapter" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"
+blake3 = "1.8"
 hdrhistogram = { version = "7.5", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
 criterion = "0.8"
