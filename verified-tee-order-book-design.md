@@ -4,22 +4,22 @@ Sep 30, 2026 · Paul O'Leary
 
 ## Summary
 
-We are building a private, verifiable limit order book. Matching runs inside Intel TDX trust domains (TDs) on GCP. Ordering happens outside the TD, over encrypted orders: a pre-sequencer and the validators collect orders into signed batches, and a BFT validator set (Malachite) orders batch digests while guaranteeing the batch data is available. Every TD replica consumes the same finalized, sequenced input and deterministically produces the same fills and state commitments.
+We are building a private, verifiable limit order book. Matching runs inside Intel TDX trust domains (TDs) on GCP. Ordering happens outside the TD, over encrypted orders: a sequencer collects orders into signed batches (each notary can too, as a fallback), and a BFT set of notaries running Malachite orders batch digests while guaranteeing the batch data is available. Every TD replica consumes the same finalized, sequenced input and deterministically produces the same fills and state commitments.
 
-The PoC starts with a validator set of one. The TD code verifies commit certificates from day one, so moving to a real Malachite validator set changes operators, not TD code.
+The PoC starts with a notary set of one. The TD code verifies commit certificates from day one, so moving to a real Malachite notary set changes operators, not TD code.
 
 **Goals for the PoC**
 
 - Deterministic matching: the same input log always yields byte-identical fills and state roots, across replicas and restarts.
-- Order privacy: order contents are visible only inside attested TDs, never to the pre-sequencer, validators or host.
+- Order privacy: order contents are visible only inside attested TDs, never to the sequencer, notaries or host.
 - Verifiable outputs: each batch produces a state commitment signed by a TD key that is bound to a TDX quote.
-- Consensus-ready inputs: the TD accepts only blocks carrying a valid commit certificate from a pinned validator set.
+- Consensus-ready inputs: the TD accepts only blocks carrying a valid commit certificate from a pinned notary set.
 - Latency before throughput: order-to-final latency (p50 and p99, including cancels) is the headline metric, measured end to end on GCP TDX. Throughput must comfortably exceed expected load, but is not maximized at latency's expense.
 - Compact transactions: every byte of an envelope is paid for in block size, bandwidth and propagation time, so the wire format is as tight as the trust model allows.
 
 **Non-goals for the PoC**
 
-- A production multi-validator deployment (the interfaces must support it; operating it comes later).
+- A production multi-notary deployment (the interfaces must support it; operating it comes later).
 - Settlement contracts beyond a minimal verifier stub.
 - Perps-specific risk: margin, funding and liquidations are designed for but not implemented.
 - ZK proofs of batches (the replayable log keeps this path open).
@@ -27,13 +27,13 @@ The PoC starts with a validator set of one. The TD code verifies commit certific
 
 ## Architecture
 
-Ingress, ordering, execution and authorization are separate roles. Batch producers (a pre-sequencer, and every validator) collect ciphertexts into signed batches; validators store batch data and order batch digests; TDs decrypt and match; attestors decide which code gets keys. Validators and attestors may be run by the same operators, but the roles stay logically distinct.
+Ingress, ordering, execution and authorization are separate roles. Batch producers (a sequencer, and every notary) collect ciphertexts into signed batches; notaries store batch data and order batch digests; TDs decrypt and match; attestors decide which code gets keys. Notaries and attestors may be run by the same operators, but the roles stay logically distinct.
 
 ```mermaid
 flowchart LR
-  C[Clients<br/>sign, then encrypt orders] -->|Envelopes| P[Pre-sequencer<br/>receipts, signed batches]
+  C[Clients<br/>sign, then encrypt orders] -->|Envelopes| P[Sequencer<br/>receipts, signed batches]
   C -.->|Fallback: direct submission| V
-  P -->|Batches, pushed to every validator| V[Validators<br/>store batches, order digests, finalize blocks]
+  P -->|Batches, pushed to every notary| V[Notaries<br/>store batches, order digests, finalize blocks]
   O[Oracles and deposit attestors] -->|Signed inputs| V
   V -->|FinalizedBlock + batch data| T1[TD replica A<br/>verify, decrypt, match]
   V -->|FinalizedBlock + batch data| T2[TD replica B<br/>verify, decrypt, match]
@@ -46,22 +46,22 @@ flowchart LR
 
 **Data flow for one order**
 
-1. The client signs the order, encrypts it, and submits the envelope to the pre-sequencer (or, as a fallback, to any validator).
-2. The pre-sequencer adds the envelope to its next batch (every 10–50 ms), signs the batch, streams it to every validator and TD replica, and returns a receipt to the client.
-3. Validators store the batch. A proposer references pending batches by digest, and validators vote only for blocks whose batches they hold. The block is finalized with a commit certificate.
+1. The client signs the order, encrypts it, and submits the envelope to the sequencer (or, as a fallback, to any notary).
+2. The sequencer adds the envelope to its next batch (every 10–50 ms), signs the batch, streams it to every notary and TD replica, and returns a receipt to the client.
+3. Notaries store the batch. A proposer references pending batches by digest, and notaries vote only for blocks whose batches they hold. The block is finalized with a commit certificate.
 4. Every TD replica checks the certificate and the batch data against its digests, then decrypts, validates and matches, in block order. Pre-validation has usually already run as the batch streamed in.
 5. Each replica emits the same signed `BlockCommitment`. The owning client receives its fill or rejection privately.
 6. Settlement consumes periodic checkpoints signed by an attested TD key.
 
 ## Trust and threat model
 
-The system is correct if a TD runs approved code on genuine TDX hardware and more than two-thirds of validator voting power is honest. Encryption provides privacy only; authenticity always comes from signatures.
+The system is correct if a TD runs approved code on genuine TDX hardware and more than two-thirds of notary voting power is honest. Encryption provides privacy only; authenticity always comes from signatures.
 
 | Party | Trusted for | Can still do | Mitigation |
 | --- | --- | --- | --- |
 | Client | Signing its own orders | Spam, replay its own orders | Nonces inside the signed payload; rate limits at batch producers |
-| Pre-sequencer | Low-latency ingress, arrival order | See arrival metadata (IP, timing); delay, censor or reorder before batching; go offline | Receipts and hash-chained batches make censorship and reordering provable; direct submission to any validator; forced inclusion; optionally attested FIFO code in a TD |
-| Validators | Liveness; ordering and data availability with >2/3 honest | Censor their own endpoints, order by metadata, withhold data, halt if >1/3 offline | Fixed-size ciphertexts; votes require holding referenced data; forced inclusion of available batches; any validator's endpoint works |
+| Sequencer | Low-latency ingress, arrival order | See arrival metadata (IP, timing); delay, censor or reorder before batching; go offline | Receipts and hash-chained batches make censorship and reordering provable; direct submission to any notary; forced inclusion; optionally attested FIFO code in a TD |
+| Notaries | Liveness; ordering and data availability with >2/3 honest | Censor their own endpoints, order by metadata, withhold data, halt if >1/3 offline | Fixed-size ciphertexts; votes require holding referenced data; forced inclusion of available batches; any notary's endpoint works |
 | Single proposer | Nothing beyond its round | Choose which available batches to include, within the inclusion rule | Rotation; deterministic order within the block; forced inclusion after k blocks |
 | Host / cloud (GCP) | Nothing | Drop or delay I/O, read disk and network, restart TDs | TLS terminated in the TD, encrypted log and snapshots, attestation on every restart |
 | TD code | Correct matching | Bugs are replicated to every replica | Deterministic tests, replay equivalence, review before measurement approval |
@@ -79,7 +79,7 @@ The design goal is that no single party above can forge an order, reorder finali
 
 ## Wire formats
 
-There are four layers: a signed order, an encrypted envelope around it, a signed batch of envelopes from a batch producer, and a block of batch digests finalized by consensus. Orders are sign-then-encrypt, so neither batch producers nor validators can read or alter them. Serialization is a canonical binary encoding with no maps or floats (borsh or bincode with fixed-int encoding; pick one and freeze it).
+There are four layers: a signed order, an encrypted envelope around it, a signed batch of envelopes from a batch producer, and a block of batch digests finalized by consensus. Orders are sign-then-encrypt, so neither batch producers nor notaries can read or alter them. Serialization is a canonical binary encoding with no maps or floats (borsh or bincode with fixed-int encoding; pick one and freeze it).
 
 **1. Signed order (plaintext, only ever seen inside a TD)**
 
@@ -114,7 +114,7 @@ Choices that keep the order small:
 
 > **Review:** Strictly increasing nonces force clients to submit one order at a time. The proposer can't read orders, but it can still put nonce 6 ahead of nonce 5 within a block, and then 5 fails with `NONCE`. That hurts market makers. Consider a nonce window or bitmap (for example, accept any unused nonce within `[high − W, high + W]`).
 
-**2. Encrypted envelope (what batch producers and validators see)**
+**2. Encrypted envelope (what batch producers and notaries see)**
 
 ```rust
 struct Envelope {                       // 150 bytes
@@ -135,9 +135,9 @@ Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519
 
 **Envelope size**
 
-Every byte per order is paid for in block size, leader bandwidth, propagation time and validator hashing, so envelope size directly affects latency (see Ingress, ordering and data availability). The format above keeps the current trust model. Two session-based variants go further:
+Every byte per order is paid for in block size, leader bandwidth, propagation time and notary hashing, so envelope size directly affects latency (see Ingress, ordering and data availability). The format above keeps the current trust model. Two session-based variants go further:
 
-| Option | Bytes per order in a block | Per-order crypto in the TD | Anti-spam | What validators learn |
+| Option | Bytes per order in a block | Per-order crypto in the TD | Anti-spam | What notaries learn |
 | --- | --- | --- | --- | --- |
 | Original draft (32-byte keys, `u64` fields, separate `client_id`) | ~300–400 | X25519 + Ed25519 | Open | Depends on the anti-spam choice |
 | **Compact** (above) | 151, plus anti-spam | X25519 + Ed25519 | Open; an account signature would add 68 bytes and reveal the account | Depends on the anti-spam choice |
@@ -148,7 +148,7 @@ At the 60,000-tx blocks measured for Malachite, those are 18–24 MB, 9.1 MB or 
 
 **Sessions.** A client does one HPKE exchange per session instead of one per order:
 
-1. The client submits an `OpenSession` tx, HPKE-encrypted to the epoch key and signed by the account, so validators never learn which account opened it. The session ID is derived from the public `enc` (for example, its first 4 bytes), so validators can compute it without decrypting. The TD derives a session key from the HPKE exchange and rejects colliding IDs deterministically.
+1. The client submits an `OpenSession` tx, HPKE-encrypted to the epoch key and signed by the account, so notaries never learn which account opened it. The session ID is derived from the public `enc` (for example, its first 4 bytes), so notaries can compute it without decrypting. The TD derives a session key from the HPKE exchange and rejects colliding IDs deterministically.
 2. Each order is then sealed with the session key:
 
 ```rust
@@ -167,8 +167,8 @@ struct SessionOrder {                   // 88 bytes; the account comes from the 
 What sessions change:
 
 - **Cost.** They remove the X25519 decapsulation from every order, which is the larger part of per-order crypto. Pre-validation becomes a symmetric decryption plus one signature check that can be batch-verified.
-- **Anti-spam.** They answer the open anti-spam question. Validators rate-limit per session ID. Garbage ciphertexts under a session become attributable, because the TD records `DECRYPT` against that session and can close it. Only `OpenSession` itself needs a fee or rate token, and that is a low-frequency tx.
-- **Privacy cost.** Validators can link orders within a session by count and timing, though not to an account. That is better than account-signature anti-spam, which reveals the account on every order, and worse than per-order HPKE with anonymous tokens. Clients limit linkage by rotating sessions.
+- **Anti-spam.** They answer the open anti-spam question. Notaries rate-limit per session ID. Garbage ciphertexts under a session become attributable, because the TD records `DECRYPT` against that session and can close it. Only `OpenSession` itself needs a fee or rate token, and that is a low-frequency tx.
+- **Privacy cost.** Notaries can link orders within a session by count and timing, though not to an account. That is better than account-signature anti-spam, which reveals the account on every order, and worse than per-order HPKE with anonymous tokens. Clients limit linkage by rotating sessions.
 - **Key lifetime.** Session keys live in TD state (excluded from `state_root`, included in encrypted snapshots) and expire with the session. A leaked key exposes that session's orders, not an epoch's.
 
 **Unsigned session orders** drop the 64-byte signature and rely on the session AEAD for authenticity. Per-order crypto then drops to about a microsecond, which removes pre-validation as a latency and throughput concern. The cost is independent verifiability of authorization. Anyone holding the session key, including the TD and any auditor given it, could produce an order that authenticates as the account, and an auditor can no longer check each order's authorization without trusting the TD. The TD is already trusted to execute correctly, so the marginal trust cost is about audit, not safety. It is still a change to the rule that authenticity always comes from signatures.
@@ -179,7 +179,7 @@ What sessions change:
 
 ```rust
 struct BatchHeader {
-    producer: u16,                  // 0 = pre-sequencer; otherwise validator index + 1
+    producer: u16,                  // 0 = the sequencer; otherwise notary index + 1
     seq: u64,                       // contiguous per producer
     prev: [u8; 32],                 // hash of this producer's previous header
     data_root: [u8; 32],            // Merkle root over the batch's txs, in order
@@ -188,7 +188,7 @@ struct BatchHeader {
 }
 struct Batch { header: BatchHeader, txs: Vec<Tx> }
 // Tx = Envelope | SessionEnvelope | OpenSession | RegisterAccount | RotateKey
-//    | OracleUpdate | Deposit | Withdraw | MarketConfig | ValidatorSetChange
+//    | OracleUpdate | Deposit | Withdraw | MarketConfig | NotarySetChange
 ```
 
 Each producer's batches form a hash chain, so a producer that signs two different batches with the same `seq` has equivocated, and the two headers are the proof. `data_root` is a Merkle root, so a client can be given an inclusion proof for its envelope (see Receipts).
@@ -200,14 +200,14 @@ struct Block {
     height: u64,
     prev_hash: [u8; 32],
     time_ns: u64,                   // BFT time
-    validator_set_hash: [u8; 32],
+    notary_set_hash: [u8; 32],
     batches: Vec<BatchHeader>,      // referenced by header; data travels separately
 }
 struct CommitCertificate {
     height: u64,
     round: u32,
     block_hash: [u8; 32],
-    sigs: Vec<(ValidatorIndex, Ed25519Sig)>,  // >2/3 voting power
+    sigs: Vec<(NotaryIndex, Ed25519Sig)>,  // >2/3 voting power
 }
 struct FinalizedBlock { block: Block, cert: CommitCertificate }
 ```
@@ -222,32 +222,34 @@ The exact field layout should follow Malachite's own certificate types where pra
 
 ## Ingress, ordering and data availability
 
-Transactions are never gossiped between validators. Gossip gives no guarantees about latency, ordering or censorship, and validators can't read orders anyway, so a gossiped mempool adds latency without adding fairness or security. Instead, ingress is a direct push from batch producers to every validator, and consensus orders batch digests rather than transactions. This is the data-availability pattern of a rollup, and the structure of Narwhal: dissemination is separate from ordering.
+Notaries are what Malachite calls validators. We use a different name because the role is narrower and unusual: notaries don't execute or validate order contents; they hold batch data, certify that they hold it, and finalize the order of batch digests.
+
+Transactions are never gossiped between notaries. Gossip gives no guarantees about latency, ordering or censorship, and notaries can't read orders anyway, so a gossiped mempool adds latency without adding fairness or security. Instead, ingress is a direct push from batch producers to every notary, and consensus orders batch digests rather than transactions. This is the data-availability pattern of a rollup, and the structure of Narwhal: dissemination is separate from ordering.
 
 **Roles**
 
-- **Batch producers** accept envelopes, cut them into signed, hash-chained batches, and push each batch to every validator and TD replica. The pre-sequencer is the primary producer. Every validator is also a producer for direct submissions.
-- **Validators** store every batch they receive, vote only for blocks whose batches they hold, and serve batch data to TDs, other validators and auditors.
+- **Batch producers** accept envelopes, cut them into signed, hash-chained batches, and push each batch to every notary and TD replica. The sequencer is the primary producer. Every notary is also a producer for direct submissions.
+- **Notaries** store every batch they receive, vote only for blocks whose batches they hold, and serve batch data to TDs, other notaries and auditors.
 - **The proposer** for each height references pending batches, following the ordering and inclusion rules below.
 
 None of these roles decrypts, validates order contents, or executes.
 
-**Pre-sequencer**
+**Sequencer**
 
-The pre-sequencer is a semi-trusted service we run, for the low-latency path.
+The sequencer is a service we run, and it is centrally controlled: we concede that, and design so its misbehavior is provable and bounded. It can still be physically distributed, with regional ingress points feeding one logical ordering. It provides the low-latency path.
 
 1. Accept envelopes and run stateless checks only: size, known `key_epoch` or session, and rate limits.
 2. Cut a batch every 10–50 ms or at a size cap, whichever comes first. Sign it and chain it to the previous batch.
-3. Deliver the batch to every validator and every TD replica as soon as it is cut. This section describes push delivery; validators pulling batches is the alternative under discussion (see open questions).
+3. Deliver the batch to every notary and every TD replica as soon as it is cut. This section describes push delivery; notaries pulling batches is the alternative under discussion (see open questions).
 4. Return a receipt to each client (see Receipts).
 
-Rate limiting and anti-spam happen here, once, instead of on every validator. With sessions, the pre-sequencer limits per session ID without learning identities.
+Rate limiting and anti-spam happen here, once, instead of on every notary. With sessions, the sequencer limits per session ID without learning identities.
 
-The pre-sequencer can see arrival metadata, delay or reorder envelopes before batching, censor, or go offline. It cannot read, alter or forge orders. Receipts make censorship and reordering provable, and direct submission to validators bounds their effect. Optionally, the pre-sequencer runs in a TD, so attestation proves it runs strict arrival-order code with no delay logic. The host can still delay packets before they reach it, so receipts remain the backstop.
+The sequencer can see arrival metadata, delay or reorder envelopes before batching, censor, or go offline. It cannot read, alter or forge orders. Receipts make censorship and reordering provable, and direct submission to notaries bounds their effect. Optionally, the sequencer runs in a TD, so attestation proves it runs strict arrival-order code with no delay logic. The host can still delay packets before they reach it, so receipts remain the backstop.
 
 **Direct submission (fallback)**
 
-Every validator exposes a public endpoint and acts as a batch producer for what it receives, using the same batch format and chaining. Clients use it when the pre-sequencer is down, or when they believe it is censoring them. Validator batches have tighter per-producer rate limits and a per-block size cap, so the fallback can't become a spam or bandwidth path.
+Every notary exposes a public endpoint and acts as a batch producer for what it receives, using the same batch format and chaining. Clients use it when the sequencer is down, or when they believe it is censoring them. Notary batches have tighter per-producer rate limits and a per-block size cap, so the fallback can't become a spam or bandwidth path.
 
 **Receipts**
 
@@ -259,26 +261,26 @@ A receipt is the producer's signed `BatchHeader` plus a Merkle path from the cli
 
 **Availability rule (voting)**
 
-An honest validator votes for a block only if it holds the full data of every batch the block references, and that data matches each header's `data_root`. A commit certificate needs more than two-thirds of voting power, and at most one-third is faulty, so every finalized batch is held by at least one honest validator and can be retrieved.
+An honest notary votes for a block only if it holds the full data of every batch the block references, and that data matches each header's `data_root`. A commit certificate needs more than two-thirds of voting power, and at most one-third is faulty, so every finalized batch is held by at least one honest notary and can be retrieved.
 
 This rule is essential here. The TD cannot skip a block, so a finalized reference to unavailable data would stall execution permanently. Availability must be a precondition of voting, not a check made after the fact.
 
-In the common case the rule adds no wait: producers stream batches continuously, so validators already hold them when the proposal arrives.
+In the common case the rule adds no wait: producers stream batches continuously, so notaries already hold them when the proposal arrives.
 
 **Inclusion rule (forced inclusion)**
 
 - **Chain order.** A proposer references each producer's batches in chain order: batch n+1 only after batch n is included.
-- **Availability certificates.** Validators acknowledge each batch they have stored with a signed ack. More than two-thirds of acks form an availability certificate. Acks are small, fixed-size messages, not transaction gossip; ideally they ride on consensus votes, for example as vote extensions.
-- **Bound.** A batch with an availability certificate must be included within k blocks of certification. An honest validator refuses to vote for a block that omits a batch it has seen certified more than k blocks earlier. Omission is visible, so the rule is checkable at vote time.
+- **Availability certificates.** Notaries acknowledge each batch they have stored with a signed ack. More than two-thirds of acks form an availability certificate. Acks are small, fixed-size messages, not transaction gossip; ideally they ride on consensus votes, for example as vote extensions.
+- **Bound.** A batch with an availability certificate must be included within k blocks of certification. An honest notary refuses to vote for a block that omits a batch it has seen certified more than k blocks earlier. Omission is visible, so the rule is checkable at vote time.
 
-With direct submission, this bounds censorship by any single party. A censored client submits to any validator; that validator batches the envelope; and it lands within k blocks after its batch is certified.
+With direct submission, this bounds censorship by any single party. A censored client submits to any notary; that notary batches the envelope; and it lands within k blocks after its batch is certified.
 
 **Order within a block**
 
 The order is deterministic, so proposers have no discretion:
 
-1. Pre-sequencer batches, in chain order.
-2. Validator batches, ordered by producer, then by `seq`.
+1. Sequencer batches, in chain order.
+2. Notary batches, ordered by producer, then by `seq`.
 3. Within a batch, the producer's order.
 
 The fallback path gets a later position. That is acceptable, because it exists for censorship resistance, not priority.
@@ -287,39 +289,39 @@ The fallback path gets a later position. That is acceptable, because it exists f
 
 | Failure | Effect | Recovery |
 | --- | --- | --- |
-| Pre-sequencer down | Blocks carry validator batches only; latency rises to about one proposer rotation | Clients switch to validator endpoints |
-| Pre-sequencer censors or reorders | Receipted envelopes are delayed or missing | Receipts are evidence; clients resubmit through validators |
-| Pre-sequencer equivocates | Two signed headers with the same `seq` | Validators stop accepting its batches and publish the evidence |
-| Proposer omits certified batches | Honest validators refuse to vote | The round fails and the next proposer includes them |
-| Validator withholds data | It can't vote, and can't block a commit alone | Data is fetched from any honest holder |
+| Sequencer down | Blocks carry notary batches only; latency rises to about one proposer rotation | Clients switch to notary endpoints |
+| Sequencer censors or reorders | Receipted envelopes are delayed or missing | Receipts are evidence; clients resubmit through notaries |
+| Sequencer equivocates | Two signed headers with the same `seq` | Notaries stop accepting its batches and publish the evidence |
+| Proposer omits certified batches | Honest notaries refuse to vote | The round fails and the next proposer includes them |
+| Notary withholds data | It can't vote, and can't block a commit alone | Data is fetched from any honest holder |
 
 **Bandwidth**
 
-Every batch goes to every validator and every TD replica. At 110k tx/s of 113-byte session envelopes, that is about 12 MB/s to each recipient, or about 1 Gbps total out of the pre-sequencer with 7 validators and 3 replicas. At this scale full replication is fine. If pre-sequencer egress becomes the limit, erasure-coding the fan-out is the known next step.
+Every batch goes to every notary and every TD replica. At 110k tx/s of 113-byte session envelopes, that is about 12 MB/s to each recipient, or about 1 Gbps total out of the sequencer with 7 notaries and 3 replicas. At this scale full replication is fine. If sequencer egress becomes the limit, erasure-coding the fan-out is the known next step.
 
 **Latency path**
 
-Client → pre-sequencer (receipt within one batch interval) → batch streamed to validators and TDs in parallel, with TD pre-validation starting on arrival → consensus on digests → finality → `apply`, with pre-validation already done. Moving data out of consensus attacks the block build, check and propagation costs that dominated the Malachite measurements below.
+Client → sequencer (receipt within one batch interval) → batch streamed to notaries and TDs in parallel, with TD pre-validation starting on arrival → consensus on digests → finality → `apply`, with pre-validation already done. Moving data out of consensus attacks the block build, check and propagation costs that dominated the Malachite measurements below.
 
 **PoC and path to Malachite**
 
-- **PoC:** a pre-sequencer process plus a validator set of one. Batches, receipts and the availability rule are in place from the start, so moving to Malachite changes operators, not formats.
+- **PoC:** a sequencer process plus a notary set of one. Batches, receipts and the availability rule are in place from the start, so moving to Malachite changes operators, not formats.
 - **Malachite:** the consensus value is the list of batch headers. Two things to confirm against the prototype. First, that the application's validity check on a proposed value can require local availability, so consensus never votes for unavailable data. Second, how acks travel: vote extensions, or a separate channel.
-- BFT time replaces the single sequencer clock.
-- Validator-set changes become `ValidatorSetChange` txs, finalized by the outgoing set.
-- Validators' batch and block stores are the data-availability and replay source.
+- BFT time from the notaries replaces the single notary's clock.
+- Notary-set changes become `NotarySetChange` txs, finalized by the outgoing set.
+- Notaries' batch and block stores are the data-availability and replay source.
 
 **Rules that hold in all modes**
 
 - State transitions consume finalized blocks only. There is no soft state and no rollback path.
 - Pre-validation may run speculatively on batches as they stream in, before they are referenced by any block. Results are used when a finalized block references the batch, and discarded if the batch is never included. Plaintext never leaves the TD, so this changes latency, not privacy.
-- Every input that can affect the book arrives through batches referenced by finalized blocks: orders, oracle updates, deposits, validator-set changes.
+- Every input that can affect the book arrives through batches referenced by finalized blocks: orders, oracle updates, deposits, notary-set changes.
 
 **Preliminary Malachite measurements**
 
-A Malachite sequencer prototype (4 validators on one laptop, release build, ordering only, 100-byte transactions) gave these results with a 500 ms block-time target and a 60,000-tx block cap (about 6 MB):
+A Malachite prototype (4 nodes on one laptop, release build, ordering only, 100-byte transactions) gave these results with a 500 ms block-time target and a 60,000-tx block cap (about 6 MB):
 
-| Round trip between validators | Throughput | Actual block interval |
+| Round trip between notaries | Throughput | Actual block interval |
 | --- | --- | --- |
 | 0 ms | 115k tx/s | 569 ms |
 | 50 ms (same region) | 111k tx/s | 591 ms |
@@ -329,14 +331,14 @@ A Malachite sequencer prototype (4 validators on one laptop, release build, orde
 - **200 ms target** (20,000-tx cap, about 2 MB blocks): 95k tx/s with no latency, 69k at 50 ms round trip and 47k at 100 ms. Past about 50 ms round trip it cannot hold 200 ms blocks at all; the fastest possible block time is roughly 3.3 round trips plus 60 ms.
 - **Ceiling with no latency:** about 185–230k tx/s, with 80,000-tx blocks (about 8 MB) about 434 ms apart. Larger blocks were slower per transaction.
 - **Block time vs throughput:** a longer block time doesn't raise the ceiling. It lets bigger blocks fit on schedule, and bigger blocks spread the fixed per-block latency cost over more transactions.
-- **Remaining costs:** unprofiled application code, about 400 ms for the leader to build a large block and about 550 ms for validators to check it, plus one ingress round trip per block. There is likely room to improve.
+- **Remaining costs:** unprofiled application code, about 400 ms for the leader to build a large block and about 550 ms for notaries to check it, plus one ingress round trip per block. There is likely room to improve.
 - **Scaling out:** with multiple sequencer instances, these are per-instance figures.
 
 Caveats:
 
-- Only 4 validators. More validators means more vote traffic, and more nodes that must receive every block.
-- No bandwidth limit. A 6 MB block every 500 ms is about 100 Mbps from the leader to each validator.
-- No execution. That matches this design, where validators only order, but it excludes the cost of the ingress checks validators will run.
+- Only 4 notaries. More notaries means more vote traffic, and more nodes that must receive every block.
+- No bandwidth limit. A 6 MB block every 500 ms is about 100 Mbps from the leader to each notary.
+- No execution. That matches this design, where notaries only order, but it excludes the cost of the ingress checks notaries will run.
 - End-to-end latency from submission to commit was not measured.
 
 **What the measurements mean for this design**
@@ -344,15 +346,15 @@ Caveats:
 - **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and the session variants are 113 or 49 bytes (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
 - **Latency matters more than throughput.** A rough order-to-final estimate at the 500 ms target is half an interval waiting for the next block (about 290 ms), plus block build, propagation and consensus, plus the TD's pre-validation and apply. If the build and check costs are sequential rather than pipelined, that exceeds a second. The 200 ms target trades about a third of throughput for a much shorter wait, and is likely the better fit for an order book. Choose the block-time target from measured submit-to-commit p50 and p99, not from throughput.
 - **Latency levers on our side:** ordering batch digests instead of transactions (consensus carries kilobytes, not megabytes), compact envelopes, sessions (cheaper per-order crypto), and pre-validation as batches stream in. Together these remove most of the block build and check cost and most of the TD's contribution after finality.
-- **Validator ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every validator. Rate limiting at the pre-sequencer, per session, avoids that.
-- **Multiple sequencer instances.** The TD assumes one totally ordered log, because balances, nonces and margin are shared across markets. Batches offer a natural answer: several pre-sequencer instances each produce a batch chain, and the block's deterministic order merges them into one log. This still needs confirming against the multi-sequencer plan before chunk 3 of the implementation plan.
+- **Notary ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every notary. Rate limiting at the sequencer, per session, avoids that.
+- **Multiple sequencer instances.** The TD assumes one totally ordered log, because balances, nonces and margin are shared across markets. Batches offer a natural answer: several sequencer instances each produce a batch chain, and the block's deterministic order merges them into one log. This still needs confirming against the multi-sequencer plan before chunk 3 of the implementation plan.
 
 **Next measurements to ask for**
 
 1. A transaction-size sweep (50, 113, 151, 256 and 400 bytes) at the 200 ms and 500 ms targets.
-2. The same runs with consensus over batch digests, and batches pushed to validators separately.
+2. The same runs with consensus over batch digests, and batches pushed to notaries separately.
 3. Submit-to-commit latency, p50 and p99, at both targets.
-4. Runs with bandwidth capped at 1 Gbps and 10 Gbps, and with 7 validators.
+4. Runs with bandwidth capped at 1 Gbps and 10 Gbps, and with 7 notaries.
 5. Whether Malachite's validity check can require local availability, and whether vote extensions can carry batch acks.
 6. How multiple sequencer instances combine into ordering.
 
@@ -362,8 +364,8 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 **Per-block pipeline**
 
-1. **Verify finality and data.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current validator set's voting power over `block_hash`. Check that every referenced batch's data matches its header's `data_root`, and that each header's producer signature and chain link are valid; fetch missing data from any validator. On failure, reject the block and stop; never skip it.
-2. **Apply set changes.** Apply `ValidatorSetChange` txs only after the block that carries them is verified under the old set.
+1. **Verify finality and data.** Check `height == last + 1` and `prev_hash == hash(last_block)`. Check that the certificate carries signatures from more than two-thirds of the current notary set's voting power over `block_hash`. Check that every referenced batch's data matches its header's `data_root`, and that each header's producer signature and chain link are valid; fetch missing data from any notary. On failure, reject the block and stop; never skip it.
+2. **Apply set changes.** Apply `NotarySetChange` txs only after the block that carries them is verified under the old set.
 3. **Pre-validate (parallel).** Run the stateless checks for every tx in the block, spread across cores (see Pre-validation below):
     1. Envelope: decrypt (HPKE with the epoch key, or the session key), decode, and verify the signature against the account's registered key.
     2. OracleUpdate: verify against pinned oracle keys.
@@ -373,7 +375,7 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 > **Review:**
 > - **Don't halt on an invalid block.** "Reject the block and stop" lets the host halt the TD for good by feeding it garbage. Discard invalid blocks and keep waiting for a valid one at height h. Halt only on two valid certificates for the same height, which proves equivocation.
-> - **Set-change activation.** Specify when a `ValidatorSetChange` takes effect (h+1 or h+2, matching Malachite). Snapshots must include the current validator set.
+> - **Set-change activation.** Specify when a `NotarySetChange` takes effect (h+1 or h+2, matching Malachite). Snapshots must include the current notary set.
 > - **Deposits.** Deposit inclusion proofs against settlement-chain state require a settlement-chain light client inside the TD. The attestor-quorum path is much simpler for the PoC.
 
 **Pre-validation**
@@ -418,8 +420,8 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 
 | Direction | Flow | Counterparty | Protection | Frequency |
 | --- | --- | --- | --- | --- |
-| In | Batches | Pre-sequencer, validators | Producer signature, hash chain, `data_root` | Every 10–50 ms per producer |
-| In | `FinalizedBlock` | Validators | Commit certificate, hash chain | Every block |
+| In | Batches | Sequencer, notaries | Producer signature, hash chain, `data_root` | Every 10–50 ms per producer |
+| In | `FinalizedBlock` | Notaries | Commit certificate, hash chain | Every block |
 | In | Epoch, snapshot and blinding keys | KMS | Released only after a quote check, encrypted to the TD | Boot, key rotation |
 | In | Snapshot | Untrusted storage | AEAD, checked against a signed commitment | Boot only |
 | Out | `SignedCommitment` | Replicas, settlement | TD output-key signature | Every block |
@@ -650,9 +652,9 @@ TDs restart during normal operation. Code upgrades are one reason; GCP host main
 | Output and TLS keys | No | Generated fresh at boot and re-registered via attestation |
 | Epoch, snapshot and blinding keys | Yes (KMS) | Released again after re-attestation |
 | Client sessions | No | Clients reconnect and re-verify the TD's quote |
-| Block and batch log | Not held by the TD | Stored by validators |
+| Block and batch log | Not held by the TD | Stored by notaries |
 
-Persistence is therefore just snapshots. The log already lives with the validators, and every secret can be re-obtained from the KMS.
+Persistence is therefore just snapshots. The log already lives with the notaries, and every secret can be re-obtained from the KMS.
 
 **Snapshots**
 
@@ -704,10 +706,10 @@ verified-tee-order-book/
     book/         # matching core (no I/O, no_std-friendly)
     state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, change sets
     merkle/       # sparse Merkle tree, bulk build, proofs, leaf blinding (no I/O)
-    lightclient/  # commit-certificate + validator-set verification
+    lightclient/  # commit-certificate + notary-set verification
     crypto/       # HPKE envelope, signatures, domain separation
-    presequencer/ # batch producer: ingress API, rate limits, receipts
-    sequencer/    # validator: batch store, availability and inclusion rules, block production
+    sequencer/    # batch producer: ingress API, rate limits, receipts
+    notary/       # notary: batch store, availability and inclusion rules, block production
     td-node/      # TD binary: stream in, apply, sign, snapshot, serve sessions
     attest/       # configfs-tsm quote generation, REPORTDATA binding
     kms/          # dcap-qvl verification, policy, epoch-key release
@@ -738,7 +740,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 
 1. **M1: Deterministic core.** Build `types`, `book` and `state`, plus a mock light client.
     - Acceptance: replaying the same 1M-order log twice, and in two processes, yields identical `state_root` at every height. Property tests hold: no crossed book, conserved balances, monotonic nonces. A tree bulk-built from a snapshot's leaves has the same root as one maintained incrementally. A benchmark reports merkleization cost per block at 10k, 100k and 1M leaf changes per second.
-2. **M2: Crypto and inputs.** Add HPKE envelopes, order signatures, deterministic rejections, and a pre-sequencer plus single-validator sequencer emitting batches and `FinalizedBlock`s.
+2. **M2: Crypto and inputs.** Add HPKE envelopes, order signatures, deterministic rejections, and a sequencer plus a single notary emitting batches and `FinalizedBlock`s.
     - Acceptance: tampered, replayed, expired and undecryptable inputs each produce the expected recorded rejection. A block with a bad certificate halts processing.
 3. **M3: Commitments and replicas.** Add signed `BlockCommitment`s, snapshots, and two replicas plus a divergence checker.
     - Acceptance: killing a replica and restoring from a snapshot reaches the same commitments. Injected nondeterminism is caught at the first divergent height. A blue/green switch at an announced height produces no gap in commitments. Recovery time is reported. The market-data feed hashes match `market_data_hash` across replicas.
@@ -746,20 +748,20 @@ Build outside the TEE first, behind traits for quote generation and key release,
     - Acceptance: a TD with a modified binary, or with DEBUG on, is refused a key. Published expected measurements match the running TD's quote.
 5. **M5: Latency and load.** Run the client SDK and load generator end to end.
     - Acceptance: report p50, p99 and p99.9 for order-to-ack and order-to-final, and throughput, on GCP TDX against a non-TDX baseline. There is no fixed target yet; the goal is real numbers.
-6. **M6: Malachite.** Replace the single validator with a small Malachite validator set.
-    - Acceptance: no changes to `state` or `book`. Validator-set rotation is verified by the TD.
+6. **M6: Malachite.** Replace the single notary with a small Malachite notary set.
+    - Acceptance: no changes to `state` or `book`. Notary-set rotation is verified by the TD.
 
 ## Open questions
 
-- [ ] Anti-spam envelope: account signature (simple, leaks identity to validators), fee proof, anonymous rate-limit tokens, or per-session rate limits (see Envelope size)?
+- [ ] Anti-spam envelope: account signature (simple, leaks identity to notaries), fee proof, anonymous rate-limit tokens, or per-session rate limits (see Envelope size)?
 - [ ] Envelope format: compact per-order HPKE (151 bytes), sessions with signed orders (113 bytes, recommended), or sessions with unsigned orders (49 bytes)?
 - [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
-- [ ] Multiple sequencer instances: are they several pre-sequencer batch chains merged into one log, or separate consensus instances?
-- [ ] Batch delivery: does the pre-sequencer push batches, or do validators pull them? Pull puts validators in control of their intake; push saves a request round trip.
+- [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
+- [ ] Batch delivery: does the sequencer push batches, or do notaries pull them? Pull puts notaries in control of their intake; push saves a request round trip.
 - [ ] Inclusion bound k, batch interval and batch size cap.
 - [ ] Batch acks: carried as Malachite vote extensions, or on a separate channel?
-- [ ] Run the pre-sequencer in a TD, so its arrival-order code is attested?
-- [ ] Retention: how long validators keep batch data, and whether archival nodes take over after TD snapshots cover it.
+- [ ] Run the sequencer in a TD, so its arrival-order code is attested?
+- [ ] Retention: how long notaries keep batch data, and whether archival nodes take over after TD snapshots cover it.
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
 - [ ] Canonical encoding: borsh or bincode?

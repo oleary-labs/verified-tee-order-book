@@ -60,7 +60,7 @@ These are starting assumptions to check against, not commitments. Each one is re
 | `apply` excluding crypto and hashing | ≥ 500k txs/s | 3 | Serial critical path |
 | Merkle update | ≤ 0.2 core at 100k leaf changes/s | 4 | Design estimate, about 2 µs per leaf |
 | Decrypt and verify an envelope | Measure; expect roughly 10–20k/s per core | 5 | **Likely the real bottleneck**; see below |
-| Certificate verification | ≤ 1 ms per block with 100 validators | 6 | Per-block fixed cost |
+| Certificate verification | ≤ 1 ms per block with 100 notaries | 6 | Per-block fixed cost |
 | Submit to receipt | ≤ one batch interval + 5 ms at p99 | 6 | The client's first ack |
 | Recovery from snapshot | ≤ 30 s at 1M live orders | 7 | Failover window |
 | Order-to-ack, order-to-final | Report p50/p99/p99.9 | 10 | The headline number |
@@ -81,13 +81,13 @@ Pre-validation results are indexed by position in the block, so the output is id
 | Fuzzing | Decoders, envelope handling, `apply` on arbitrary blocks | `cargo-fuzz` (libFuzzer) |
 | Golden vectors | Encoding, hashing, signatures, HPKE, Merkle roots | Checked-in fixtures |
 | Replay equivalence | Determinism across runs, processes and builds | Replay runner (chunk 0) |
-| Deterministic simulation | Sequencer, replicas and KMS under faults | `turmoil` or `madsim`, seeded |
+| Deterministic simulation | Sequencer, notaries, replicas and KMS under faults | `turmoil` or `madsim`, seeded |
 | Chaos on real infrastructure | Kills, partitions and disk loss on GCP | Scripts plus the fault injector (chunk 0) |
 | Soak | Leaks, drift and slow degradation | 24h+ runs (chunk 10) |
 | Microbenchmarks | Per-component performance | `criterion`, with CI regression checks |
 | End-to-end load | Latency and throughput | Open-loop generator, HDR histograms |
 
-**Deterministic simulation testing** is the main robustness tool for the distributed parts. The sequencer, replicas, KMS and clients run in one process on a simulated network and clock, with seeded fault schedules: drops, delays, reordering, crashes and restarts. Any failure reproduces exactly from its seed. The approach follows FoundationDB and TigerBeetle.
+**Deterministic simulation testing** is the main robustness tool for the distributed parts. The sequencer, notaries, replicas, KMS and clients run in one process on a simulated network and clock, with seeded fault schedules: drops, delays, reordering, crashes and restarts. Any failure reproduces exactly from its seed. The approach follows FoundationDB and TigerBeetle.
 
 ## Definition of done (every chunk)
 
@@ -242,36 +242,36 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 ## Chunk 6: Ingress, ordering and data availability
 
-**Goal.** The ingress and ordering design from the design doc, end to end with a validator set of one: a pre-sequencer that emits signed batches and receipts, a validator that stores batches, enforces the availability and inclusion rules and finalizes blocks of batch headers, and a TD-side light client that treats the output exactly like Malachite's.
+**Goal.** The ingress and ordering design from the design doc, end to end with a notary set of one: a sequencer that emits signed batches and receipts, a notary that stores batches, enforces the availability and inclusion rules and finalizes blocks of batch headers, and a TD-side light client that treats the output exactly like Malachite's.
 
 **Build**
 
-- `presequencer`: ingress API with stateless checks, per-session rate limits, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
-- `sequencer` (validator): durable batch store; a direct-submission endpoint that acts as a batch producer; the availability check before voting; batch acks and availability certificates; the inclusion rule with bound k; deterministic order within a block; block production.
-- The availability and inclusion rules as pure functions of a validator's local view, so the simulation can run them with 4–7 simulated validators before Malachite arrives in chunk 12.
-- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned validator set, `ValidatorSetChange` with an explicit activation delay, and batch-header verification (producer signature, chain link, `data_root`).
+- `sequencer`: ingress API with stateless checks, per-session rate limits, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
+- `notary`: durable batch store; a direct-submission endpoint that acts as a batch producer; the availability check before voting; batch acks and availability certificates; the inclusion rule with bound k; deterministic order within a block; block production.
+- The availability and inclusion rules as pure functions of a notary's local view, so the simulation can run them with 4–7 simulated notaries before Malachite arrives in chunk 12.
+- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned notary set, `NotarySetChange` with an explicit activation delay, and batch-header verification (producer signature, chain link, `data_root`).
 - TD side: fetch and verify batch data against headers; pre-validate batches as they arrive; discard invalid blocks and keep waiting; halt only on proof of equivocation.
 
 **Gates**
 
 - **Invalid blocks.** A bad signature, insufficient voting power, the wrong `prev_hash`, a height gap, or a non-monotonic time: each is discarded without advancing state, and the TD resumes when a valid block arrives.
-- **Invalid batches.** A bad producer signature, a broken chain link, a `seq` gap, or data that doesn't match `data_root`: validators and TDs reject the batch, and no finalized block ever references it.
-- **Availability.** A validator never votes for a proposal referencing a batch it doesn't hold. In simulation, no finalized block ever references data that no honest validator holds, and a TD never stalls on missing data while one honest holder is reachable.
-- **Forced inclusion.** In simulation, a pre-sequencer that drops one client's envelopes and a proposer that omits certified batches each fail to censor: every envelope submitted to an honest validator is finalized within k blocks of its batch's certification.
-- **Receipts.** Every receipted envelope is finalized at its receipted position. A pre-sequencer injected to drop or move a receipted envelope produces verifiable evidence.
-- **Equivocation.** A pre-sequencer that signs two batches with the same `seq` is detected, the evidence is published, and validators stop accepting its batches. Two valid certificates for one height halt the TD with evidence recorded.
-- **Crash recovery.** Receipts are issued only after a batch is durable. Killing the pre-sequencer or the validator at every named crash point loses no receipted envelope and no finalized block, and never produces two batches with one `seq` or two blocks at one height.
-- **Degraded mode.** With the pre-sequencer down, clients fall back to the validator endpoint and blocks keep finalizing.
-- **Simulation.** Across 10k seeded runs with drops, delays, reordering and crashes among the pre-sequencer, validators and two TDs, every TD applies the same block sequence.
+- **Invalid batches.** A bad producer signature, a broken chain link, a `seq` gap, or data that doesn't match `data_root`: notaries and TDs reject the batch, and no finalized block ever references it.
+- **Availability.** A notary never votes for a proposal referencing a batch it doesn't hold. In simulation, no finalized block ever references data that no honest notary holds, and a TD never stalls on missing data while one honest holder is reachable.
+- **Forced inclusion.** In simulation, a sequencer that drops one client's envelopes and a proposer that omits certified batches each fail to censor: every envelope submitted to an honest notary is finalized within k blocks of its batch's certification.
+- **Receipts.** Every receipted envelope is finalized at its receipted position. A sequencer injected to drop or move a receipted envelope produces verifiable evidence.
+- **Equivocation.** A sequencer that signs two batches with the same `seq` is detected, the evidence is published, and notaries stop accepting its batches. Two valid certificates for one height halt the TD with evidence recorded.
+- **Crash recovery.** Receipts are issued only after a batch is durable. Killing the sequencer or the notary at every named crash point loses no receipted envelope and no finalized block, and never produces two batches with one `seq` or two blocks at one height.
+- **Degraded mode.** With the sequencer down, clients fall back to the notary endpoint and blocks keep finalizing.
+- **Simulation.** Across 10k seeded runs with drops, delays, reordering and crashes among the sequencer, notaries and two TDs, every TD applies the same block sequence.
 
 **Measurements**
 
 - Submit-to-receipt latency (p50/p99) at batch intervals of 10, 25 and 50 ms.
-- Push versus pull batch delivery: delivery latency to validators and TDs, and pre-sequencer egress, at 1, 4 and 7 recipients.
+- Push versus pull batch delivery: delivery latency to notaries and TDs, and sequencer egress, at 1, 4 and 7 recipients.
 - Submit-to-finality latency (p50/p99) at block targets of 200 and 500 ms.
 - Batch arrival to pre-validated in the TD.
-- Pre-sequencer throughput per core, and durable batch-write latency.
-- Certificate verification time for validator sets of 1, 4, 16 and 100.
+- Sequencer throughput per core, and durable batch-write latency.
+- Certificate verification time for notary sets of 1, 4, 16 and 100.
 - **Decision point:** push or pull, the batch interval, the block-time target and k, from these numbers.
 
 ## Chunk 7: Commitments, snapshots and replicas
@@ -289,7 +289,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 - **Kill tests.** Killing a replica at every named crash point (mid-apply, mid-hash, mid-snapshot-write), then restoring, reproduces identical commitments.
 - **Stale and corrupt snapshots.** An old snapshot restores and replays forward correctly. A corrupted or truncated snapshot is rejected, and the TD falls back to an older snapshot or to genesis.
 - **Divergence injection.** A deliberate nondeterminism bug in one replica is detected at the first divergent height, and signing stops.
-- **Simulation.** Across 10k seeded runs with crashes, restarts and network faults across the sequencer and three replicas, there is no divergence and every replica eventually catches up.
+- **Simulation.** Across 10k seeded runs with crashes, restarts and network faults across the sequencer, the notary and three replicas, there is no divergence and every replica eventually catches up.
 - **Serving rule.** A replica restored from a stale snapshot refuses client queries until it reaches the latest certified height.
 
 **Measurements**
@@ -354,14 +354,14 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Build**
 
-- The full GCP deployment: a sequencer, three TDX replicas in two or more zones, the KMS, a relay, and load generators in the same region.
+- The full GCP deployment: a sequencer, notaries, three TDX replicas in two or more zones, the KMS, a relay, and load generators in the same region.
 - A matching non-TDX baseline deployment.
 - A dashboard that breaks latency down by stage.
 
 **Gates**
 
 - **Soak.** 24 hours under a mixed workload at 70% of measured peak, with no divergence, no memory growth beyond the steady state, and no increase in p99 latency.
-- **Chaos during the soak.** Replica kills, sequencer restarts, a zone-level network partition between replicas, and a KMS outage during a replica restart. Every failure is followed by recovery with no divergence. During the KMS outage, the restarting replica waits for keys and never serves.
+- **Chaos during the soak.** Replica kills, sequencer and notary restarts, a zone-level network partition between replicas, and a KMS outage during a replica restart. Every failure is followed by recovery with no divergence. During the KMS outage, the restarting replica waits for keys and never serves.
 - **Forced host maintenance.** A GCP maintenance event on a serving replica fails over without the client losing any fills.
 
 **Measurements**
@@ -392,22 +392,22 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 ## Chunk 12: Malachite
 
-**Goal.** Replace the single validator with a real validator set, without changing `state` or `book`.
+**Goal.** Replace the single notary with a real notary set, without changing `state` or `book`.
 
 **Build**
 
-- A small Malachite validator set producing the same `FinalizedBlock` type. `lightclient` reuses Malachite's certificate verification.
+- A small Malachite notary set producing the same `FinalizedBlock` type. `lightclient` reuses Malachite's certificate verification.
 
 **Gates**
 
 - There is no diff to `state`, `book` or `merkle`.
 - The availability and inclusion rules from chunk 6 hold with real Malachite: its validity check rejects values whose batches aren't local, and batch acks travel on vote extensions or a separate channel.
-- Validator-set rotation is verified by the TD across several changes.
-- Simulation and chaos: replicas stay consistent when validators crash or partition, as long as more than two-thirds of voting power is up.
+- Notary-set rotation is verified by the TD across several changes.
+- Simulation and chaos: replicas stay consistent when notaries crash or partition, as long as more than two-thirds of voting power is up.
 
 **Measurements**
 
-- Latency from ingress to finality at 4 and 7 validators, compared with a single validator. The change in end-to-end latency from chunk 10.
+- Latency from ingress to finality at 4 and 7 notaries, compared with a single notary. The change in end-to-end latency from chunk 10.
 
 ---
 

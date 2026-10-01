@@ -1,6 +1,6 @@
 # Verified TEE Order Book
 
-A private, verifiable limit order book: matching runs deterministically inside Intel TDX trust domains, over encrypted orders sequenced by a BFT sequencer.
+A private, verifiable limit order book: matching runs deterministically inside Intel TDX trust domains, over encrypted orders that a sequencer batches and a BFT set of notaries finalizes.
 
 - [Design](verified-tee-order-book-design.md)
 - [Implementation plan](verified-tee-order-book-implementation-plan.md)
