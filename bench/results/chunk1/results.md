@@ -38,12 +38,17 @@ The shapes the protocol hashes: a 64-byte Merkle node, a 113-byte leaf (a channe
 | --- | --- | --- | --- | --- | --- |
 | Apple M4 (`sha2` instructions) | SHA-256 | 59 ns | 70 ns | 2.9 ms | 50 ms |
 | Apple M4 (NEON) | BLAKE3, keyed per domain | 79 ns | 119 ns | 5.1 ms | 80 ms |
-| x86_64, CI runner | SHA-256 | X86_SHA_NODE | X86_SHA_LEAF | X86_SHA_60K | X86_SHA_1M |
-| x86_64, CI runner | BLAKE3, keyed per domain | X86_B3_NODE | X86_B3_LEAF | X86_B3_60K | X86_B3_1M |
+| x86_64, CI runner (SHA-NI, AVX2, no AVX-512) | SHA-256 | 144 ns | 186 ns | 8.8 ms | 145 ms |
+| x86_64, CI runner (SHA-NI, AVX2, no AVX-512) | BLAKE3, keyed per domain | 127 ns | 189 ns | 7.9 ms | 130 ms |
+
+The macOS CI runner (also arm64) agreed with the M4: SHA-256 81 ms vs BLAKE3 124 ms for the 1M root.
 
 What the spike found:
+
+- **Performance doesn't decide it.** On x86, BLAKE3 is about 10% faster for nodes and roots, and equal for leaves. On arm64, SHA-256 is about 1.5× faster. Either way, hashing is about 1% of a core at 110k tx/s.
 
 - **Domain separation matters for BLAKE3.** BLAKE3 compresses 64-byte blocks. A tag prefix pushed each 64-byte node into a second block, and BLAKE3 measured 141 ms for the 1M root. Keyed mode, with a key derived once per domain (BLAKE3's intended mechanism), keeps a node to one block and brought it to 80 ms. SHA-256 still uses tag prefixes.
 - **BLAKE3's speed advantage is mostly for large inputs.** Its SIMD parallelism applies across chunks of one large input, or across many inputs hashed together. We hash small items one at a time, so neither applies, and with hardware SHA-256 instructions SHA-256 wins on Apple silicon.
 - **Neither is a bottleneck.** At 110k tx/s, hashing leaves and building `data_root` costs about 1% of a core with either hash. The state tree's budget (chunk 4) is where the per-node cost matters more.
+- **Recommendation:** keep SHA-256 as the protocol hash. It is already in the TCB (Ed25519, HPKE and TDX use SHA-2), it has an EVM precompile if settlement ever checks Merkle proofs on chain, and the major zkVMs accelerate it. Revisit if settlement turns out to be a zkVM proof and that zkVM favors BLAKE3. Switching remains a one-line change while the golden vectors for both are maintained.
 - **Not measured yet:** cycle counts in a zkVM (needs the SP1 toolchain), and C3 itself, where SHA-NI and AVX-512 differ from the CI runner.

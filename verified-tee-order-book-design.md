@@ -250,7 +250,7 @@ Mechanics:
 - **Canonical borsh.** Decoding rejects trailing bytes, unknown enum tags and invalid packed fields (`side_kind`'s reserved bits). Lists that must be sorted are checked: certificate signatures and deposit attestations by index, and notary keys for uniqueness. Fixed-size plaintexts are zero-padded, and non-zero padding is rejected. Every accepted encoding re-encodes to the same bytes.
 - **Domain separation.** Every hash and every signed message is tied to one of a fixed set of domains (order, channel order, account op, batch header, block, vote, commitment, Merkle leaf and node, and so on). Signed messages are `len || tag || chain_id || borsh(payload)`. With SHA-256, hashes are `H(len || tag || data)`. With BLAKE3, each domain uses keyed mode with a key derived once from its tag, which keeps a 64-byte Merkle node to a single compression.
 - **Ordered trees.** `data_root` and `outcomes_root` are ordered binary Merkle trees with RFC 6962's shape: an unpaired last node is promoted, not duplicated, so every list has a distinct root. Leaves and internal nodes use different domains. The sparse state tree is separate (see State merkleization).
-- **Protocol hash.** All hashing goes through one alias in the `types` crate, `ProtocolHash`: SHA-256 by default, BLAKE3 behind a feature. Golden vectors are kept for both. The choice is open until the chunk 1 hash spike has x86 numbers (see open questions).
+- **Protocol hash.** All hashing goes through one alias in the `types` crate, `ProtocolHash`: SHA-256 by default, BLAKE3 behind a feature. Golden vectors are kept for both. SHA-256 is the recommended choice; the spike found no meaningful performance difference (see open questions).
 
 **3. Batch (what batch producers emit)**
 
@@ -607,7 +607,7 @@ Price levels and book ordering are *not* committed separately. They are fully de
 
 **Hashing**
 
-- Use the protocol hash (SHA-256 or BLAKE3, still open; see Encoding and hashing). On Apple silicon, SHA-256 with hardware instructions is about 1.6× faster than BLAKE3 for our small inputs. The x86 comparison on C3 is pending. ZK-friendliness no longer favors either decisively, since proof systems have moved away from ZK-specialized hashes.
+- Use the protocol hash (SHA-256 or BLAKE3, still open; see Encoding and hashing). In the chunk 1 spike, BLAKE3 was about 10% faster on x86 and SHA-256 about 1.5× faster on arm64, for our small inputs; at about 1% of a core either way, performance doesn't decide it. ZK-friendliness no longer favors either decisively, since proof systems have moved away from ZK-specialized hashes.
 - Domain-separate leaves and internal nodes (`0x00 || …` for leaves, `0x01 || left || right` for internal nodes) to prevent second-preimage attacks on the tree.
 - Rough budget, to be confirmed in M1: on the order of 100 ns per 64-byte hash with SHA-NI gives about 2 µs per changed leaf in the worst case. At 100k leaf changes per second, that is about 0.2 of a core.
 
@@ -848,7 +848,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
 - [x] Canonical encoding: borsh.
-- [ ] Protocol hash: SHA-256 or BLAKE3. Decide from the chunk 1 spike's x86 numbers and the settlement target (on-chain Merkle proof checks on an EVM chain favor SHA-256).
+- [ ] Protocol hash: SHA-256 (recommended: already in the TCB, EVM precompile, zkVM acceleration) unless settlement becomes a zkVM proof in a zkVM that favors BLAKE3. The spike found no meaningful performance difference.
 - [ ] TD guest image: build our own reproducible image, or start on dstack and replace it later?
 - [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.
 - [ ] TCB recovery playbook: what happens to live TDs when Intel downgrades a platform's TCB status.
