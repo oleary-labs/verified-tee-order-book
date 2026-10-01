@@ -28,7 +28,7 @@ flowchart LR
   C1 --> C5[5 Crypto ingress]
   C2 --> C3[3 State machine]
   C4 --> C3
-  C5 --> C6[6 Sequencer and light client]
+  C5 --> C6[6 Ingress, ordering and availability]
   C3 --> C7[7 Commitments, snapshots, replicas]
   C6 --> C7
   C7 --> C8[8 Market data and sessions]
@@ -61,6 +61,7 @@ These are starting assumptions to check against, not commitments. Each one is re
 | Merkle update | ≤ 0.2 core at 100k leaf changes/s | 4 | Design estimate, about 2 µs per leaf |
 | Decrypt and verify an envelope | Measure; expect roughly 10–20k/s per core | 5 | **Likely the real bottleneck**; see below |
 | Certificate verification | ≤ 1 ms per block with 100 validators | 6 | Per-block fixed cost |
+| Submit to receipt | ≤ one batch interval + 5 ms at p99 | 6 | The client's first ack |
 | Recovery from snapshot | ≤ 30 s at 1M live orders | 7 | Failover window |
 | Order-to-ack, order-to-final | Report p50/p99/p99.9 | 10 | The headline number |
 
@@ -239,28 +240,39 @@ Pre-validation results are indexed by position in the block, so the output is id
 - Ed25519 batch verification speed-up at the expected batch sizes.
 - **Decision point:** the throughput ceiling for the whole system at a given core count. This number sets the targets for chunk 10.
 
-## Chunk 6: Sequencer and light client
+## Chunk 6: Ingress, ordering and data availability
 
-**Goal.** A single-validator sequencer emitting `FinalizedBlock`s, and a TD-side light client that treats them exactly like Malachite output.
+**Goal.** The ingress and ordering design from the design doc, end to end with a validator set of one: a pre-sequencer that emits signed batches and receipts, a validator that stores batches, enforces the availability and inclusion rules and finalizes blocks of batch headers, and a TD-side light client that treats the output exactly like Malachite's.
 
 **Build**
 
-- `sequencer`: ingress API with stateless checks, block cutting by interval or size, a durable log, and streaming to replicas.
-- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned validator set, and `ValidatorSetChange` with an explicit activation delay.
-- TD-side handling: discard invalid blocks and keep waiting; halt only on proof of equivocation.
+- `presequencer`: ingress API with stateless checks, per-session rate limits, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
+- `sequencer` (validator): durable batch store; a direct-submission endpoint that acts as a batch producer; the availability check before voting; batch acks and availability certificates; the inclusion rule with bound k; deterministic order within a block; block production.
+- The availability and inclusion rules as pure functions of a validator's local view, so the simulation can run them with 4–7 simulated validators before Malachite arrives in chunk 12.
+- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned validator set, `ValidatorSetChange` with an explicit activation delay, and batch-header verification (producer signature, chain link, `data_root`).
+- TD side: fetch and verify batch data against headers; pre-validate batches as they arrive; discard invalid blocks and keep waiting; halt only on proof of equivocation.
 
 **Gates**
 
-- **Invalid input.** A bad signature, insufficient voting power, the wrong `prev_hash`, a height gap, or a non-monotonic time: each is discarded without advancing state, and the TD resumes when a valid block arrives.
-- **Equivocation.** Two valid certificates for one height halt the TD with evidence recorded.
-- **Crash recovery.** Killing the sequencer at every named crash point loses no finalized block and never produces two different blocks at one height.
-- **Simulation.** Across 10k seeded runs with drops, delays and reordering between the sequencer and two TDs, every TD applies the same block sequence.
+- **Invalid blocks.** A bad signature, insufficient voting power, the wrong `prev_hash`, a height gap, or a non-monotonic time: each is discarded without advancing state, and the TD resumes when a valid block arrives.
+- **Invalid batches.** A bad producer signature, a broken chain link, a `seq` gap, or data that doesn't match `data_root`: validators and TDs reject the batch, and no finalized block ever references it.
+- **Availability.** A validator never votes for a proposal referencing a batch it doesn't hold. In simulation, no finalized block ever references data that no honest validator holds, and a TD never stalls on missing data while one honest holder is reachable.
+- **Forced inclusion.** In simulation, a pre-sequencer that drops one client's envelopes and a proposer that omits certified batches each fail to censor: every envelope submitted to an honest validator is finalized within k blocks of its batch's certification.
+- **Receipts.** Every receipted envelope is finalized at its receipted position. A pre-sequencer injected to drop or move a receipted envelope produces verifiable evidence.
+- **Equivocation.** A pre-sequencer that signs two batches with the same `seq` is detected, the evidence is published, and validators stop accepting its batches. Two valid certificates for one height halt the TD with evidence recorded.
+- **Crash recovery.** Receipts are issued only after a batch is durable. Killing the pre-sequencer or the validator at every named crash point loses no receipted envelope and no finalized block, and never produces two batches with one `seq` or two blocks at one height.
+- **Degraded mode.** With the pre-sequencer down, clients fall back to the validator endpoint and blocks keep finalizing.
+- **Simulation.** Across 10k seeded runs with drops, delays, reordering and crashes among the pre-sequencer, validators and two TDs, every TD applies the same block sequence.
 
 **Measurements**
 
+- Submit-to-receipt latency (p50/p99) at batch intervals of 10, 25 and 50 ms.
+- Push versus pull batch delivery: delivery latency to validators and TDs, and pre-sequencer egress, at 1, 4 and 7 recipients.
+- Submit-to-finality latency (p50/p99) at block targets of 200 and 500 ms.
+- Batch arrival to pre-validated in the TD.
+- Pre-sequencer throughput per core, and durable batch-write latency.
 - Certificate verification time for validator sets of 1, 4, 16 and 100.
-- Block-cut latency and durable-log write latency (p50/p99).
-- Latency from ingress to finalized block, at a range of block intervals.
+- **Decision point:** push or pull, the batch interval, the block-time target and k, from these numbers.
 
 ## Chunk 7: Commitments, snapshots and replicas
 
@@ -389,6 +401,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 **Gates**
 
 - There is no diff to `state`, `book` or `merkle`.
+- The availability and inclusion rules from chunk 6 hold with real Malachite: its validity check rejects values whose batches aren't local, and batch acks travel on vote extensions or a separate channel.
 - Validator-set rotation is verified by the TD across several changes.
 - Simulation and chaos: replicas stay consistent when validators crash or partition, as long as more than two-thirds of voting power is up.
 
