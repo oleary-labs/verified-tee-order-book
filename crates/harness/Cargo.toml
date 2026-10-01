@@ -17,6 +17,9 @@ stagetrace.workspace = true
 loadgen.workspace = true
 faults.workspace = true
 types.workspace = true
+book.workspace = true
+adapter.workspace = true
+hdrhistogram.workspace = true
 clap.workspace = true
 
 [lints]

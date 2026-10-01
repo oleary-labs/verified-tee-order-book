@@ -159,6 +159,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A single-threaded price-time book, correct and fast enough never to be the bottleneck.
 
+**Status.** Built; gates pass. 5–17M operations/s on one core across workload profiles, against a budget of 1M. Results are in [`bench/results/chunk2`](bench/results/chunk2/results.md).
+
 **Build**
 
 - A `BTreeMap` of price levels per side, with a FIFO over a slab arena at each level. The order index uses a deterministic hasher.

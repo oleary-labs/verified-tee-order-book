@@ -19,6 +19,7 @@ loadgen = { path = "crates/loadgen" }
 faults = { path = "crates/faults" }
 types = { path = "crates/types" }
 adapter = { path = "crates/adapter" }
+book = { path = "crates/book" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"
@@ -28,7 +29,11 @@ clap = { version = "4.6", features = ["derive"] }
 criterion = "0.8"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Deny, not forbid: the allocator-counting memory test needs a scoped allow.
+unsafe_code = "deny"
 
 [profile.release]
 debug = 1
+# Arithmetic overflow is a bug: panic loudly rather than let replicas
+# silently compute wrapped values.
+overflow-checks = true

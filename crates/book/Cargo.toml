@@ -1,0 +1,23 @@
+[package]
+name = "book"
+description = "Single-threaded, deterministic price-time-priority order book"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+workload.workspace = true
+adapter.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "book"
+harness = false
+
+[lints]
+workspace = true

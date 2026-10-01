@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 workload.workspace = true
 types.workspace = true
+book.workspace = true
 borsh.workspace = true
 
 [lints]

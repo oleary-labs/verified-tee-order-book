@@ -8,7 +8,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0 (test and measurement harness) and 1 (wire formats and canonical encoding) are in place. No matching or state code exists yet.
+Chunks 0 (test and measurement harness), 1 (wire formats and canonical encoding) and 2 (matching core) are in place. The state machine (chunk 3) is next.
 
 ## Layout
 
@@ -21,7 +21,8 @@ Chunks 0 (test and measurement harness) and 1 (wire formats and canonical encodi
 | `crates/loadgen` | Open-loop load generator that doesn't suffer from coordinated omission |
 | `crates/faults` | Deterministic fault injection: crash points, faulty readers and writers |
 | `crates/types` | Wire formats, canonical borsh encoding, domain-separated hashing, ordered Merkle trees |
-| `crates/adapter` | Turns workload intents into wire-format orders and genesis transactions |
+| `crates/adapter` | Turns workload intents into wire-format orders, genesis transactions and book operations |
+| `crates/book` | Matching core: deterministic price-time-priority order book |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
@@ -65,6 +66,9 @@ $V loadgen --log mm.wlog --target mock --service-us 20 --stall-at-ms 5000 --stal
 
 # SHA-256 vs BLAKE3 on this machine.
 $V hash-spike
+
+# Matching core: per-operation latency on a workload profile.
+$V book-bench --profile market-maker
 
 # Kill test: abort the process on the 3rd write to the log.
 VTOB_FAULTS="mode=abort;log.write:nth=3:crash" $V gen -o crash.wlog

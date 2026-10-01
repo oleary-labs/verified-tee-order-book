@@ -64,9 +64,9 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo bench --workspace -- --save-baseline base
+      - run: cargo bench --workspace --benches -- --save-baseline base
       - uses: actions/checkout@v4
         with:
           clean: false
-      - run: cargo bench --workspace -- --baseline base
+      - run: cargo bench --workspace --benches -- --baseline base
       - run: python3 scripts/bench-compare.py 0.10

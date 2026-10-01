@@ -13,6 +13,8 @@
 
 use std::collections::BTreeMap;
 
+pub mod book_ops;
+
 use borsh::BorshSerialize;
 use types::hash::{Domain, hash_parts};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};

@@ -525,13 +525,26 @@ We write a small, single-writer, price-time-priority book rather than adopting a
 - Per level: a FIFO of resting orders, as an index-linked list over a slab arena (O(1) cancel by handle).
 - An order index keyed by `(account, nonce)` using a `BTreeMap` or a deterministic hasher, never the default `RandomState`.
 
-**Order types in the PoC:** Limit (GTC), Market, IOC, PostOnly, Cancel and CancelAll. Self-trade prevention defaults to cancel-taker. FOK, iceberg, stops and reduce-only come later.
+**Order types in the PoC:** Limit (GTC), Market, IOC, PostOnly, Cancel and CancelAll. FOK, iceberg, stops and reduce-only come later.
 
-**Arithmetic:** prices in integer ticks, quantities in integer lots, notional as `u128`. Fees are basis points with explicit rounding in the maker's favor. All of it is documented, because rounding is consensus-critical.
+**Semantics** (implemented in the `book` crate, chunk 2):
+
+- **Prices:** fills execute at the maker's price. A taker matches while the best opposite price is at or better than its limit. A market order's price is its protection limit, so it behaves as IOC with a limit.
+- **Remainders:** Limit and PostOnly remainders rest. IOC and market remainders are cancelled (`Unfilled`).
+- **PostOnly** is rejected, not repriced, if it would cross the live top of book.
+- **Self-trade prevention:** cancel-taker by default (the taker's remainder is cancelled and earlier fills stand). Cancel-maker and cancel-both are also supported, selected per order in `side_kind`.
+- **Expiry:** an order never fills after its expiry height. Expired makers are removed lazily when matching reaches them, and before a PostOnly crossing check, each with an `Expired` cancel event. An order arriving past its expiry is rejected.
+- **CancelAll** cancels the account's orders in this market, in `OrderId` order.
+- **Bounds:** prices and quantities above 2^62 are rejected, so notional stays below 2^124 and every fee fits in an `i128`.
+- **The book only matches.** Funds are checked and locked by the state machine before an order reaches the book, and settled from the book's events.
+
+**Arithmetic:** prices in integer ticks, quantities in integer lots, notional as `u128`. Fees are basis points of notional. Charges round up and rebates round down, so rounding always favors the protocol, and a fee schedule is valid only if the maker rebate doesn't exceed the taker fee; no fill can pay out more than it collects. Fee arithmetic splits notional to avoid overflow, and release builds keep overflow checks on, so an arithmetic bug panics instead of silently diverging.
 
 > **Review:**
 > - "Rounding in the maker's favor" is ambiguous. The invariant to state is that the protocol never credits more than it debits (rounding favors the protocol), and a property test should check it.
 > - Market orders with `price_ticks` ignored are dangerous in a book no one else can see. Require a protection limit, which effectively makes them IOC-with-limit.
+>
+> *Resolved:* both, as described above, and both are covered by tests.
 
 **References to borrow from, not depend on:**
 

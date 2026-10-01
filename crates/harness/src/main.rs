@@ -89,6 +89,19 @@ enum Cmd {
     },
     /// Compare SHA-256 and BLAKE3 on the shapes the protocol hashes.
     HashSpike,
+    /// Replay a workload profile through the matching core, timing every operation.
+    BookBench {
+        #[arg(long, default_value = "mixed")]
+        profile: Profile,
+        #[arg(long, default_value_t = 60)]
+        duration_secs: u64,
+        #[arg(long, default_value_t = 20_000)]
+        rate: u64,
+        #[arg(long, default_value_t = 4)]
+        markets: u16,
+        #[arg(long, default_value_t = 1_000)]
+        accounts: u32,
+    },
     /// Measure the cost of recording one stage-trace event.
     TraceBench {
         #[arg(long, default_value_t = 10_000_000)]
@@ -271,6 +284,23 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::BookBench {
+            profile,
+            duration_secs,
+            rate,
+            markets,
+            accounts,
+        } => {
+            let cfg = WorkloadConfig {
+                profile,
+                seed: 1,
+                duration_ns: duration_secs * 1_000_000_000,
+                rate_per_sec: rate,
+                markets,
+                accounts,
+            };
+            book_bench(&cfg)?;
+        }
         Cmd::TraceBench { events } => {
             let mut t = Tracer::with_capacity(MonotonicClock::new(), events as usize);
             let started = Instant::now();
@@ -360,4 +390,73 @@ fn cpu_features() -> String {
         }
     }
     f.join(", ")
+}
+
+fn book_bench(cfg: &WorkloadConfig) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    use adapter::book_ops::{BookOp, book_ops};
+    use book::{Book, Event, Fees};
+    use stagetrace::{new_histogram, summarize};
+
+    let w = generate(cfg)?;
+    let adapted = adapter::adapt(&w)?;
+    let faults: Vec<_> = w.entries.iter().map(|e| e.fault).collect();
+    let ops = book_ops(&adapted, &faults);
+    let fees = Fees {
+        maker_bps: -1,
+        taker_bps: 4,
+    };
+
+    let names = [
+        "place (rests)",
+        "place (fills)",
+        "place (no fill, no rest)",
+        "cancel",
+        "cancel-all",
+    ];
+    let mut hists: Vec<_> = names.iter().map(|_| new_histogram()).collect();
+    let mut all = new_histogram();
+    let mut books: BTreeMap<u16, Book> = BTreeMap::new();
+    let mut events: Vec<Event> = Vec::with_capacity(1024);
+    let (mut fills, mut peak) = (0usize, 0usize);
+    let total = Instant::now();
+    for m in &ops {
+        let book = books.entry(m.market).or_insert_with(|| Book::new(m.market, fees));
+        events.clear();
+        let t = Instant::now();
+        match m.op {
+            BookOp::Place(o) => book.place(o, m.height, &mut events),
+            BookOp::Cancel(r) => book.cancel(r, &mut events),
+            BookOp::CancelAll(a) => book.cancel_all(a, &mut events),
+        }
+        let ns = t.elapsed().as_nanos() as u64;
+        let n_fills = events.iter().filter(|e| matches!(e, Event::Fill { .. })).count();
+        fills += n_fills;
+        peak = peak.max(book.len());
+        let kind = match m.op {
+            BookOp::Place(_) if n_fills > 0 => 1,
+            BookOp::Place(_) if events.iter().any(|e| matches!(e, Event::Rested { .. })) => 0,
+            BookOp::Place(_) => 2,
+            BookOp::Cancel(_) => 3,
+            BookOp::CancelAll(_) => 4,
+        };
+        hists[kind].saturating_record(ns.max(1));
+        all.saturating_record(ns.max(1));
+    }
+    let elapsed = total.elapsed();
+    println!(
+        "{} profile: {} ops, {fills} fills, peak book {peak} orders; {:.2?} total ({:.2}M ops/s, timing included)",
+        cfg.profile,
+        ops.len(),
+        elapsed,
+        ops.len() as f64 / elapsed.as_secs_f64() / 1e6
+    );
+    println!("{:<26} {}", "all", summarize(&all));
+    for (name, h) in names.iter().zip(&hists) {
+        if !h.is_empty() {
+            println!("{name:<26} {}", summarize(h));
+        }
+    }
+    Ok(())
 }
