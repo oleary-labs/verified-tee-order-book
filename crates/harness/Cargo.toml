@@ -19,6 +19,8 @@ faults.workspace = true
 types.workspace = true
 book.workspace = true
 adapter.workspace = true
+merkle.workspace = true
+detrand.workspace = true
 hdrhistogram.workspace = true
 clap.workspace = true
 

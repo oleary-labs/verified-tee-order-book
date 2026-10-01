@@ -106,6 +106,12 @@ pub enum Domain {
     OutcomeNode,
     OutcomeEmpty,
     PlaceholderKey,
+    StateKey,
+    StateBlind,
+    StateValue,
+    StateLeaf,
+    StateNode,
+    StateEmpty,
 }
 
 impl Domain {
@@ -131,10 +137,16 @@ impl Domain {
             Domain::OutcomeNode => b"vtob/v1/outcome-node",
             Domain::OutcomeEmpty => b"vtob/v1/outcome-empty",
             Domain::PlaceholderKey => b"vtob/v1/placeholder-key",
+            Domain::StateKey => b"vtob/v1/state-key",
+            Domain::StateBlind => b"vtob/v1/state-blind",
+            Domain::StateValue => b"vtob/v1/state-value",
+            Domain::StateLeaf => b"vtob/v1/state-leaf",
+            Domain::StateNode => b"vtob/v1/state-node",
+            Domain::StateEmpty => b"vtob/v1/state-empty",
         }
     }
 
-    pub const ALL: [Domain; 20] = [
+    pub const ALL: [Domain; 26] = [
         Domain::Order,
         Domain::ChannelOrder,
         Domain::AccountOp,
@@ -155,6 +167,12 @@ impl Domain {
         Domain::OutcomeNode,
         Domain::OutcomeEmpty,
         Domain::PlaceholderKey,
+        Domain::StateKey,
+        Domain::StateBlind,
+        Domain::StateValue,
+        Domain::StateLeaf,
+        Domain::StateNode,
+        Domain::StateEmpty,
     ];
 }
 

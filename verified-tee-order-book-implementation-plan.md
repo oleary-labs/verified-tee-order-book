@@ -203,6 +203,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** An incremental, history-independent sparse Merkle tree that stays within the hashing budget.
 
+**Status.** Built; gates pass. 0.05 of a core at 100k leaf changes/s, against a budget of 0.2; 156 bytes per leaf. Results are in [`bench/results/chunk4`](bench/results/chunk4/results.md).
+
 **Build**
 
 - `merkle` crate: a binary sparse Merkle tree with path compression and domain-separated SHA-256. It supports batch updates from change sets, bulk build from sorted leaves, and inclusion and non-inclusion proofs.

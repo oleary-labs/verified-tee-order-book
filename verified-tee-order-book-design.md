@@ -593,7 +593,15 @@ Every block commits to `state_root` and `outcomes_root`. The hashing that produc
 
 **Tree shape**
 
-A binary sparse Merkle tree over 256-bit keys, with path compression: each leaf sits at the shortest prefix that makes it unique, as in Jellyfish or Aptos-style trees. With 1M leaves, a leaf is about 20 levels deep. That gives:
+A binary sparse Merkle tree over 256-bit keys, with path compression: each leaf sits at the shortest prefix that makes it unique, as in Jellyfish or Aptos-style trees. Implemented in the `merkle` crate (chunk 4) with this definition, for sorted leaves `L` at bit depth `d`:
+
+```
+root(L, d) = H_empty                                  if L is empty
+           = H_leaf(key || value_hash)                if L holds one leaf
+           = H_node(root(L0, d+1) || root(L1, d+1))   otherwise, split on key bit d
+```
+
+The shape depends only on the key set, so the tree is history-independent. With 1M leaves, a leaf is about 20 levels deep (23 measured at 3k leaves, including the occasional long shared prefix). That gives:
 
 - About 20 hashes of 64 bytes for each updated leaf, in the worst case. Updates in the same block that share a path prefix share hashing.
 - Inclusion and non-inclusion proofs of about 20 × 32 bytes.
@@ -608,11 +616,13 @@ state_root = H(0x02 || accounts_root || orders_root || markets_root || channels_
 
 | Subtree | Key | Leaf value |
 | --- | --- | --- |
-| Accounts | `H("acct" \|\| account \|\| asset)` | Balance, locked amount |
-| Nonces | `H("nonce" \|\| account)` | Nonce high-water mark and window (kept under `accounts_root`) |
-| Orders | `H("ord" \|\| market \|\| order_id)` | Account, side, price, remaining qty, priority sequence, flags |
-| Markets | `H("mkt" \|\| market)` | Config, next sequence number, status |
-| Channels | `H("chan" \|\| channel)` | Account, expiry height, last-used height, `seq` high-water mark (never the key) |
+| Accounts | `state_key(Balance, account \|\| asset)` | Balance, locked amount |
+| Nonces | `state_key(Account, account)` | Registered key, nonce high-water mark and window (kept under `accounts_root`) |
+| Orders | `state_key(Order, market \|\| order_id)` | Account, side, price, remaining qty, priority sequence, flags |
+| Markets | `state_key(Market, market)` | Config, next sequence number, status |
+| Channels | `state_key(Channel, channel)` | Account, expiry height, last-used height, `seq` high-water mark (never the key) |
+
+`state_key(ns, id) = H_state-key(ns || id)`, with a one-byte namespace, so keys from different subsystems can't collide.
 
 Price levels and book ordering are *not* committed separately. They are fully determined by the order leaves (price plus priority sequence), so committing them would only add hashing. The in-memory `BTreeMap` book stays the matching structure, and the tree stores its committed image.
 
@@ -622,15 +632,15 @@ Price levels and book ordering are *not* committed separately. They are fully de
 
 - Use the protocol hash (SHA-256 or BLAKE3, still open; see Encoding and hashing). In the chunk 1 spike, BLAKE3 was about 10% faster on x86 and SHA-256 about 1.5× faster on arm64, for our small inputs; at about 1% of a core either way, performance doesn't decide it. ZK-friendliness no longer favors either decisively, since proof systems have moved away from ZK-specialized hashes.
 - Domain-separate leaves and internal nodes (`0x00 || …` for leaves, `0x01 || left || right` for internal nodes) to prevent second-preimage attacks on the tree.
-- Rough budget, to be confirmed in M1: on the order of 100 ns per 64-byte hash with SHA-NI gives about 2 µs per changed leaf in the worst case. At 100k leaf changes per second, that is about 0.2 of a core.
+- Measured (chunk 4, Apple M4, SHA-256, 1M-leaf tree, 500 ms blocks): 0.05 of a core at 100k leaf changes/s, 0.11 at 275k (110k tx/s at 2.5 changes per tx) and 0.27 at 1M, against a budget of 0.2 at 100k. Per changed leaf that is about 250–800 ns in large blocks, because changes in a block share path prefixes.
 
 **Keeping the per-block cost small**
 
 - **Hash once per block, not once per operation.** `apply` records a change set: the final value of each touched key at the end of the block. The tree is updated from that set once, so a leaf written ten times in a block is hashed once.
 - **Churn nets out.** An order that is placed and cancelled, or fully filled, within the same block never reaches the tree. This matters for market makers who cancel and replace quotes.
 - **Pipeline the commit.** The tree is owned by a commit worker, which consumes change sets in height order. Matching of block h+1 overlaps with hashing of block h. Fills and per-order results can go to clients as soon as `apply` returns. Only the `SignedCommitment` waits for the root. The tree is a pure function of the change-set sequence, so pipelining does not affect determinism.
-- **Keep everything in memory.** Host disk is untrusted and slow, so the tree is never disk-backed. At 1M leaves the tree is roughly 2M nodes, a few hundred MB including pointers.
-- **Rebuild on restore.** Snapshots store leaves, not internal nodes. A restore bulk-builds the tree from sorted leaves: about 2M hashes, well under a second, and parallelizable because the result doesn't depend on build order. The rebuilt root must equal the root in the snapshot's signed commitment.
+- **Keep everything in memory.** Host disk is untrusted and slow, so the tree is never disk-backed. Leaves and internal nodes live in separate slabs, since there are about 1.44 internal nodes per leaf and they need 40 bytes against a leaf's 96. Measured: 156 bytes per leaf, so 1M leaves take about 156 MB.
+- **Rebuild on restore.** Snapshots store leaves, not internal nodes. A restore bulk-builds the tree from sorted leaves. Measured: 170 ms for 1M leaves and 1.8 s for 10M on one core. Computing only the root, in parallel across 8 threads, takes 37 ms and 343 ms, since the result doesn't depend on build order. The rebuilt root must equal the root in the snapshot's signed commitment.
 
 **Outcomes root**
 
@@ -638,14 +648,16 @@ Price levels and book ordering are *not* committed separately. They are fully de
 
 **Leaf blinding**
 
-Leaf values have little entropy: balances, prices and quantities are easy to guess. So every leaf hash includes a blinding value:
+Leaf values have little entropy: balances, prices and quantities are easy to guess. So every leaf commits to a blinded value hash:
 
 ```
-leaf_hash = H(0x00 || key || blind || value)
-blind     = PRF(blinding_key, key || version)
+leaf_hash  = H_state-leaf(key || value_hash)
+value_hash = H_state-value(blind || value)
+blind      = H_state-blind(blinding_key || key || version)
 ```
 
-- `version` changes whenever the leaf changes, so an observer can't tell that an unchanged value was written back.
+- `version` is the height of the write, so it changes whenever the leaf is written. An observer can't tell that an unchanged value was written back.
+- A proof reveals sibling hashes and, for absence proofs, a neighbor's key and value hash, but never a guessable value.
 - `blinding_key` must be identical across replicas, and it must survive restarts and upgrades. It is a long-lived KMS-released secret, separate from the epoch keys, because re-blinding the whole tree whenever an epoch rotates would cost a full rebuild.
 - Auditors and zk replay need `blinding_key` to recompute roots. That is another reason to control who receives it.
 

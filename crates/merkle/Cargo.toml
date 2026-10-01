@@ -1,0 +1,21 @@
+[package]
+name = "merkle"
+description = "History-independent sparse Merkle tree with blinded leaves (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "merkle"
+harness = false
+
+[lints]
+workspace = true

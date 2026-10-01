@@ -8,7 +8,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0 (test and measurement harness), 1 (wire formats and canonical encoding) and 2 (matching core) are in place. The state machine (chunk 3) is next.
+Chunks 0 (test and measurement harness), 1 (wire formats and canonical encoding), 2 (matching core) and 4 (state tree) are in place. The state machine (chunk 3) is next.
 
 ## Layout
 
@@ -23,6 +23,7 @@ Chunks 0 (test and measurement harness), 1 (wire formats and canonical encoding)
 | `crates/types` | Wire formats, canonical borsh encoding, domain-separated hashing, ordered Merkle trees |
 | `crates/adapter` | Turns workload intents into wire-format orders, genesis transactions and book operations |
 | `crates/book` | Matching core: deterministic price-time-priority order book |
+| `crates/merkle` | State tree: history-independent sparse Merkle tree, proofs, leaf blinding, commit worker |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
@@ -69,6 +70,9 @@ $V hash-spike
 
 # Matching core: per-operation latency on a workload profile.
 $V book-bench --profile market-maker
+
+# State tree: update cost, CPU share at change rates, bulk builds.
+$V merkle-bench
 
 # Kill test: abort the process on the 3rd write to the log.
 VTOB_FAULTS="mode=abort;log.write:nth=3:crash" $V gen -o crash.wlog

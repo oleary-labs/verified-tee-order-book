@@ -89,6 +89,12 @@ enum Cmd {
     },
     /// Compare SHA-256 and BLAKE3 on the shapes the protocol hashes.
     HashSpike,
+    /// Measure the state tree: per-leaf update cost, CPU share at given change rates, bulk builds.
+    MerkleBench {
+        /// Include 10M-leaf bulk builds (needs a few GB of memory).
+        #[arg(long)]
+        large: bool,
+    },
     /// Replay a workload profile through the matching core, timing every operation.
     BookBench {
         #[arg(long, default_value = "mixed")]
@@ -284,6 +290,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::MerkleBench { large } => {
+            merkle_bench::<types::hash::Sha256>(large);
+            merkle_bench::<types::hash::Blake3>(large);
+        }
         Cmd::BookBench {
             profile,
             duration_secs,
@@ -459,4 +469,99 @@ fn book_bench(cfg: &WorkloadConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn merkle_bench<H: types::hash::HashFunction + Send + 'static>(large: bool) {
+    use detrand::Rng;
+    use merkle::{Change, CommitWorker, Key, Tree, root_of_sorted};
+    use types::hash::Hash32;
+
+    fn key(r: &mut Rng) -> Key {
+        std::array::from_fn(|_| r.next_u64() as u8)
+    }
+    fn leaves(n: usize, r: &mut Rng) -> Vec<(Key, Hash32)> {
+        let mut v: Vec<(Key, Hash32)> = (0..n).map(|_| (key(r), key(r))).collect();
+        v.sort_unstable_by_key(|x| x.0);
+        v.dedup_by_key(|x| x.0);
+        v
+    }
+    /// A block's changes: a third updates, a third inserts, a third deletes.
+    fn block(base: &[(Key, Hash32)], n: usize, r: &mut Rng) -> Vec<Change> {
+        let mut c: Vec<Change> = (0..n)
+            .map(|i| match i % 3 {
+                0 => (base[r.below(base.len() as u64) as usize].0, Some(key(r))),
+                1 => (key(r), Some(key(r))),
+                _ => (base[r.below(base.len() as u64) as usize].0, None),
+            })
+            .collect();
+        c.sort_unstable_by_key(|x| x.0);
+        c.dedup_by_key(|x| x.0);
+        c
+    }
+
+    let name = H::NAME;
+    let mut r = Rng::new(1);
+    println!("== {name}");
+    // Cost per changed leaf, by tree size and batch size.
+    for n in [10_000usize, 100_000, 1_000_000] {
+        let base = leaves(n, &mut r);
+        let mut tree = Tree::<H>::from_sorted(&base);
+        let mut row = format!("{name} tree {n:>9} leaves: per changed leaf");
+        for batch in [100usize, 5_000, 50_000, 500_000] {
+            let changes = block(&base, batch, &mut r);
+            let t = Instant::now();
+            tree.apply(&changes);
+            let ns = t.elapsed().as_nanos() as f64 / changes.len() as f64;
+            row += &format!("  {batch}/block: {ns:5.0} ns");
+        }
+        println!("{row}");
+    }
+
+    // CPU share at a sustained change rate, with 500 ms blocks on a 1M-leaf tree.
+    let base = leaves(1_000_000, &mut r);
+    let mut tree = Tree::<H>::from_sorted(&base);
+    for rate in [10_000usize, 100_000, 275_000, 1_000_000] {
+        let per_block = rate / 2;
+        let mut total = 0f64;
+        let blocks = 6;
+        for _ in 0..blocks {
+            let changes = block(&base, per_block, &mut r);
+            let t = Instant::now();
+            tree.apply(&changes);
+            total += t.elapsed().as_secs_f64();
+        }
+        let per_block_ms = total / blocks as f64 * 1e3;
+        println!(
+            "{name} {rate:>9} changes/s ({per_block} per 500 ms block): {per_block_ms:6.1} ms per block = {:.3} of a core",
+            per_block_ms / 500.0
+        );
+    }
+
+    // Pipeline: the worker applies block h while the caller prepares h+1. Lag is
+    // the time from submitting a block's changes to its root being ready.
+    let worker = CommitWorker::spawn(Tree::<H>::from_sorted(&base));
+    let mut lags = Vec::new();
+    for h in 1..=8u64 {
+        let changes = block(&base, 137_500, &mut r);
+        let t = Instant::now();
+        worker.submit(h, changes);
+        let c = worker.recv();
+        lags.push((t.elapsed().as_secs_f64() * 1e3, c.apply_ns as f64 / 1e6));
+    }
+    let worst = lags.iter().map(|l| l.0).fold(0f64, f64::max);
+    println!("{name} pipeline at 275k changes/s (137.5k per block, 1M leaves): worst submit-to-root {worst:.1} ms");
+
+    // Bulk builds.
+    let sizes: &[usize] = if large { &[1_000_000, 10_000_000] } else { &[1_000_000] };
+    for &n in sizes {
+        let base = leaves(n, &mut r);
+        let t = Instant::now();
+        let tree = Tree::<H>::from_sorted(&base);
+        let build = t.elapsed();
+        let t = Instant::now();
+        let root = root_of_sorted::<H>(&base, 8);
+        let par = t.elapsed();
+        assert_eq!(root, tree.root());
+        println!("{name} bulk build {n:>9} leaves: tree {build:.2?}, root only on 8 threads {par:.2?}");
+    }
 }
