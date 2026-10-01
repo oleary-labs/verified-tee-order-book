@@ -166,7 +166,7 @@ Lifecycle:
 
 1. **Open.** The client submits an `OpenChannel` tx, HPKE-encrypted to the epoch key, so neither the sequencer nor notaries learn which account opened it. When it finalizes, every replica derives the channel key from the HPKE exchange (as an HPKE exported secret), assigns the next ID, and records the channel. The client learns its ID through its private results from the TD. The channel is usable from the next block, like every other change to pre-validation's key context.
 2. **Use.** Each order is sealed with the channel key and signed by the account key.
-3. **End.** A `CloseChannel` tx, or expiry. Replicas then delete the key.
+3. **End.** A `CloseChannel` tx, or one of the collection rules below. Replicas then delete the key.
 
 ```rust
 struct OpenChannel {                    // inside an HPKE envelope; only ever seen inside a TD
@@ -198,8 +198,39 @@ The AEAD uses the channel key, `seq` as its nonce, and the chain ID, `channel` a
 
 - **Size and cost.** 113 bytes instead of 151, and no X25519 decapsulation per order, which is the larger part of per-order crypto. That roughly halves the TD's pre-validation cores.
 - **Anti-spam.** Per-channel limits at the sequencer, on authenticated connections. Only `OpenChannel` needs a fee or rate token, and it is a low-frequency tx.
-- **Key lifetime.** A leaked channel key exposes that channel's orders, not an epoch's. Channel lifetime is capped by policy.
+- **Key lifetime.** A leaked channel key exposes that channel's orders, not an epoch's, and only until the channel ends (see Channel lifecycle and collection).
 - **Fallback.** Per-order HPKE envelopes remain valid everywhere, for clients without a channel and on the notary path.
+
+**Channel lifecycle and collection**
+
+Channels are per-account state held in every replica and every snapshot, at about 100 bytes each. They must end, for four reasons:
+
+- **State size.** Without collection the channel table only grows, and anyone who can open channels cheaply can grow it on purpose.
+- **Key exposure.** A leaked channel key exposes everything sent on the channel until it closes.
+- **Sequence space.** `seq` is a `u32`. At 10k orders/s on one channel it is exhausted in about 5 days.
+- **Account compromise.** If an account rotates its key because it was compromised, its channel keys may be compromised too.
+
+A channel ends at the first of these:
+
+| Rule | Trigger | Default |
+| --- | --- | --- |
+| Hard expiry | Height reaches `expires_at`, which the client requests and policy caps | At most 24 hours of blocks |
+| Idle timeout | No order on the channel for N blocks; cleans up after clients that crash or vanish | 1 hour of blocks |
+| Explicit close | `CloseChannel` from the owner | — |
+| Key rotation | `RotateKey` closes all of the account's channels, since rotation is the compromise-recovery path | — |
+| Sequence exhaustion | The channel's `seq` window nears 2³² − W | — |
+
+In addition, an account may hold at most 16 open channels. An `OpenChannel` beyond the limit is rejected rather than evicting an existing channel, so a client never loses a live channel by surprise. Together with the cost of registering an account and the fee or rate limit on `OpenChannel`, this bounds the channel table. The defaults are policy parameters, changed by system txs like other market configuration.
+
+Mechanics:
+
+- **Deterministic.** Every rule is a function of the log and block heights, never wall clocks, so every replica removes the same channels at the same height. Collection runs inside `apply`, at the start of each block.
+- **Cheap.** An index keyed by expiry height makes hard expiry O(expiring channels). For the idle timeout, each order updates the channel's last-used height, and a sweep every K blocks closes idle channels, so orders don't maintain a second index.
+- **Committed.** Channel metadata (ID, account, expiry, last-used height, `seq` high-water mark) lives in a channels subtree of `state_root`, so snapshots and replicas verify it. The key stays out of the root, and is included in encrypted snapshots.
+- **Orders on a closed channel** are rejected with `CHANNEL`.
+- **Resting orders outlive their channel.** They belong to the account. Channel IDs are never reused, so `(channel, seq)` stays a unique order ID, and such orders can still be cancelled through another channel or the fallback path.
+- **The sequencer is told about closures** through the same TD output that delivers new ingress keys, and drops the ingress key.
+- **Clients renew make-before-break:** open the replacement before the old channel expires. A channel is usable from the next block after it opens, so a few blocks of overlap avoids any gap.
 
 **Unsigned channel orders** drop the 64-byte signature and rely on the channel AEAD for authenticity. That gives 49 bytes and about a microsecond of per-order crypto. The cost is independent verifiability: anyone holding the channel key, including the TD and any auditor given it, could produce an order that authenticates as the account, so an auditor could no longer check each order's authorization without trusting the TD. With batches streaming to the TDs and pre-validated on arrival, signature checks finish before finality as long as there are enough cores: about 1–3 cores at 110k tx/s with batch verification. They cost cores, not latency. So signatures stay, unless measurements show pre-validation can't keep pace.
 
@@ -432,6 +463,7 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 | Unknown market or wrong epoch | `CONTEXT` | Account |
 | Insufficient balance or margin | `FUNDS` | Account |
 | Book rule (post-only would cross, etc.) | `BOOK` | Account |
+| Unknown, expired or closed order channel | `CHANNEL` | Account |
 
 
 > **Review:** Add a rejection for a duplicate `client_id`. The order index is keyed on `(account, client_id)`, but uniqueness isn't enforced anywhere.
@@ -541,7 +573,7 @@ A 16-ary tree has fewer levels, but hashes more bytes per update (16 children pe
 `state_root` is a small fixed top level over separate subtrees, so each subsystem can be proven and rebuilt on its own:
 
 ```
-state_root = H(0x02 || accounts_root || orders_root || markets_root)
+state_root = H(0x02 || accounts_root || orders_root || markets_root || channels_root)
 ```
 
 | Subtree | Key | Leaf value |
@@ -550,6 +582,7 @@ state_root = H(0x02 || accounts_root || orders_root || markets_root)
 | Nonces | `H("nonce" \|\| account)` | Nonce high-water mark and window (kept under `accounts_root`) |
 | Orders | `H("ord" \|\| market \|\| order_id)` | Account, side, price, remaining qty, priority sequence, flags |
 | Markets | `H("mkt" \|\| market)` | Config, next sequence number, status |
+| Channels | `H("chan" \|\| channel)` | Account, expiry height, last-used height, `seq` high-water mark (never the key) |
 
 Price levels and book ordering are *not* committed separately. They are fully determined by the order leaves (price plus priority sequence), so committing them would only add hashing. The in-memory `BTreeMap` book stays the matching structure, and the tree stores its committed image.
 
@@ -787,7 +820,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [x] Envelope format: order channels with signed orders (113 bytes) as the primary path; per-order HPKE (151 bytes) as the fallback.
 - [ ] Anti-spam for `OpenChannel` and for per-order HPKE on notary endpoints: fee proof, anonymous rate-limit tokens, or per-IP limits?
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
-- [ ] Order channel lifetime cap: one key epoch, 24 hours, or other?
+- [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
 - [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
 - [ ] Batch delivery: does the sequencer push batches, or do notaries pull them? Pull puts notaries in control of their intake; push saves a request round trip.
