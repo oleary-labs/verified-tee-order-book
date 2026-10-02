@@ -48,6 +48,8 @@ jobs:
           ./target/debug/vtob replay "$T/s.wlog" --stage state --interval-ms 500 -o "$T/debug.trace"
           ./target/release/vtob diff "$T/r1.trace" "$T/r2.trace"
           ./target/release/vtob diff "$T/r1.trace" "$T/debug.trace"
+      # Ingress (chunk 5): crypto primitive costs and pre-validation scaling. Informational.
+      - run: cargo run --release -q -p harness -- ingress-bench --block 20000
       # Hash spike (chunk 1): SHA-256 vs BLAKE3 on this runner's CPU. Informational.
       - run: cargo run --release -q -p harness -- hash-spike
 
@@ -56,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [workload_log, trace, fault_plan, types_decode, state_apply]
+        target: [workload_log, trace, fault_plan, types_decode, state_apply, ingress_prevalidate]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

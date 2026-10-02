@@ -11,6 +11,7 @@ workload.workspace = true
 types.workspace = true
 book.workspace = true
 state.workspace = true
+crypto.workspace = true
 replay.workspace = true
 merkle.workspace = true
 sha2.workspace = true

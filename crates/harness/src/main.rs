@@ -95,6 +95,12 @@ enum Cmd {
         #[arg(long)]
         large: bool,
     },
+    /// Measure crypto primitives and parallel pre-validation throughput.
+    IngressBench {
+        /// Transactions per block for the pre-validation runs.
+        #[arg(long, default_value_t = 60_000)]
+        block: usize,
+    },
     /// Replay a workload profile through the state machine: apply and commit cost per block.
     StateBench {
         #[arg(long, default_value = "mixed")]
@@ -307,6 +313,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::IngressBench { block } => ingress_bench(block)?,
         Cmd::StateBench {
             profile,
             duration_secs,
@@ -656,5 +663,202 @@ fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
         changes[changes.len() / 2],
         changes[changes.len() - 1]
     );
+    Ok(())
+}
+
+fn ingress_bench(block: usize) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    use crypto::client::{Account, OrderChannel};
+    use crypto::envelope::open_order;
+    use crypto::rng::TestRng;
+    use crypto::sig::{Batch, Keypair, verify};
+    use ingress::{KeyContext, Pinned, prevalidate};
+    use state::{Effect, Input, InputBlock, State};
+    use types::account::AccountOpBody;
+    use types::order::{OrderBody, OrderKind, Side, SideKind, Stp};
+    use types::tx::Tx;
+
+    let chain = adapter::TEST_CHAIN;
+    let epoch = adapter::epoch_secret();
+    let mut rng = TestRng::new(b"bench");
+    let place = |i: u64| OrderBody::Place {
+        market: (i % 4) as u16,
+        side_kind: SideKind::new(
+            if i.is_multiple_of(2) { Side::Bid } else { Side::Ask },
+            OrderKind::Limit,
+            Stp::CancelTaker,
+        ),
+        price_ticks: 1_000 + i % 50,
+        qty_lots: 1 + i % 20,
+    };
+    let time = |n: usize, f: &mut dyn FnMut(usize)| {
+        let t = Instant::now();
+        for i in 0..n {
+            f(i);
+        }
+        t.elapsed().as_nanos() as f64 / n as f64
+    };
+
+    println!("== primitives, one core");
+    let mut acct = Account::new(0, adapter::account_keypair(0));
+    let n = 20_000;
+    let envs: Vec<_> = (0..n)
+        .map(|i| acct.order(&chain, &epoch.public(), u32::MAX, place(i as u64), &mut rng))
+        .collect();
+    let seal = time(n, &mut |i| {
+        std::hint::black_box(acct.order(&chain, &epoch.public(), u32::MAX, place(i as u64), &mut rng));
+    });
+    let open = time(n, &mut |i| {
+        let Tx::Order(e) = &envs[i] else { unreachable!() };
+        std::hint::black_box(open_order(&chain, &epoch, e).unwrap());
+    });
+    let key = Keypair::from_seed([1; 32]);
+    let msgs: Vec<Vec<u8>> = (0..n).map(|i| format!("order {i}").into_bytes()).collect();
+    let sigs: Vec<_> = msgs.iter().map(|m| key.sign(m)).collect();
+    let sign = time(n, &mut |i| {
+        std::hint::black_box(key.sign(&msgs[i]));
+    });
+    let single = time(n, &mut |i| assert!(verify(&key.public(), &msgs[i], &sigs[i])));
+    let mut ch = OrderChannel::new(1, [7; 32]);
+    let cenvs: Vec<_> = (0..n)
+        .map(|i| ch.order(&chain, &key, u32::MAX, place(i as u64)))
+        .collect();
+    let copen = time(n, &mut |i| {
+        let Tx::ChannelOrder(e) = &cenvs[i] else { unreachable!() };
+        std::hint::black_box(crypto::channel::open(&[7; 32], &chain, e).unwrap());
+    });
+    println!("client: seal order (sign + HPKE)   {:7.1} us", seal / 1e3);
+    println!("client: sign                       {:7.1} us", sign / 1e3);
+    println!("TD: HPKE open order envelope       {:7.1} us", open / 1e3);
+    println!("TD: channel AEAD open              {:7.1} us", copen / 1e3);
+    println!("TD: Ed25519 verify, single         {:7.1} us", single / 1e3);
+    for size in [8usize, 32, 128, 512] {
+        let batches = n / size;
+        let per = time(batches, &mut |b| {
+            let mut batch = Batch::new();
+            for i in b * size..(b + 1) * size {
+                batch.push(&key.public(), &msgs[i], &sigs[i]);
+            }
+            assert!(batch.verify().iter().all(|v| *v));
+        }) / size as f64;
+        println!(
+            "TD: Ed25519 verify, batch of {size:<4}  {:7.1} us per signature ({:.1}x)",
+            per / 1e3,
+            single / per
+        );
+    }
+
+    // Full pre-validation on blocks, both paths, across thread counts.
+    let accounts = 1_000u32;
+    let w = generate(&WorkloadConfig {
+        profile: Profile::Mixed,
+        seed: 1,
+        duration_ns: 1_000_000_000,
+        rate_per_sec: 10,
+        markets: 4,
+        accounts,
+    })?;
+    let mut s = State::new();
+    s.apply(&InputBlock {
+        height: 1,
+        time_ns: 0,
+        inputs: adapter::inputs::genesis_inputs(&w),
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    let pinned = Pinned::default();
+    let epochs: BTreeMap<u16, _> = [(1, epoch.clone())].into_iter().collect();
+    // Open one channel per account.
+    let mut clients: Vec<Account> = (0..accounts)
+        .map(|a| Account::new(a, adapter::account_keypair(a)))
+        .collect();
+    let mut keys = Vec::new();
+    let opens: Vec<Tx> = clients
+        .iter_mut()
+        .map(|c| {
+            let (tx, k) = c.account_op(
+                &chain,
+                &epoch.public(),
+                AccountOpBody::OpenChannel {
+                    ingress_pk: [0; 32],
+                    expires_at: 1_000_000,
+                },
+                None,
+                &mut rng,
+            );
+            keys.push(k);
+            tx
+        })
+        .collect();
+    let ctx2 = KeyContext {
+        chain,
+        height: 2,
+        epochs: &epochs,
+        pinned: &pinned,
+        keys: &s,
+    };
+    let inputs = prevalidate(&ctx2, &opens, 8);
+    let out = s
+        .apply(&InputBlock {
+            height: 2,
+            time_ns: 0,
+            inputs,
+        })
+        .map_err(|e| format!("{e:?}"))?;
+    let ids: Vec<u32> = out
+        .outcomes
+        .iter()
+        .flat_map(|o| &o.effects)
+        .filter_map(|e| {
+            if let Effect::ChannelOpened { channel, .. } = e {
+                Some(*channel)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut channels: Vec<OrderChannel> = ids
+        .iter()
+        .zip(&keys)
+        .map(|(id, k)| OrderChannel::new(*id, *k))
+        .collect();
+    let hpke_block: Vec<Tx> = (0..block)
+        .map(|i| {
+            let c = &mut clients[i % accounts as usize];
+            c.order(&chain, &epoch.public(), u32::MAX, place(i as u64), &mut rng)
+        })
+        .collect();
+    let chan_block: Vec<Tx> = (0..block)
+        .map(|i| {
+            let a = i % accounts as usize;
+            channels[a].order(&chain, &clients[a].key, u32::MAX, place(i as u64))
+        })
+        .collect();
+    let ctx = KeyContext {
+        chain,
+        height: 3,
+        epochs: &epochs,
+        pinned: &pinned,
+        keys: &s,
+    };
+    println!(
+        "== pre-validation of a {block}-transaction block ({} cores available)",
+        std::thread::available_parallelism().map_or(0, |n| n.get())
+    );
+    for (name, txs) in [("per-order HPKE", &hpke_block), ("order channel", &chan_block)] {
+        let mut row = format!("{name:<15}");
+        for threads in [1usize, 2, 4, 8, 10] {
+            let t = Instant::now();
+            let out = prevalidate(&ctx, txs, threads);
+            let secs = t.elapsed().as_secs_f64();
+            assert!(out.iter().all(|i| !matches!(i, Input::Rejected(_))), "all valid");
+            row += &format!(
+                "  {threads:>2}t: {:6.0}k tx/s ({:5.1} ms)",
+                txs.len() as f64 / secs / 1e3,
+                secs * 1e3
+            );
+        }
+        println!("{row}");
+    }
     Ok(())
 }

@@ -14,6 +14,8 @@ replay = { path = "../crates/replay" }
 faults = { path = "../crates/faults" }
 types = { path = "../crates/types" }
 state = { path = "../crates/state" }
+ingress = { path = "../crates/ingress" }
+crypto = { path = "../crates/crypto" }
 borsh = { version = "1.8", features = ["derive"] }
 
 [[bin]]
@@ -47,6 +49,13 @@ bench = false
 [[bin]]
 name = "state_apply"
 path = "fuzz_targets/state_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ingress_prevalidate"
+path = "fuzz_targets/ingress_prevalidate.rs"
 test = false
 doc = false
 bench = false

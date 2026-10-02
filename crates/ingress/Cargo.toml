@@ -1,0 +1,21 @@
+[package]
+name = "ingress"
+description = "Parallel, stateless pre-validation: transactions to state machine inputs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+state.workspace = true
+
+[dev-dependencies]
+workload.workspace = true
+adapter.workspace = true
+replay.workspace = true
+merkle.workspace = true
+
+[lints]
+workspace = true

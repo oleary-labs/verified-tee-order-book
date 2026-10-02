@@ -14,14 +14,15 @@
 use std::collections::BTreeMap;
 
 pub mod book_ops;
+pub mod envelopes;
 pub mod inputs;
 
 use borsh::BorshSerialize;
+use types::AccountId;
 use types::hash::{Domain, hash_parts};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
-use types::system::{AdminAction, AdminTx, ChannelPolicy, Deposit, MarketConfig, MarketStatus};
+use types::system::{AdminAction, ChannelPolicy, MarketConfig, MarketStatus};
 use types::tx::Tx;
-use types::{AccountId, account::RegisterAccount};
 use workload::{Fault, Op, PlaceKind, Workload};
 
 /// An expiry that never passes. Valid orders use it, since the workload has
@@ -215,10 +216,37 @@ pub fn expected(w: &Workload) -> Vec<Expected> {
         .collect()
 }
 
-/// A deterministic placeholder public key for an account, until chunk 5
-/// derives real keys from a seed.
-pub fn placeholder_pubkey(account: AccountId) -> [u8; 32] {
-    hash_parts(Domain::PlaceholderKey, &[&account.to_le_bytes()])
+/// The chain ID test corpora are signed for.
+pub const TEST_CHAIN: [u8; 32] = [0x7e; 32];
+/// Deposits need this many of the test attestors' signatures.
+pub const TEST_QUORUM: usize = 2;
+
+fn test_key(label: &[u8], i: u32) -> crypto::sig::Keypair {
+    crypto::sig::Keypair::from_seed(hash_parts(Domain::PlaceholderKey, &[label, &i.to_le_bytes()]))
+}
+
+/// An account's signing key in test corpora: deterministic from its index.
+pub fn account_keypair(account: AccountId) -> crypto::sig::Keypair {
+    test_key(b"account", account)
+}
+
+pub fn admin_keypair() -> crypto::sig::Keypair {
+    test_key(b"admin", 0)
+}
+
+/// Three test attestors; deposits are signed by the first `TEST_QUORUM`.
+pub fn attestor_keypairs() -> Vec<crypto::sig::Keypair> {
+    (0..3).map(|i| test_key(b"attestor", i)).collect()
+}
+
+/// The TD's decryption key for key epoch 1, the only accepted epoch in tests.
+pub fn epoch_secret() -> crypto::envelope::EpochSecret {
+    crypto::envelope::EpochSecret::derive(1, &hash_parts(Domain::PlaceholderKey, &[b"epoch", &1u32.to_le_bytes()]))
+}
+
+/// An epoch key the TD doesn't hold, for wrong-epoch faults.
+pub fn wrong_epoch_public() -> crypto::envelope::EpochPublic {
+    crypto::envelope::EpochSecret::derive(9, &[0x99; 32]).public()
 }
 
 /// Genesis as transactions: market configs and the channel policy (admin),
@@ -227,14 +255,11 @@ pub fn placeholder_pubkey(account: AccountId) -> [u8; 32] {
 pub fn genesis(w: &Workload) -> Vec<Tx> {
     let g = &w.header.genesis;
     let mut txs = Vec::new();
+    let admin_key = admin_keypair();
     let mut admin_seq = 0u64;
     let mut admin = |action| {
         admin_seq += 1;
-        Tx::Admin(AdminTx {
-            seq: admin_seq,
-            action,
-            sig: [0; 64],
-        })
+        crypto::client::admin(&TEST_CHAIN, &admin_key, admin_seq, action)
     };
     for m in &g.markets {
         txs.push(admin(AdminAction::MarketConfig(MarketConfig {
@@ -250,22 +275,27 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
     }
     txs.push(admin(AdminAction::ChannelPolicy(DEFAULT_CHANNEL_POLICY)));
     for a in &g.accounts {
-        txs.push(Tx::RegisterAccount(RegisterAccount {
-            pubkey: placeholder_pubkey(a.id),
-            possession: [0; 64],
-        }));
+        txs.push(crypto::client::register(&TEST_CHAIN, &account_keypair(a.id)));
     }
+    let attestors = attestor_keypairs();
+    let signers: Vec<(u16, &crypto::sig::Keypair)> = attestors
+        .iter()
+        .take(TEST_QUORUM)
+        .enumerate()
+        .map(|(i, k)| (i as u16, k))
+        .collect();
     let mut deposit_id = 0u64;
     for a in &g.accounts {
         for &(asset, amount) in &a.balances {
             deposit_id += 1;
-            txs.push(Tx::Deposit(Deposit {
-                account: a.id,
+            txs.push(crypto::client::deposit(
+                &TEST_CHAIN,
+                &signers,
+                a.id,
                 asset,
                 amount,
                 deposit_id,
-                attestations: vec![],
-            }));
+            ));
         }
     }
     txs

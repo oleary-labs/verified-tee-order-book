@@ -59,7 +59,7 @@ These are starting assumptions to check against, not commitments. Each one is re
 | Matching (single market, one core) | ≥ 1M order operations/s | 2 | Should never be the bottleneck |
 | `apply` excluding crypto and hashing | ≥ 500k txs/s | 3 | Serial critical path |
 | Merkle update | ≤ 0.2 core at 100k leaf changes/s | 4 | Design estimate, about 2 µs per leaf |
-| Decrypt and verify an envelope | Measure; expect roughly 10–20k/s per core | 5 | **Likely the real bottleneck**; see below |
+| Decrypt and verify an envelope | Measured: 15k/s per core (per-order HPKE), 156k/s per core (order channel) | 5 | Bounds throughput only on the HPKE fallback path |
 | Certificate verification | ≤ 1 ms per block with 100 notaries | 6 | Per-block fixed cost |
 | Submit to receipt | ≤ one batch interval + 5 ms at p99 | 6 | The client's first ack |
 | Recovery from snapshot | ≤ 30 s at 1M live orders | 7 | Failover window |
@@ -231,6 +231,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 ## Chunk 5: Crypto ingress
 
 **Goal.** Envelope decryption and order verification at the throughput the system needs, with every failure recorded.
+
+**Status.** Built; gates pass. Pre-validation runs at 15k per-order HPKE envelopes/s per core and 156k channel orders/s per core, reaching 697k/s for channel orders on 10 threads. Results are in [`bench/results/chunk5`](bench/results/chunk5/results.md).
 
 **Build**
 

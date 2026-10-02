@@ -8,7 +8,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0–4 are in place: the test and measurement harness, wire formats and canonical encoding, the matching core, the state machine and the state tree. Crypto ingress (chunk 5) is next.
+Chunks 0–5 are in place: the test and measurement harness, wire formats and canonical encoding, the matching core, the state machine, the state tree, and crypto ingress. Ingress, ordering and data availability (chunk 6) is next.
 
 ## Layout
 
@@ -25,6 +25,8 @@ Chunks 0–4 are in place: the test and measurement harness, wire formats and ca
 | `crates/book` | Matching core: deterministic price-time-priority order book |
 | `crates/merkle` | State tree: history-independent sparse Merkle tree, proofs, leaf blinding, commit worker |
 | `crates/state` | State machine: `apply(state, block)` with balances, locks, nonces, channels and rejections |
+| `crates/crypto` | HPKE envelopes, order channel AEAD, ZIP-215 Ed25519 with batch verification, client SDK |
+| `crates/ingress` | Parallel pre-validation: transactions to state machine inputs |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
@@ -78,6 +80,9 @@ $V merkle-bench
 
 # State machine: apply and commit cost per block; replay with per-height roots.
 $V state-bench --profile mixed
+
+# Crypto: primitive costs and pre-validation throughput by thread count.
+$V ingress-bench
 $V replay mm.wlog --stage state --interval-ms 500 -o state.trace
 
 # Kill test: abort the process on the 3rd write to the log.

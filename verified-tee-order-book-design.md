@@ -207,7 +207,7 @@ The AEAD uses the channel key, `seq` as its nonce, and the chain ID, `channel` a
 
 **What channels change:**
 
-- **Size and cost.** 113 bytes instead of 151, and no X25519 decapsulation per order, which is the larger part of per-order crypto. That roughly halves the TD's pre-validation cores.
+- **Size and cost.** 113 bytes instead of 151, and no X25519 decapsulation per order. Measured in chunk 5 (Apple M4, one core): opening a per-order HPKE envelope costs 57 µs and a channel envelope 0.6 µs, with signatures at about 7–8 µs each when batch-verified. Pre-validation runs at 156k channel orders/s per core against 15k per-order HPKE envelopes: about 10× cheaper per order in the TD, not the 2× this section first estimated.
 - **Anti-spam.** Per-channel limits at the sequencer, on authenticated connections. Only `OpenChannel` needs a fee or rate token, and it is a low-frequency tx.
 - **Key lifetime.** A leaked channel key exposes that channel's orders, not an epoch's, and only until the channel ends (see Channel lifecycle and collection).
 - **Fallback.** Per-order HPKE envelopes remain valid everywhere, for clients without a channel and on the notary path.
@@ -246,6 +246,13 @@ Mechanics:
 **Unsigned channel orders** drop the 64-byte signature and rely on the channel AEAD for authenticity. That gives 49 bytes and about a microsecond of per-order crypto. The cost is independent verifiability: anyone holding the channel key, including the TD and any auditor given it, could produce an order that authenticates as the account, so an auditor could no longer check each order's authorization without trusting the TD. With batches streaming to the TDs and pre-validated on arrival, signature checks finish before finality as long as there are enough cores: about 1–3 cores at 110k tx/s with batch verification. They cost cores, not latency. So signatures stay, unless measurements show pre-validation can't keep pace.
 
 **Decision:** order channels with signed orders are the primary format. Per-order HPKE envelopes are the fallback. Header blinding and the lifetime cap are open (see open questions).
+
+**Cryptographic construction** (the `crypto` crate, chunk 5)
+
+- **HPKE:** RFC 9180 base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, checked against the RFC's §A.2.1 test vector. The `info` string names the envelope class and chain (`vtob/v1/hpke/order` or `vtob/v1/hpke/account-op`, followed by the chain ID). The AAD is the key epoch and chain ID.
+- **Channel key:** exported from an `OpenChannel` envelope's HPKE context under `vtob/v1/channel-key`, so client and TD derive it independently.
+- **Channel envelopes:** ChaCha20-Poly1305 under the channel key, with nonce = `seq`, and the chain ID, channel and `seq` as AAD. A ciphertext can't be moved to another channel or position.
+- **Signatures:** Ed25519 with ZIP-215 rules (`ed25519-consensus`), including its edge cases: small-order and non-canonically encoded points are accepted, and non-canonical scalars are rejected, identically in single and batch verification.
 
 **Encoding and hashing**
 
@@ -465,9 +472,9 @@ Crypto, not matching, bounds throughput. With per-order HPKE, each envelope cost
 - **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys, the account registry, the channel table, and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
 - **Key context is fixed per block.** Changes to epoch keys, account keys, channels, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
 - **Indexed results.** The stage produces one result per tx position: a decoded, verified payload, or a `DECRYPT` or `SIG` rejection. `apply` consumes the results strictly in block order. Thread count and scheduling therefore cannot affect outputs: `apply(state, block, prevalidate(block))` is still a pure function of the state and the block.
-- **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`.
-- **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order.
-- **Scaling.** Pre-validation scales with cores, and `apply` remains single-threaded per market shard. The system's throughput ceiling is roughly the lower of (pre-validation throughput per core × pre-validation cores) and serial `apply` throughput. Every replica pays the full pre-validation cost, so the ceiling applies to the whole system.
+- **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`. Batches of 32 or more verify at 3.6–4.3× the speed of single verification. The batch's random coefficients come from the OS RNG: they must be unpredictable to an attacker, or a crafted batch of invalid signatures could pass. They never change which signatures are valid, so they don't affect determinism.
+- **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order. One consequence: the key context for block h+1 is the state *after* block h, which isn't known while block h is still being applied. Either key-context changes (registrations, rotations, channel opens) take effect at h+2 instead of h+1, or pre-validation of h+1 waits for `apply(h)`. The chunk 5 implementation reads the context after `apply(h)`; the choice is open (see open questions).
+- **Scaling.** Pre-validation scales with cores, and `apply` remains single-threaded per market shard. The system's throughput ceiling is roughly the lower of (pre-validation throughput per core × pre-validation cores) and serial `apply` throughput. Every replica pays the full pre-validation cost, so the ceiling applies to the whole system. Measured (chunk 5, Apple M4): a 60k-transaction block of channel orders pre-validates at 697k tx/s on 10 threads (86 ms), against 74k tx/s (810 ms) for per-order HPKE. With channels, `apply` (0.75–1.4M inputs/s) and consensus (about 110k tx/s in the Malachite prototype) bound throughput, not crypto.
 
 **Deterministic rejections**
 
@@ -876,6 +883,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
 - [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
+- [ ] Key-context activation for pipelining: do registrations, rotations and channel opens take effect at h+2, so pre-validation of h+1 can overlap `apply(h)`, or does pre-validation wait for `apply(h)`?
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
 - [ ] Batch delivery: does the sequencer push batches, or do notaries pull them? Pull puts notaries in control of their intake; push saves a request round trip.
 - [ ] Inclusion bound k, batch interval and batch size cap.
