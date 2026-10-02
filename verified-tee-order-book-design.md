@@ -47,7 +47,7 @@ flowchart LR
 **Data flow for one order**
 
 1. The client signs the order, encrypts it, and submits the envelope to the sequencer (or, as a fallback, to any notary).
-2. The sequencer adds the envelope to its next batch (every 10–50 ms), signs the batch, streams it to every notary and TD replica, and returns a receipt to the client.
+2. The sequencer adds the envelope to its next batch (every 20 ms), signs the batch, pushes it to every notary, and returns a receipt to the client. TD replicas fetch each batch from the notaries as it arrives.
 3. Notaries store the batch. A proposer references pending batches by digest, and notaries vote only for blocks whose batches they hold. The block is finalized with a commit certificate.
 4. Every TD replica checks the certificate and the batch data against its digests, then decrypts, validates and matches, in block order. Pre-validation has usually already run as the batch streamed in.
 5. Each replica emits the same signed `BlockCommitment`. The owning client receives its fill or rejection privately.
@@ -288,7 +288,12 @@ struct Block {
     prev_hash: [u8; 32],
     time_ns: u64,                   // BFT time
     notary_set_hash: [u8; 32],
-    batches: Vec<BatchHeader>,      // referenced by header; data travels separately
+    batches: Vec<BatchRef>,         // data and signed headers travel separately
+}
+struct BatchRef {                   // 42 bytes
+    producer: u16,
+    seq: u64,
+    id: [u8; 32],                   // BatchBody::id(): binds the signed header and data_root
 }
 struct CommitCertificate {
     height: u64,
@@ -299,7 +304,7 @@ struct CommitCertificate {
 struct FinalizedBlock { block: Block, cert: CommitCertificate }
 ```
 
-A block carries about 140 bytes per referenced batch instead of the transactions themselves: a 500 ms block referencing ten 50 ms batches is about 1.4 KB, whatever the transaction volume. `block_hash` covers the headers, and each header's `data_root` covers its transactions, so a commit still binds the exact input.
+A block carries 42 bytes per referenced batch instead of the transactions themselves: a 200 ms block referencing ten 20 ms batches is about 420 bytes, whatever the transaction volume. Signed batch headers travel with the batch data, so equivocation evidence and receipts still work. `block_hash` covers the references, each reference's `id` covers its header, and each header's `data_root` covers its transactions, so a commit still binds the exact input. (The Malachite prototype references batches by sequence number and hash, 40 bytes; the extra 2 bytes name the producer, since notaries produce batches too. The `types` crate still carries full headers in blocks; chunk 6 switches it to references.)
 
 The exact field layout should follow Malachite's own certificate types where practical, so the TD can reuse its verification code. Treat the structs above as the contract, and adapt names when wiring Malachite in.
 
@@ -315,8 +320,8 @@ Transactions are never gossiped between notaries. Gossip gives no guarantees abo
 
 **Roles**
 
-- **Batch producers** accept envelopes, cut them into signed, hash-chained batches, and push each batch to every notary and TD replica. The sequencer is the primary producer. Every notary is also a producer for direct submissions.
-- **Notaries** store every batch they receive, vote only for blocks whose batches they hold, and serve batch data to TDs, other notaries and auditors.
+- **Batch producers** accept envelopes, cut them into signed, hash-chained batches, and push each batch to every notary. The sequencer is the primary producer. Every notary is also a producer for direct submissions.
+- **Notaries** persist every batch they receive, vote only for blocks whose batches they hold, fetch missing batches from peers, and serve batch data to TDs, other notaries and auditors. TD replicas fetch batch data from notaries rather than the sequencer, so sequencer egress scales with the notary count only.
 - **The proposer** for each height references pending batches, following the ordering and inclusion rules below.
 
 None of these roles decrypts, validates order contents, or executes.
@@ -326,8 +331,8 @@ None of these roles decrypts, validates order contents, or executes.
 The sequencer is a service we run, and it is centrally controlled: we concede that, and design so its misbehavior is provable and bounded. It can still be physically distributed, with regional ingress points feeding one logical ordering. It provides the low-latency path.
 
 1. Accept envelopes and run stateless checks only: size, known `key_epoch` or channel, and rate limits. Accept a channel's envelopes only over connections authenticated with that channel's ingress key.
-2. Cut a batch every 10–50 ms or at a size cap, whichever comes first. Optionally blind channel headers. Sign the batch and chain it to the previous one.
-3. Deliver the batch to every notary and every TD replica as soon as it is cut. This section describes push delivery; notaries pulling batches is the alternative under discussion (see open questions).
+2. Cut a batch every 20 ms (measured; 10–50 ms is the useful range) or at a cap of 5,000 transactions, whichever comes first. Optionally blind channel headers. Sign the batch and chain it to the previous one.
+3. Push the batch to every notary as soon as it is cut. A notary missing a batch referenced by a proposal fetches it by hash, from the sequencer or a peer. This is what the Malachite prototype implements and measures.
 4. Return a receipt to each client (see Receipts).
 
 Rate limiting and anti-spam happen here, once, instead of on every notary. The sequencer limits per order channel without learning identities (see Order channels).
@@ -357,10 +362,12 @@ In the common case the rule adds no wait: producers stream batches continuously,
 **Inclusion rule (forced inclusion)**
 
 - **Chain order.** A proposer references each producer's batches in chain order: batch n+1 only after batch n is included.
-- **Availability certificates.** Notaries acknowledge each batch they have stored with a signed ack. More than two-thirds of acks form an availability certificate. Acks are small, fixed-size messages, not transaction gossip; ideally they ride on consensus votes, for example as vote extensions.
-- **Bound.** A batch with an availability certificate must be included within k blocks of certification. An honest notary refuses to vote for a block that omits a batch it has seen certified more than k blocks earlier. Omission is visible, so the rule is checkable at vote time.
+- **Honest proposers include everything available.** An honest proposer references every batch it holds that is next in some producer's chain. A faulty proposer can omit batches only on its own heights.
+- **Bound.** With rotating proposers, a batch held by honest notaries is included once an honest notary leads. The delay is at most the number of consecutive faulty proposers (at most f), plus one height.
 
-With direct submission, this bounds censorship by any single party. A censored client submits to any notary; that notary batches the envelope; and it lands within k blocks after its batch is certified.
+With direct submission, this bounds censorship by any single party. A censored client submits to several notaries; each batches the envelope; and it lands when one of them leads.
+
+A tighter, enforceable bound is a later addition. Notaries would acknowledge each stored batch; more than two-thirds of acks would form an availability certificate; and honest notaries would refuse to vote for a block omitting a batch certified more than k blocks earlier. In the Malachite prototype a vote already implies availability for the batches a block references, with no separate acks, so certificates for *unreferenced* batches would need acks carried on Malachite's vote extensions.
 
 **Order within a block**
 
@@ -379,21 +386,32 @@ The fallback path gets a later position. That is acceptable, because it exists f
 | Sequencer down | Blocks carry notary batches only; latency rises to about one proposer rotation | Clients switch to notary endpoints |
 | Sequencer censors or reorders | Receipted envelopes are delayed or missing | Receipts are evidence; clients resubmit through notaries |
 | Sequencer equivocates | Two signed headers with the same `seq` | Notaries stop accepting its batches and publish the evidence |
-| Proposer omits certified batches | Honest notaries refuse to vote | The round fails and the next proposer includes them |
+| Proposer omits available batches | Those batches wait for the next honest proposer | Included within at most f + 1 heights |
+| Proposer offline | Its height stalls until the propose timeout, then the next round proceeds | Propose timeout of 300–500 ms instead of Malachite's 3 s default, which would otherwise dominate p99 (to be validated) |
 | Notary withholds data | It can't vote, and can't block a commit alone | Data is fetched from any honest holder |
+| Notary offline longer than the sequencer's buffer | It can't fetch old batches from the sequencer | Fetches from peers (required; not yet in the prototype) |
 
 **Bandwidth**
 
-Every batch goes to every notary and every TD replica. At 110k tx/s of 113-byte channel envelopes, that is about 12 MB/s to each recipient, or about 1 Gbps total out of the sequencer with 7 notaries and 3 replicas. At this scale full replication is fine. If sequencer egress becomes the limit, erasure-coding the fan-out is the known next step.
+Every batch reaches every notary and every TD replica. The sequencer pushes to notaries; TD replicas fetch from notaries, so sequencer egress is the notary count times the data rate. At 150k tx/s of 151-byte envelopes that is about 23 MB/s (181 Mbps) per notary. On a 1 Gbps link the sequencer would top out at about 207k tx/s with 4 notaries and 118k with 7; with 113-byte channel envelopes, about a third more. Instances in production should have far more than 1 Gbps, so in practice bandwidth is unlikely to bind, but it bends throughput before consensus does and should be measured on real NICs. If sequencer egress ever becomes the limit, erasure-coding the fan-out is the known next step.
+
+**Durability and retention**
+
+The availability guarantee is that every finalized batch is held by at least one honest notary. That holds only if notaries persist batches and can fetch them from each other. The prototype keeps batches in memory and keeps the last 5,000 at the sequencer (about 100 s); persistence, peer fetch and an asynchronous fetch path (the prototype's fetch blocks the message loop) are requirements.
+
+Encrypted data doesn't compress. At 100k tx/s of the expected 95% channel / 5% other mix (about 120 bytes per transaction), raw batch data grows by about 12 MB/s per notary: 43 GB per hour, or about 1 TB per day. Proposed retention:
+
+- **Hot window on notaries:** 24–72 hours, comfortably longer than TD snapshot intervals, so any replica can restore from a snapshot and replay from notaries.
+- **Archive:** older batches move to object storage, addressed by content hash, for audit and replay from genesis. The hashes in finalized blocks make archived data self-verifying.
 
 **Latency path**
 
-Client → sequencer (receipt within one batch interval) → batch streamed to notaries and TDs in parallel, with TD pre-validation starting on arrival → consensus on digests → finality → `apply`, with pre-validation already done. Moving data out of consensus attacks the block build, check and propagation costs that dominated the Malachite measurements below.
+Client → sequencer (receipt within one batch interval) → batch pushed to notaries, and fetched from them by TD replicas, with TD pre-validation starting on arrival → consensus on digests → finality → `apply`, with pre-validation already done. Moving data out of consensus attacks the block build, check and propagation costs that dominated the Malachite measurements below.
 
 **PoC and path to Malachite**
 
 - **PoC:** a sequencer process plus a notary set of one. Batches, receipts and the availability rule are in place from the start, so moving to Malachite changes operators, not formats.
-- **Malachite:** the consensus value is the list of batch headers. Two things to confirm against the prototype. First, that the application's validity check on a proposed value can require local availability, so consensus never votes for unavailable data. Second, how acks travel: vote extensions, or a separate channel.
+- **Malachite:** the consensus value is the list of batch references. Confirmed in the prototype: the application's validity check refuses (votes nil) unless every referenced batch is local, fetching missing ones first. No wrapper around Malachite is needed, and in the common case the check is a hash lookup per reference, since pushed data arrives before the proposal. Per-batch acks, if added, would ride on vote extensions.
 - BFT time from the notaries replaces the single notary's clock.
 - Notary-set changes become `NotarySetChange` txs, finalized by the outgoing set.
 - Notaries' batch and block stores are the data-availability and replay source.
@@ -428,9 +446,26 @@ Caveats:
 - No execution. That matches this design, where notaries only order, but it excludes the cost of the ingress checks notaries will run.
 - End-to-end latency from submission to commit was not measured.
 
+**Batch-design measurements**
+
+A second round on the batch design: 4 notaries plus the sequencer on one laptop, simulated round-trip latency, 20 ms batches, 151-byte transactions, push delivery. Latency is from submission to decision (block final).
+
+| Round trip | 20k tx/s, p50 / p99 | 150k tx/s, p50 / p99 |
+| --- | --- | --- |
+| 0 ms | 201 / 380 ms | 283 / 697 ms |
+| 50 ms (same region) | 294 / 453 ms | 292 / 485 ms |
+| 100 ms | 414 / 570 ms | not measured |
+
+- **Throughput:** 150k tx/s held at about 230 ms blocks, flat up to a 50 ms round trip; the limit was the laptop's CPU, not bytes.
+- **Latency composition:** about half a block interval waiting for the next proposal, then about 1.5 round trips of consensus (proposal, prevote, precommit) plus a few milliseconds. Every block after startup decided in round 0.
+- **500 ms target (estimated):** about 320 ms p50 and 600 ms p99 co-located. Longer blocks only buy throughput, which isn't the bottleneck.
+- **Batch interval:** adds about half its length on average and its full length in the worst case (estimated: 10 ms saves about 5 ms on average against 20 ms).
+- **Not yet measured:** p99.9; latency from batch arrival; 113-byte, 226-byte and mixed streams; 7 notaries; a bandwidth cap; failure behavior.
+
 **What the measurements mean for this design**
 
 - **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and order channels are 113 bytes, or 49 unsigned (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
+- **Block-time target: 200 ms.** The batch-design measurements give about 200–300 ms p50 and 380–700 ms p99 submit-to-decision at a 200 ms target, co-located or in one region. Adding the TD's share (pre-validation overlaps batch arrival; `apply` of a ~30k-transaction block takes about 20–40 ms; the commit is off the critical path), order-to-final should be about 250–350 ms p50. A 500 ms target costs about 120 ms of median latency for throughput we don't need.
 - **Latency matters more than throughput.** A rough order-to-final estimate at the 500 ms target is half an interval waiting for the next block (about 290 ms), plus block build, propagation and consensus, plus the TD's pre-validation and apply. If the build and check costs are sequential rather than pipelined, that exceeds a second. The 200 ms target trades about a third of throughput for a much shorter wait, and is likely the better fit for an order book. Choose the block-time target from measured submit-to-commit p50 and p99, not from throughput.
 - **Latency levers on our side:** ordering batch digests instead of transactions (consensus carries kilobytes, not megabytes), compact envelopes, order channels (cheaper per-order crypto), and pre-validation as batches stream in. Together these remove most of the block build and check cost and most of the TD's contribution after finality.
 - **Notary ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every notary. Rate limiting at the sequencer, per order channel, avoids that.
@@ -438,12 +473,11 @@ Caveats:
 
 **Next measurements to ask for**
 
-1. A transaction-size sweep (50, 113, 151, 256 and 400 bytes) at the 200 ms and 500 ms targets.
-2. The same runs with consensus over batch digests, and batches pushed to notaries separately.
-3. Submit-to-commit latency, p50 and p99, at both targets.
-4. Runs with bandwidth capped at 1 Gbps and 10 Gbps, and with 7 notaries.
-5. Whether Malachite's validity check can require local availability, and whether vote extensions can carry batch acks.
-6. How multiple sequencer instances combine into ordering.
+1. Failure behavior with the propose timeout lowered to 300–500 ms: an offline leader, a slow leader, a notary restart. This decides p99.
+2. p99.9 latency, and latency measured from batch arrival.
+3. 113-byte and mixed (95% 113-byte) streams, and 7 notaries.
+4. A bandwidth-capped run, and CPU per notary.
+5. How multiple sequencer instances combine into ordering.
 
 ## TD runtime
 
@@ -882,14 +916,14 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Anti-spam for `OpenChannel` and for per-order HPKE on notary endpoints: fee proof, anonymous rate-limit tokens, or per-IP limits?
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
-- [ ] Block-time target: 200 ms or 500 ms, chosen from measured submit-to-commit latency.
+- [x] Block-time target: 200 ms (batch-design measurements). Propose timeout 300–500 ms, pending the failure test.
 - [ ] Key-context activation for pipelining: do registrations, rotations and channel opens take effect at h+2, so pre-validation of h+1 can overlap `apply(h)`, or does pre-validation wait for `apply(h)`?
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
-- [ ] Batch delivery: does the sequencer push batches, or do notaries pull them? Pull puts notaries in control of their intake; push saves a request round trip.
-- [ ] Inclusion bound k, batch interval and batch size cap.
-- [ ] Batch acks: carried as Malachite vote extensions, or on a separate channel?
+- [x] Batch delivery: the sequencer pushes; a notary fetches missing batches by hash (implemented and measured in the prototype). TD replicas fetch from notaries.
+- [ ] Inclusion: honest-proposer rule for now (bound f + 1 heights). Whether to add availability certificates via vote extensions for a tighter, enforced bound k. Batch interval 20 ms and cap 5,000 transactions, as measured.
+- [ ] Batch acks: only needed for availability certificates; they would ride on Malachite vote extensions.
 - [ ] Run the sequencer in a TD, so its arrival-order code is attested?
-- [ ] Retention: how long notaries keep batch data, and whether archival nodes take over after TD snapshots cover it.
+- [ ] Retention: a 24–72 hour hot window on notaries, then content-addressed object storage (proposed; about 1 TB per day per notary at 100k tx/s).
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
 - [x] Canonical encoding: borsh.

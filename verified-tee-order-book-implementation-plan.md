@@ -62,6 +62,7 @@ These are starting assumptions to check against, not commitments. Each one is re
 | Decrypt and verify an envelope | Measured: 15k/s per core (per-order HPKE), 156k/s per core (order channel) | 5 | Bounds throughput only on the HPKE fallback path |
 | Certificate verification | ≤ 1 ms per block with 100 notaries | 6 | Per-block fixed cost |
 | Submit to receipt | ≤ one batch interval + 5 ms at p99 | 6 | The client's first ack |
+| Submit to finality | Prototype: 200–300 ms p50, 380–700 ms p99 at a 200 ms block target | 6 | The headline latency, before the TD's share |
 | Recovery from snapshot | ≤ 30 s at 1M live orders | 7 | Failover window |
 | Order-to-ack, order-to-final | Report p50/p99/p99.9 | 10 | The headline number |
 
@@ -255,37 +256,46 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 ## Chunk 6: Ingress, ordering and data availability
 
-**Goal.** The ingress and ordering design from the design doc, end to end with a notary set of one: a sequencer that emits signed batches and receipts, a notary that stores batches, enforces the availability and inclusion rules and finalizes blocks of batch headers, and a TD-side light client that treats the output exactly like Malachite's.
+**Goal.** The ingress and ordering design from the design doc, end to end with a notary set of one: a sequencer that pushes signed batches and issues receipts; a notary that persists batches, enforces the availability and inclusion rules and finalizes blocks of batch references; and a TD-side light client that treats the output exactly like Malachite's. The Malachite prototype's batch-design measurements (see the design doc) are the reference these are compared against.
 
 **Build**
 
-- `sequencer`: ingress API with stateless checks, connection authentication and per-channel rate limits, optional header blinding, batch cutting by interval or size, signing and hash chaining, durable batch log, and receipts (signed header plus Merkle path). Batch delivery sits behind a trait, so push and pull can both be measured.
-- `notary`: durable batch store; a direct-submission endpoint that acts as a batch producer; the availability check before voting; batch acks and availability certificates; the inclusion rule with bound k; deterministic order within a block; block production.
+- `types`: blocks carry 42-byte `BatchRef`s (producer, `seq`, batch ID) instead of full headers; signed headers travel with batch data. Size gates updated.
+- `sequencer`: ingress API with stateless checks, connection authentication and per-channel rate limits, optional header blinding; batches cut every 20 ms or at 5,000 transactions; signing and hash chaining; a durable batch log; push to every notary; fetch by hash; and receipts (signed header plus Merkle path).
+- `notary`:
+  - A persistent batch store with a configurable hot-window retention and an archive hook.
+  - Asynchronous fetch of missing batches by hash, from peers as well as the sequencer.
+  - A direct-submission endpoint that acts as a batch producer.
+  - The availability check before voting.
+  - The honest-proposer inclusion rule: include every available batch, in chain order.
+  - Deterministic order within a block, block production, and a configurable propose timeout.
 - The availability and inclusion rules as pure functions of a notary's local view, so the simulation can run them with 4–7 simulated notaries before Malachite arrives in chunk 12.
-- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned notary set, `NotarySetChange` with an explicit activation delay, and batch-header verification (producer signature, chain link, `data_root`).
-- TD side: fetch and verify batch data against headers; pre-validate batches as they arrive; discard invalid blocks and keep waiting; halt only on proof of equivocation.
+- `lightclient`: height and hash-chain checks, commit-certificate verification over a pinned notary set, `NotarySetChange` with an explicit activation delay, and batch verification (reference ID, producer signature, chain link, `data_root`).
+- TD side: fetch batch data from notaries and verify it against references; pre-validate batches as they arrive; discard invalid blocks and keep waiting; halt only on proof of equivocation.
 
 **Gates**
 
 - **Invalid blocks.** A bad signature, insufficient voting power, the wrong `prev_hash`, a height gap, or a non-monotonic time: each is discarded without advancing state, and the TD resumes when a valid block arrives.
-- **Invalid batches.** A bad producer signature, a broken chain link, a `seq` gap, or data that doesn't match `data_root`: notaries and TDs reject the batch, and no finalized block ever references it.
+- **Invalid batches.** A bad producer signature, a broken chain link, a `seq` gap, a reference whose ID doesn't match the header, or data that doesn't match `data_root`: notaries and TDs reject the batch, and no finalized block ever references it.
 - **Availability.** A notary never votes for a proposal referencing a batch it doesn't hold. In simulation, no finalized block ever references data that no honest notary holds, and a TD never stalls on missing data while one honest holder is reachable.
-- **Forced inclusion.** In simulation, a sequencer that drops one client's envelopes and a proposer that omits certified batches each fail to censor: every envelope submitted to an honest notary is finalized within k blocks of its batch's certification.
+- **Durability.** A notary offline for longer than the sequencer's buffer recovers every batch it missed from its peers. A TD restored from a snapshot replays to the tip using only data held by notaries.
+- **Forced inclusion.** In simulation, a sequencer that drops one client's envelopes, and proposers that omit available batches on their own heights, each fail to censor. Every envelope submitted to an honest notary is finalized within f + 1 heights of reaching honest notaries.
+- **Offline proposer.** In simulation, a height whose proposer is offline completes within the propose timeout plus one round.
 - **Receipts.** Every receipted envelope is finalized at its receipted position. A sequencer injected to drop or move a receipted envelope produces verifiable evidence.
 - **Equivocation.** A sequencer that signs two batches with the same `seq` is detected, the evidence is published, and notaries stop accepting its batches. Two valid certificates for one height halt the TD with evidence recorded.
 - **Crash recovery.** Receipts are issued only after a batch is durable. Killing the sequencer or the notary at every named crash point loses no receipted envelope and no finalized block, and never produces two batches with one `seq` or two blocks at one height.
-- **Degraded mode.** With the sequencer down, clients fall back to the notary endpoint and blocks keep finalizing.
+- **Degraded mode.** With the sequencer down, clients fall back to notary endpoints and blocks keep finalizing.
 - **Simulation.** Across 10k seeded runs with drops, delays, reordering and crashes among the sequencer, notaries and two TDs, every TD applies the same block sequence.
 
 **Measurements**
 
-- Submit-to-receipt latency (p50/p99) at batch intervals of 10, 25 and 50 ms.
-- Push versus pull batch delivery: delivery latency to notaries and TDs, and sequencer egress, at 1, 4 and 7 recipients.
-- Submit-to-finality latency (p50/p99) at block targets of 200 and 500 ms.
-- Batch arrival to pre-validated in the TD.
-- Sequencer throughput per core, and durable batch-write latency.
+- Submit-to-receipt latency (p50/p99) at batch intervals of 10, 20 and 50 ms.
+- Submit-to-finality and batch-arrival-to-finality latency (p50/p99/p99.9) at the 200 ms block target, with 500 ms as a reference. Compare against the prototype's 200–300 ms p50 and 380–700 ms p99.
+- TD fetch from notaries, and batch arrival to pre-validated in the TD.
+- p99 with an offline proposer at propose timeouts of 300 ms, 500 ms and 3 s.
+- Sequencer throughput per core and egress per notary; notary storage growth and the cost of retention churn.
 - Certificate verification time for notary sets of 1, 4, 16 and 100.
-- **Decision point:** push or pull, the batch interval, the block-time target and k, from these numbers.
+- **Decision points:** the propose timeout, the retention window, and whether availability certificates (via vote extensions) are needed for a tighter inclusion bound.
 
 ## Chunk 7: Commitments, snapshots and replicas
 
