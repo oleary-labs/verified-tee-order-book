@@ -40,6 +40,19 @@ Further coverage in the same file:
 
 Scaling is near-linear to 4 threads and flattens beyond, because 6 of this machine's 10 cores are efficiency cores. C3 instances have uniform cores.
 
+### Across machines (per core; CI runners are shared VMs with 2–3 vCPUs, so only per-core figures are meaningful)
+
+| Operation | Apple M4 | macOS CI (arm64) | Linux CI (x86_64, SHA-NI, AVX2) |
+| --- | --- | --- | --- |
+| Open a per-order HPKE envelope | 57 µs | 89 µs | 104 µs |
+| Open an order channel envelope | 0.6 µs | 0.8 µs | 2.0 µs |
+| Ed25519 verify, single | 29 µs | 46 µs | 65 µs |
+| Ed25519 verify, batch of 512 | 6.7 µs | 9.8 µs | 12.5 µs |
+| Pre-validate channel orders, 1 thread | 156k tx/s | 100k tx/s | 75k tx/s |
+| Pre-validate per-order HPKE, 1 thread | 15k tx/s | 9k tx/s | 9k tx/s |
+
+**An optimization lever for x86:** `ed25519-consensus` builds on `curve25519-dalek-ng`, whose default backend is plain 64-bit arithmetic. The mainline `curve25519-dalek` (used by `ed25519-zebra`, which also implements ZIP-215) selects AVX2 or AVX-512 backends at runtime, which could roughly halve verification cost on C3. Signatures are now the main per-order cost on the channel path, so this is worth measuring on C3 in chunk 9. Switching crates would need the ZIP-215 edge-case and batch-agreement tests to pass unchanged.
+
 ## What this decides
 
 - **Order channels are about 10× cheaper per order in the TD,** not about 2× as the design first estimated. HPKE decapsulation (an X25519 scalar multiplication plus key schedule, 57 µs) dominates the per-order path. A channel's AEAD costs 0.6 µs, leaving the batched signature as the main cost.
