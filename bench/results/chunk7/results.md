@@ -43,6 +43,7 @@ The `td-node` tests drive it with a certified chain of real HPKE and order-chann
 5. **Light client checkpoints.** The light client's state goes into snapshots. Its record of accepted block hashes (used to detect a second certificate for an old height) was unbounded; it now keeps 1,024 heights.
 6. **Divergence is checked on results, not identity.** Replicas compare height, block, outcomes, state and market data. The code measurement and the commitment chain are left out, so replicas running different approved builds during a blue/green upgrade are still compared.
 7. **Snapshot export slows `apply` at 10M live orders.** See measurements.
+8. **Fuzzing found an overflow in restore.** CI's first run of the new `snapshot_restore` target found that lock amounts in a malformed image could overflow when summed per account, panicking a restarting replica. Restore now uses checked sums and refuses the image; a regression test covers it. A further 5 minutes of coverage-guided fuzzing locally (2.9M inputs) found nothing.
 
 ## Measurements
 

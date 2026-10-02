@@ -8,7 +8,7 @@ use common::input;
 use detrand::Rng;
 use merkle::Blinding;
 use replay::blocks::{BlockRule, LogBlocks};
-use state::snapshot::{Image, RestoreError, StateImage, restore};
+use state::snapshot::{Image, RestoreError, StateImage, rebuild_state, restore};
 use state::{Committer, Input, InputBlock, State};
 use workload::log::{LogReader, encode_log};
 use workload::{Profile, WorkloadConfig, generate};
@@ -240,4 +240,19 @@ fn tampered_images_are_refused() {
         !img.channel_keys.is_empty() && img.notary_set.is_some(),
         "image lacks secrets to test"
     );
+}
+
+/// Regression (fuzz): lock amounts large enough to overflow when summed per
+/// account are refused, not a panic.
+#[test]
+fn overflowing_locks_are_refused() {
+    let (mut img, _) = image_at(400);
+    let mut orders = 0;
+    for l in img.leaves.iter_mut().filter(|l| l.ns == 3) {
+        let n = l.value.len();
+        l.value[n - 16..].copy_from_slice(&u128::MAX.to_le_bytes());
+        orders += 1;
+    }
+    assert!(orders >= 2);
+    assert!(rebuild_state(&img).is_err());
 }

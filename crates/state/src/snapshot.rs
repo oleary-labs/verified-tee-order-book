@@ -459,7 +459,8 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     // Cross-checks the root can't catch on its own: derived indexes agree.
     let mut locked: BTreeMap<(AccountId, AssetId), u128> = BTreeMap::new();
     for (k, l) in &s.locks {
-        *locked.entry((k.account, l.asset)).or_default() += l.amount;
+        let sum = locked.entry((k.account, l.asset)).or_default();
+        *sum = sum.checked_add(l.amount).ok_or(malformed("order locks overflow"))?;
     }
     let balance_locks: BTreeMap<(AccountId, AssetId), u128> = s
         .balances
@@ -471,14 +472,14 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     if locked != balance_locks {
         return Err(malformed("locked balances don't match order locks"));
     }
-    let mut per_account: BTreeMap<AccountId, u16> = BTreeMap::new();
+    let mut per_account: BTreeMap<AccountId, usize> = BTreeMap::new();
     for c in s.channels.values() {
         *per_account.entry(c.account).or_default() += 1;
     }
     if s.accounts
         .iter()
         .enumerate()
-        .any(|(i, a)| a.channels != per_account.get(&(i as AccountId)).copied().unwrap_or(0))
+        .any(|(i, a)| a.channels as usize != per_account.get(&(i as AccountId)).copied().unwrap_or(0))
     {
         return Err(malformed("channel counts don't match open channels"));
     }
