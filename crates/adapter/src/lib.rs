@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 
 pub mod book_ops;
+pub mod inputs;
 
 use borsh::BorshSerialize;
 use types::hash::{Domain, hash_parts};
@@ -30,6 +31,10 @@ pub const NO_EXPIRY: u32 = u32::MAX;
 pub const ALWAYS_EXPIRED: u32 = 0;
 /// A market ID no workload uses.
 pub const UNKNOWN_MARKET: u16 = u16::MAX;
+
+/// Genesis fee schedule `(maker_bps, taker_bps)`: a maker rebate, so fee
+/// conservation is exercised from the first fill.
+pub const GENESIS_FEES: (i16, u16) = (-1, 4);
 
 /// Default order channel policy (see the design doc), in blocks at 500 ms.
 pub const DEFAULT_CHANNEL_POLICY: ChannelPolicy = ChannelPolicy {
@@ -86,11 +91,17 @@ pub fn adapt(w: &Workload) -> Result<Vec<Adapted>, String> {
             let original = out
                 .get(entry as usize)
                 .ok_or_else(|| format!("entry {i} replays a later entry"))?;
+            // A replay is a byte-identical copy of the original envelope, so
+            // it fails pre-validation exactly as the original did.
+            let envelope = match original.envelope {
+                f @ (EnvelopeFault::BadSignature | EnvelopeFault::Undecryptable | EnvelopeFault::WrongEpoch) => f,
+                _ => EnvelopeFault::Replay { of: entry },
+            };
             out.push(Adapted {
                 index: i as u64,
                 t_ns: t,
                 order: original.order,
-                envelope: EnvelopeFault::Replay { of: entry },
+                envelope,
             });
             continue;
         }
@@ -232,8 +243,8 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
             quote_asset: m.quote_asset,
             tick_size: 1,
             lot_size: 1,
-            maker_fee_bps: 0,
-            taker_fee_bps: 0,
+            maker_fee_bps: GENESIS_FEES.0,
+            taker_fee_bps: GENESIS_FEES.1,
             status: MarketStatus::Active,
         })));
     }

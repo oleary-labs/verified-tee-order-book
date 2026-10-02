@@ -112,6 +112,7 @@ pub enum Domain {
     StateLeaf,
     StateNode,
     StateEmpty,
+    StateRoot,
 }
 
 impl Domain {
@@ -143,10 +144,11 @@ impl Domain {
             Domain::StateLeaf => b"vtob/v1/state-leaf",
             Domain::StateNode => b"vtob/v1/state-node",
             Domain::StateEmpty => b"vtob/v1/state-empty",
+            Domain::StateRoot => b"vtob/v1/state-root",
         }
     }
 
-    pub const ALL: [Domain; 26] = [
+    pub const ALL: [Domain; 27] = [
         Domain::Order,
         Domain::ChannelOrder,
         Domain::AccountOp,
@@ -173,6 +175,7 @@ impl Domain {
         Domain::StateLeaf,
         Domain::StateNode,
         Domain::StateEmpty,
+        Domain::StateRoot,
     ];
 }
 
@@ -258,7 +261,7 @@ mod tests {
 
     #[test]
     fn tags_are_distinct_and_short() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for d in Domain::ALL {
             assert!(seen.insert(d.tag()), "{d:?}");
             assert!(d.tag().len() < 256);

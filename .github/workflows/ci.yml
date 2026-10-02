@@ -33,6 +33,21 @@ jobs:
       - run: cargo test --release -p types -p adapter --features types/blake3
       # Debug: determinism must not depend on the build profile.
       - run: cargo test -p detrand -p workload -p types -p adapter
+      # Determinism (chunk 3): no hash-order iteration, floats, clocks or
+      # randomness in consensus crates.
+      - run: scripts/determinism-lint.sh
+      # Determinism (chunk 3): the same log through the state machine in two
+      # release processes and one debug build gives identical per-height digests.
+      - name: state replay across processes and builds
+        run: |
+          cargo build -q -p harness
+          cargo build -q --release -p harness
+          T="${RUNNER_TEMP:-/tmp}"
+          ./target/release/vtob gen --profile adversarial --seed 7 --duration-secs 15 --rate 10000 -o "$T/s.wlog"
+          for run in r1 r2; do ./target/release/vtob replay "$T/s.wlog" --stage state --interval-ms 500 -o "$T/$run.trace"; done
+          ./target/debug/vtob replay "$T/s.wlog" --stage state --interval-ms 500 -o "$T/debug.trace"
+          ./target/release/vtob diff "$T/r1.trace" "$T/r2.trace"
+          ./target/release/vtob diff "$T/r1.trace" "$T/debug.trace"
       # Hash spike (chunk 1): SHA-256 vs BLAKE3 on this runner's CPU. Informational.
       - run: cargo run --release -q -p harness -- hash-spike
 
@@ -41,7 +56,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [workload_log, trace, fault_plan, types_decode]
+        target: [workload_log, trace, fault_plan, types_decode, state_apply]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

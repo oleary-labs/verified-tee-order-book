@@ -113,6 +113,8 @@ Choices that keep the order small:
 - **Price and quantity stay `u64`.** `u32` would save 8 more bytes but would constrain tick and lot ranges per market.
 
 > **Review:** Strictly increasing nonces force clients to submit one order at a time. The proposer can't read orders, but it can still put nonce 6 ahead of nonce 5 within a block, and then 5 fails with `NONCE`. That hurts market makers. Consider a nonce window or bitmap (for example, accept any unused nonce within `[high − W, high + W]`).
+>
+> *Resolved:* account nonces and channel sequence numbers both use a 64-wide window: any unused number above `high − 64` is accepted, and jumping ahead is allowed (see State machine).
 
 **2. Encrypted envelope (what batch producers and notaries see)**
 
@@ -480,16 +482,26 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 | Unknown market or wrong epoch | `CONTEXT` | Account |
 | Insufficient balance or margin | `FUNDS` | Account |
 | Book rule (post-only would cross, etc.) | `BOOK` | Account |
-| Unknown, expired or closed order channel | `CHANNEL` | Account |
+| Unknown, expired or closed order channel, or channel limit reached | `CHANNEL` | Account |
+| Malformed system or account transaction (bad admin sequence, replayed deposit, deposit to an unknown account) | `INVALID` | Public |
 
 
 > **Review:** Add a rejection for a duplicate `client_id`. The order index is keyed on `(account, client_id)`, but uniqueness isn't enforced anywhere.
 >
 > *Resolved:* the nonce is now the order ID, and nonces are unique per account.
 
+**State machine** (the `state` crate, chunk 3)
+
+- **Order of checks for an order:** account exists, then nonce (or channel sequence), then expiry, then market status, then funds, then the book. The nonce is consumed as soon as its check passes, even if a later check rejects the order, so a rejected order can't later be replayed into success.
+- **Replay window:** account nonces and channel sequence numbers accept any unused number above `high − 64`. Zero is never valid, and jumping ahead is allowed.
+- **Locks:** an incoming order locks what it could spend before it reaches the book. A bid locks quote: its notional at the limit price, plus the larger of the two fee rates, plus one tick per lot. The last term is slack for per-fill fee rounding, and it guarantees a bid's fills never spend more than it locked. An ask locks base. Fills spend from the order's lock, and whatever remains is released when the order leaves the book.
+- **Settlement:** a fill moves notional from the buyer's lock to the seller, and base from the seller's lock to the buyer. Fees are in the quote asset: a buyer pays from its lock, a seller from its proceeds, and rebates are credited. Net fees accrue to a protocol account, so every movement is a transfer and balances are conserved exactly.
+- **Markets:** a market config is immutable after creation except for its status, because existing locks depend on its sizes and fees. `CancelOnly` refuses new orders but allows cancels; `Halted` refuses everything.
+- **State commitment:** `apply` returns the leaves the block touched. A separate committer derives keys, blinds values (version = block height) and updates four subtrees: accounts (balances, account records, credited deposit IDs), orders, markets (configs and global settings), and channels. `state_root` hashes the four roots. A block touches 0.6–1.1 leaves per transaction, because writes to the same hot balances merge within a block.
+
 **Determinism rules**
 
-- No wall-clock reads, no randomness, no `HashMap` iteration order, no floats, no threads inside `apply`. Parallelism lives in pre-validation and Merkle hashing, both of which hand results to `apply` or take results from it in a fixed order.
+- No wall-clock reads, no randomness, no `HashMap` iteration order, no floats, no threads inside `apply`. `scripts/determinism-lint.sh` enforces this in CI for `types`, `book`, `merkle` and `state`. Parallelism lives in pre-validation and Merkle hashing, both of which hand results to `apply` or take results from it in a fixed order.
 - The only time source is `block.time_ns`.
 - Panics are bugs. Arithmetic uses checked or saturating operations with defined outcomes.
 

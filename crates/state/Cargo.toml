@@ -1,0 +1,22 @@
+[package]
+name = "state"
+description = "The TD state machine: apply(state, block) -> outcomes and state changes (no I/O)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+book.workspace = true
+merkle.workspace = true
+borsh.workspace = true
+
+[dev-dependencies]
+detrand.workspace = true
+workload.workspace = true
+adapter.workspace = true
+replay.workspace = true
+
+[lints]
+workspace = true

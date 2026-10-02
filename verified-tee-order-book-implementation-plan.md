@@ -181,6 +181,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A pure `apply(state, FinalizedBlock)` with balances, nonces and deterministic rejections, which produces a per-block change set.
 
+**Status.** Built; gates pass. `apply` runs at 0.75–1.4M inputs/s without crypto or hashing, against a budget of 500k. It consumes pre-validated inputs; until chunk 5, a mock pre-validator in `adapter` turns workload orders into inputs. Results are in [`bench/results/chunk3`](bench/results/chunk3/results.md).
+
 **Build**
 
 - `state` crate: accounts, balances, locked amounts, a nonce window, market config, and a mock light client.

@@ -21,6 +21,7 @@ types = { path = "crates/types" }
 adapter = { path = "crates/adapter" }
 book = { path = "crates/book" }
 merkle = { path = "crates/merkle" }
+state = { path = "crates/state" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

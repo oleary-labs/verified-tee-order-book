@@ -17,7 +17,7 @@ fn cfg(profile: Profile) -> WorkloadConfig {
     }
 }
 
-const GOLDEN: &str = "8693bbce7d3db34b7b636ba64ea605fd12a0ed2e412ae3f8be955d9bf4ca3fb1";
+const GOLDEN: &str = "7856f14f22e99f050737a1886abe2a047cf04e8ad7c50da76281d5259af95221";
 
 /// The adapted stream is part of the shared corpus: it must be stable.
 #[test]
@@ -96,7 +96,17 @@ fn faults_are_realized_in_fields_or_carried_forward() {
             }
             Fault::ReplayOf { entry } => {
                 assert_eq!(x.order, a[entry as usize].order);
-                assert_eq!(x.envelope, EnvelopeFault::Replay { of: entry });
+                // A copy of a corrupt envelope is equally corrupt.
+                let inherited = matches!(
+                    a[entry as usize].envelope,
+                    EnvelopeFault::BadSignature | EnvelopeFault::Undecryptable | EnvelopeFault::WrongEpoch
+                );
+                let want = if inherited {
+                    a[entry as usize].envelope
+                } else {
+                    EnvelopeFault::Replay { of: entry }
+                };
+                assert_eq!(x.envelope, want);
             }
             Fault::BadSignature => assert_eq!(x.envelope, EnvelopeFault::BadSignature),
             Fault::Undecryptable => assert_eq!(x.envelope, EnvelopeFault::Undecryptable),

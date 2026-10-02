@@ -5,7 +5,7 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::Instant; // det-allow: timing for reporting only
 
 use types::hash::{Hash32, HashFunction};
 
@@ -38,7 +38,7 @@ impl CommitWorker {
                     "change sets must arrive in height order"
                 );
                 last = Some(height);
-                let t = Instant::now();
+                let t = Instant::now(); // det-allow: timing for reporting only, not part of the root
                 let root = tree.apply(&changes);
                 let apply_ns = t.elapsed().as_nanos() as u64;
                 if out_tx

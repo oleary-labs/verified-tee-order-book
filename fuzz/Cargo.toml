@@ -13,6 +13,8 @@ workload = { path = "../crates/workload" }
 replay = { path = "../crates/replay" }
 faults = { path = "../crates/faults" }
 types = { path = "../crates/types" }
+state = { path = "../crates/state" }
+borsh = { version = "1.8", features = ["derive"] }
 
 [[bin]]
 name = "workload_log"
@@ -38,6 +40,13 @@ bench = false
 [[bin]]
 name = "types_decode"
 path = "fuzz_targets/types_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "state_apply"
+path = "fuzz_targets/state_apply.rs"
 test = false
 doc = false
 bench = false

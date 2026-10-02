@@ -10,6 +10,10 @@ license.workspace = true
 workload.workspace = true
 types.workspace = true
 book.workspace = true
+state.workspace = true
+replay.workspace = true
+merkle.workspace = true
+sha2.workspace = true
 borsh.workspace = true
 
 [lints]

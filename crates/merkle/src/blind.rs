@@ -17,6 +17,10 @@ pub enum Namespace {
     Market = 4,
     /// `channel`: order channel metadata (never the key).
     Channel = 5,
+    /// Singletons: admin sequence, channel policy, next channel ID.
+    Global = 6,
+    /// `deposit id`: a deposit already credited, for replay protection.
+    Deposit = 7,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

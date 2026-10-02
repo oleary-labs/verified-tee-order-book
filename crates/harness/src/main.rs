@@ -95,6 +95,17 @@ enum Cmd {
         #[arg(long)]
         large: bool,
     },
+    /// Replay a workload profile through the state machine: apply and commit cost per block.
+    StateBench {
+        #[arg(long, default_value = "mixed")]
+        profile: Profile,
+        #[arg(long, default_value_t = 60)]
+        duration_secs: u64,
+        #[arg(long, default_value_t = 20_000)]
+        rate: u64,
+        #[arg(long, default_value_t = 500)]
+        block_ms: u64,
+    },
     /// Replay a workload profile through the matching core, timing every operation.
     BookBench {
         #[arg(long, default_value = "mixed")]
@@ -119,6 +130,8 @@ enum Cmd {
 enum StageKind {
     Echo,
     Nondeterministic,
+    /// The state machine: per-height outcomes_root and state_root.
+    State,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -210,6 +223,10 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let trace = match stage {
                 StageKind::Echo => replay::run(&mut EchoStage::default(), source, blocks),
                 StageKind::Nondeterministic => replay::run(&mut NondeterministicStage::default(), source, blocks),
+                StageKind::State => {
+                    let w = workload::log::decode_log(&std::fs::read(&log)?)?;
+                    replay::run(&mut adapter::inputs::StateStage::new(&w)?, source, blocks)
+                }
             };
             trace.write_to(BufWriter::new(File::create(&out)?))?;
             println!(
@@ -290,6 +307,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::StateBench {
+            profile,
+            duration_secs,
+            rate,
+            block_ms,
+        } => {
+            let cfg = WorkloadConfig {
+                profile,
+                seed: 1,
+                duration_ns: duration_secs * 1_000_000_000,
+                rate_per_sec: rate,
+                markets: 8,
+                accounts: 1_000,
+            };
+            state_bench(&cfg, block_ms)?;
+        }
         Cmd::MerkleBench { large } => {
             merkle_bench::<types::hash::Sha256>(large);
             merkle_bench::<types::hash::Blake3>(large);
@@ -564,4 +597,64 @@ fn merkle_bench<H: types::hash::HashFunction + Send + 'static>(large: bool) {
         assert_eq!(root, tree.root());
         println!("{name} bulk build {n:>9} leaves: tree {build:.2?}, root only on 8 threads {par:.2?}");
     }
+}
+
+fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
+    use replay::blocks::LogBlocks;
+
+    let w = generate(cfg)?;
+    let (bytes, _) = workload::log::encode_log(&w);
+    let mut stage = adapter::inputs::StateStage::new(&w)?;
+    let rule = BlockRule {
+        interval_ns: block_ms * 1_000_000,
+        max_entries: 200_000,
+    };
+    let (mut apply_ns, mut commit_ns, mut inputs) = (0u128, 0u128, 0usize);
+    let mut per_block: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for item in LogBlocks::new(LogReader::open(bytes.as_slice())?, rule) {
+        let (h, block) = item.map_err(|e| e.to_string())?;
+        let input = stage.input_block(h, &block);
+        let t = Instant::now();
+        let out = stage.state.apply(&input).map_err(|e| format!("{e:?}"))?;
+        let a = t.elapsed();
+        let t = Instant::now();
+        stage.committer.commit(input.height, &out.changes);
+        let c = t.elapsed();
+        apply_ns += a.as_nanos();
+        commit_ns += c.as_nanos();
+        inputs += input.inputs.len();
+        per_block.push((
+            input.inputs.len(),
+            out.changes.len(),
+            a.as_secs_f64() * 1e3,
+            c.as_secs_f64() * 1e3,
+        ));
+    }
+    let n = per_block.len().max(1);
+    let mut changes: Vec<usize> = per_block.iter().map(|b| b.1).collect();
+    changes.sort_unstable();
+    let ratio: f64 = per_block.iter().map(|b| b.1 as f64).sum::<f64>() / inputs.max(1) as f64;
+    let worst_apply = per_block.iter().map(|b| b.2).fold(0f64, f64::max);
+    let worst_commit = per_block.iter().map(|b| b.3).fold(0f64, f64::max);
+    println!(
+        "{} profile: {inputs} inputs in {n} blocks of {block_ms} ms ({:.0} per block); final state {} leaves",
+        cfg.profile,
+        inputs as f64 / n as f64,
+        stage.committer.leaves()
+    );
+    println!(
+        "apply only:  {:.2}M inputs/s ({:.0} ns/input), worst block {worst_apply:.1} ms",
+        inputs as f64 / (apply_ns as f64 / 1e9) / 1e6,
+        apply_ns as f64 / inputs.max(1) as f64
+    );
+    println!(
+        "commit:      {:.2}M inputs/s, worst block {worst_commit:.1} ms",
+        inputs as f64 / (commit_ns as f64 / 1e9) / 1e6
+    );
+    println!(
+        "change set:  {ratio:.2} leaves per input; per block p50 {} max {}",
+        changes[changes.len() / 2],
+        changes[changes.len() - 1]
+    );
+    Ok(())
 }

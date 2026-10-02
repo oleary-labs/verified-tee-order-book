@@ -1,0 +1,143 @@
+//! What `apply` records: exactly one outcome per input, plus effects.
+
+use borsh::{BorshDeserialize, BorshSerialize};
+use types::hash::Hash32;
+use types::merkle::{OUTCOMES, leaf_hash, root};
+use types::order::OrderId;
+use types::{AccountId, AssetId, ChannelId, MarketId, PublicKey};
+
+/// Rejection codes. Replicas must agree on the code at every position.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Code {
+    /// Ciphertext didn't decrypt (sender unknown, so public).
+    Decrypt,
+    /// Signature didn't verify.
+    Sig,
+    /// Nonce or channel sequence number already used or below the window.
+    Nonce,
+    /// Past its expiry height.
+    Expired,
+    /// Unknown account or market, market not accepting this action, or wrong key epoch.
+    Context,
+    /// Insufficient free balance.
+    Funds,
+    /// Rejected by the book: post-only would cross, unknown order, bad quantity or price.
+    Book,
+    /// Unknown, inactive, expired or closed order channel, or channel limit reached.
+    Channel,
+    /// A malformed system or account transaction (bad admin sequence, replayed deposit, ...).
+    Invalid,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Accepted,
+    Rejected(Code),
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OrderKey {
+    pub account: AccountId,
+    pub id: OrderId,
+}
+
+/// Why an order left the book without filling (mirrors `book::CancelReason`).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelReason {
+    User,
+    CancelAll,
+    Unfilled,
+    SelfTrade,
+    Expired,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelEnd {
+    Closed,
+    Expired,
+    Idle,
+    KeyRotated,
+}
+
+/// Amounts are in asset units (ticks and lots scaled by the market config).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Fill {
+        market: MarketId,
+        maker: OrderKey,
+        taker: OrderKey,
+        /// 0 for a bid, 1 for an ask.
+        taker_side: u8,
+        price_ticks: u64,
+        qty_lots: u64,
+        quote_amount: u128,
+        maker_fee: i128,
+        taker_fee: u128,
+    },
+    Rested {
+        market: MarketId,
+        order: OrderKey,
+        price_ticks: u64,
+        qty_lots: u64,
+    },
+    Cancelled {
+        market: MarketId,
+        order: OrderKey,
+        qty_lots: u64,
+        reason: CancelReason,
+    },
+    Deposited {
+        account: AccountId,
+        asset: AssetId,
+        amount: u64,
+    },
+    Withdrawn {
+        account: AccountId,
+        asset: AssetId,
+        amount: u64,
+        destination: [u8; 32],
+    },
+    AccountRegistered {
+        account: AccountId,
+    },
+    ChannelOpened {
+        channel: ChannelId,
+        account: AccountId,
+        expires_at: u64,
+        ingress_pk: PublicKey,
+    },
+    ChannelClosed {
+        channel: ChannelId,
+        end: ChannelEnd,
+    },
+    MarketConfigured {
+        market: MarketId,
+    },
+    ChannelPolicySet,
+    OraclePrice {
+        market: MarketId,
+        price_ticks: u64,
+    },
+    NotarySetChanged,
+}
+
+/// The outcome of one input, or (with `index == u32::MAX`) of the block-level
+/// work done before any input, such as channel collection.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct OutcomeRecord {
+    pub index: u32,
+    pub status: Status,
+    pub effects: Vec<Effect>,
+}
+
+/// Index of the block-level record.
+pub const BLOCK_LEVEL: u32 = u32::MAX;
+
+/// `outcomes_root`: an ordered Merkle tree over the encoded records.
+pub fn outcomes_root(records: &[OutcomeRecord]) -> Hash32 {
+    let leaves: Vec<Hash32> = records
+        .iter()
+        .map(|r| leaf_hash(OUTCOMES, &borsh::to_vec(r).expect("encodable")))
+        .collect();
+    root(OUTCOMES, &leaves)
+}
