@@ -4,6 +4,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 - [Design](verified-tee-order-book-design.md)
 - [Implementation plan](verified-tee-order-book-implementation-plan.md)
+- [Operations](verified-tee-order-book-operations.md)
 - [Benchmark results](bench/results/)
 
 ## Status
