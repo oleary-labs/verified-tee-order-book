@@ -3,14 +3,23 @@
 use std::collections::BTreeMap;
 
 use merkle::{Blinding, ChangeSet, Namespace, Tree, state_key};
-use types::Height;
 use types::hash::{Domain, Hash32, HashFunction, ProtocolHash, hash_parts_with};
+use types::system::NotarySetChange;
+use types::{ChannelId, Height};
 
 /// Leaf changes from one block, keyed by `(namespace, entity id)`. The
 /// committer derives tree keys and blinded value hashes from these.
+///
+/// Also carries the changes to state the tree doesn't commit to (channel
+/// keys, and the full notary set, of which only the hash is committed), so a
+/// snapshot [`Image`](crate::snapshot::Image) can be maintained from change
+/// sets alone, off the apply thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateChanges {
     leaves: BTreeMap<(u8, Vec<u8>), Option<Vec<u8>>>,
+    /// A channel's key, or `None` once the channel is gone.
+    pub(crate) channel_keys: BTreeMap<ChannelId, Option<[u8; 32]>>,
+    pub(crate) notary_set: Option<NotarySetChange>,
 }
 
 impl StateChanges {
@@ -44,11 +53,11 @@ pub struct StateRoots {
 
 /// Owns the four state subtrees.
 pub struct Committer<H: HashFunction = ProtocolHash> {
-    trees: [Tree<H>; 4],
-    blinding: Blinding,
+    pub(crate) trees: [Tree<H>; 4],
+    pub(crate) blinding: Blinding,
 }
 
-fn subtree(ns: u8) -> usize {
+pub(crate) fn subtree(ns: u8) -> usize {
     match ns {
         n if n == Namespace::Balance as u8 || n == Namespace::Account as u8 || n == Namespace::Deposit as u8 => 0,
         n if n == Namespace::Order as u8 => 1,
@@ -102,7 +111,7 @@ impl<H: HashFunction> Committer<H> {
     }
 }
 
-fn namespace(ns: u8) -> Namespace {
+pub(crate) fn namespace(ns: u8) -> Namespace {
     match ns {
         1 => Namespace::Balance,
         2 => Namespace::Account,

@@ -28,6 +28,7 @@ sequencer = { path = "crates/sequencer" }
 notary = { path = "crates/notary" }
 lightclient = { path = "crates/lightclient" }
 sim = { path = "crates/sim" }
+td-node = { path = "crates/td-node" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

@@ -8,9 +8,13 @@
 //! - **notaries** keep a verified [`Store`], vote only on proposals whose
 //!   batches they hold (fetching missing ones), produce batches for direct
 //!   submissions, archive old batches, and forward finalized blocks;
-//! - **TD replicas** verify blocks and batch data with the light client,
-//!   fetch what they're missing from notaries or the archive, and apply the
-//!   state machine;
+//! - **TD replicas** ([`td_node::Replica`]) verify blocks and batch data
+//!   with the light client, fetch what they're missing from notaries or the
+//!   archive, apply the state machine and sign commitments; they exchange
+//!   commitments to detect divergence, write encrypted snapshots to shared
+//!   storage, and restart from the newest snapshot that verifies;
+//! - a **router** sends client queries to one serving replica, and fails
+//!   over to another caught-up replica when it stops answering;
 //! - **clients** submit to the sequencer and fall back to notaries when a
 //!   receipt or finality doesn't arrive in time.
 //!
@@ -31,15 +35,18 @@ use std::rc::Rc;
 
 use crypto::sig::Keypair;
 use detrand::Rng;
-use lightclient::{LightClient, Verdict as LcVerdict};
-use merkle::Blinding;
 use notary::{Rejected, SEQUENCER, Store, Verdict};
 use sequencer::{Config as ProducerConfig, Equivocation, MemLog, Producer, RateLimit};
-use state::{Committer, InputBlock, State, outcomes_root};
+use state::{Code, Input, State};
+use td_node::divergence::{Checker, agreement};
+use td_node::store::{MemStore, SnapshotStore};
+use td_node::{Halt, Prevalidate, Replica, StepError};
 use types::batch::{Batch, BatchBody, BatchHeader, Receipt, data_root};
 use types::block::{Block, CommitCertificate, FinalizedBlock, Vote};
+use types::commitment::SignedCommitment;
 use types::hash::Hash32;
 use types::system::NotaryInfo;
+use types::tx::Tx;
 use types::{AccountId, Height, ProducerId, PublicKey, Signature};
 
 pub const MS: u64 = 1_000_000;
@@ -72,6 +79,11 @@ pub struct Faults {
     pub equivocate_split: Option<u16>,
     /// Notaries that, as proposer, omit every notary-produced batch.
     pub faulty_proposers: BTreeSet<u16>,
+    /// Parts per million of snapshot writes silently corrupted in storage.
+    pub corrupt_snapshot_ppm: u32,
+    /// `(td, height)`: a nondeterminism bug makes this replica reject one
+    /// input at this height that every other replica accepts.
+    pub diverge: Option<(u16, Height)>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +106,14 @@ pub struct Config {
     pub sequencer_buffer: usize,
     /// How long after the last arrival the run continues.
     pub settle_ns: u64,
+    /// TDs snapshot every this many blocks.
+    pub snapshot_every: Height,
+    /// How often the probe client queries the serving replica.
+    pub probe_interval_ns: u64,
+    /// How long a client waits on an unresponsive replica before failing over.
+    pub query_timeout_ns: u64,
+    /// Reconnecting to another replica: RA-TLS handshake and quote check.
+    pub reconnect_ns: u64,
     pub faults: Faults,
 }
 
@@ -102,7 +122,7 @@ impl Default for Config {
         Config {
             seed: 1,
             notaries: 4,
-            tds: 2,
+            tds: 3,
             one_way_ns: MS,
             jitter_ns: MS,
             batch_interval_ns: 20 * MS,
@@ -115,6 +135,10 @@ impl Default for Config {
             retention_blocks: 20,
             sequencer_buffer: 25,
             settle_ns: 6_000 * MS,
+            snapshot_every: 5,
+            probe_interval_ns: 20 * MS,
+            query_timeout_ns: 100 * MS,
+            reconnect_ns: 10 * MS,
             faults: Faults::default(),
         }
     }
@@ -158,6 +182,11 @@ enum Msg {
     Decided(Rc<FinalizedBlock>),
     Finalized(Rc<FinalizedBlock>),
     FetchBlock(Height),
+    /// A replica's signed commitment, to the other replicas.
+    Commitment(u16, Box<SignedCommitment>),
+    /// A restarted replica asks a notary for the latest decided height.
+    Status,
+    Head(Height),
 }
 
 impl Msg {
@@ -165,7 +194,7 @@ impl Msg {
     fn droppable(&self) -> bool {
         !matches!(
             self,
-            Msg::Proposal { .. } | Msg::Vote { .. } | Msg::Decided(_) | Msg::Evidence(_)
+            Msg::Proposal { .. } | Msg::Vote { .. } | Msg::Decided(_) | Msg::Evidence(_) | Msg::Commitment(..)
         )
     }
 }
@@ -180,6 +209,7 @@ enum Timer {
     TdTick(u16),
     NotarySync(u16),
     ClientCheck(u32),
+    Probe,
 }
 
 enum Ev {
@@ -211,9 +241,30 @@ pub struct TxReport {
 pub struct Report {
     pub heights: Height,
     pub failed_rounds: u64,
-    /// Per TD: `(height, outcomes_root, state_root)` for each applied block.
-    pub td_roots: Vec<Vec<(Height, Hash32, Hash32)>>,
-    pub td_halted: Vec<bool>,
+    /// Per TD: the agreement digest of every height it signed. A height
+    /// signed again after a restart overwrites the earlier entry.
+    pub td_commitments: Vec<BTreeMap<Height, Hash32>>,
+    /// Per TD: the last applied height at the end of the run.
+    pub td_heads: Vec<Height>,
+    /// Per TD: why it halted, if it did.
+    pub td_halts: Vec<Option<Halt>>,
+    /// `(td, height restored from, snapshots skipped)` for each TD restart.
+    pub restores: Vec<(u16, Height, usize)>,
+    pub snapshots_written: u64,
+    pub snapshots_corrupted: u64,
+    /// Probe queries answered and not.
+    pub queries_ok: u64,
+    pub queries_failed: u64,
+    /// The worst lag in an answer: decided height minus the answering
+    /// replica's height. A replica can only know of blocks that reached it,
+    /// so under message loss this can exceed one.
+    pub max_served_lag: Height,
+    /// The most blocks decided over a second earlier that the answering
+    /// replica hadn't applied. A replica that answers while this is nonzero
+    /// is serving a stale state it should have known was stale.
+    pub max_served_stale: Height,
+    /// Gaps between answered queries longer than two probe intervals.
+    pub serve_gaps: Vec<u64>,
     pub txs: Vec<TxReport>,
     /// Notaries that detected or accepted proof of sequencer equivocation.
     pub equivocation_known_to: BTreeSet<u16>,
@@ -259,11 +310,36 @@ struct NotaryNode {
     future: BTreeMap<(Height, u32), (Node, Rc<Block>)>,
 }
 
+/// Pre-validation from the corpus memo (chunk 5 checked real crypto against
+/// it), optionally with an injected nondeterminism bug.
+struct Memo {
+    diverge_at: Option<Height>,
+}
+
+impl Prevalidate for Memo {
+    fn prevalidate(&self, _: &State, height: Height, txs: &[Tx]) -> Vec<Input> {
+        let c = corpus::corpus();
+        let mut v: Vec<Input> = txs.iter().map(|t| c.memo[&t.leaf_hash()].clone()).collect();
+        // State height `h + 1` applies chain block `h`.
+        if self.diverge_at == Some(height - 1)
+            && let Some(i) = v.iter().position(|x| !matches!(x, Input::Rejected(_)))
+        {
+            v[i] = Input::Rejected(Code::Sig);
+        }
+        v
+    }
+}
+
 struct TdNode {
     up: bool,
-    lc: LightClient,
-    state: State,
-    committer: Committer,
+    replica: Replica<Memo>,
+    checker: Checker,
+    /// Whether it has learned the latest decided height since (re)starting;
+    /// it serves no client before then.
+    synced: bool,
+    /// The highest certified height it knows of.
+    latest_seen: Height,
+    boots: u16,
     blocks: BTreeMap<Height, Rc<FinalizedBlock>>,
     batches: BTreeMap<Hash32, Rc<Batch>>,
     /// Batches requested and when. A batch is re-requested only after
@@ -272,7 +348,6 @@ struct TdNode {
     requested: BTreeMap<Hash32, u64>,
     stuck_since: u64,
     attempt: u64,
-    halted: bool,
 }
 
 struct Oracle {
@@ -299,6 +374,15 @@ pub struct World {
     archive: BTreeMap<Hash32, Rc<Batch>>,
     oracle: Oracle,
     decided: Vec<Rc<FinalizedBlock>>,
+    /// Shared object storage for TD snapshots.
+    snapshots: MemStore,
+    /// Each TD's current output key, as registered through attestation.
+    td_keys: BTreeMap<u16, PublicKey>,
+    /// The replica the router sends client queries to, and when it becomes
+    /// usable (after a client timeout and reconnect).
+    server: Option<u16>,
+    server_ready_at: u64,
+    last_answer: u64,
     /// Which submission sits at each position of each cut batch.
     placements: BTreeMap<Hash32, Vec<(u32, u32)>>,
     report: Report,
@@ -327,29 +411,23 @@ fn notary_key(i: u16) -> Keypair {
     Keypair::from_seed([0xb0 + i as u8; 32])
 }
 
-fn new_td(world_infos: &[NotaryInfo], producers: &BTreeMap<ProducerId, PublicKey>) -> TdNode {
-    let c = corpus::corpus();
-    let mut state = State::new();
-    let mut committer = Committer::new(Blinding::new(adapter::inputs::TEST_BLINDING_KEY));
-    let out = state
-        .apply(&InputBlock {
-            height: 1,
-            time_ns: 0,
-            inputs: c.genesis.clone(),
-        })
-        .expect("genesis");
-    committer.commit(1, &out.changes);
-    TdNode {
-        up: true,
-        lc: LightClient::new(adapter::TEST_CHAIN, world_infos, producers.clone()),
-        state,
-        committer,
-        blocks: BTreeMap::new(),
-        batches: BTreeMap::new(),
-        requested: BTreeMap::new(),
-        stuck_since: 0,
-        attempt: 0,
-        halted: false,
+fn td_config(notaries: &[NotaryInfo], producers: &BTreeMap<ProducerId, PublicKey>) -> td_node::Config {
+    td_node::Config {
+        chain: adapter::TEST_CHAIN,
+        genesis_notaries: notaries.to_vec(),
+        producer_keys: producers.clone(),
+        threads: 1,
+    }
+}
+
+/// Keys for replica `j`'s `boot`th boot: a fresh output key each time.
+fn td_keys(j: u16, boot: u16) -> td_node::Keys {
+    td_node::testkit::keys(j | boot << 8, adapter::inputs::TEST_BLINDING_KEY)
+}
+
+fn memo(cfg: &Config, j: u16) -> Memo {
+    Memo {
+        diverge_at: cfg.faults.diverge.filter(|(t, _)| *t == j).map(|(_, h)| h),
     }
 }
 
@@ -380,7 +458,27 @@ impl World {
                 future: BTreeMap::new(),
             })
             .collect();
-        let tds = (0..cfg.tds).map(|_| new_td(&notary_infos, &producer_keys)).collect();
+        let td_keys_now: BTreeMap<u16, PublicKey> = (0..cfg.tds).map(|j| (j, td_keys(j, 0).output.public())).collect();
+        let tds = (0..cfg.tds)
+            .map(|j| TdNode {
+                up: true,
+                replica: Replica::genesis(
+                    td_config(&notary_infos, &producer_keys),
+                    td_keys(j, 0),
+                    memo(&cfg, j),
+                    c.genesis.clone(),
+                ),
+                checker: Checker::new(adapter::TEST_CHAIN, td_keys_now.clone()),
+                synced: true,
+                latest_seen: 0,
+                boots: 0,
+                blocks: BTreeMap::new(),
+                batches: BTreeMap::new(),
+                requested: BTreeMap::new(),
+                stuck_since: 0,
+                attempt: 0,
+            })
+            .collect();
         let end_ns = c.arrivals.last().copied().unwrap_or(0) + cfg.settle_ns;
         let mut w = World {
             rng: Rng::new(cfg.seed),
@@ -406,6 +504,11 @@ impl World {
                 votes: BTreeMap::new(),
             },
             decided: Vec::new(),
+            snapshots: MemStore::default(),
+            td_keys: td_keys_now,
+            server: Some(0),
+            server_ready_at: 0,
+            last_answer: 0,
             placements: BTreeMap::new(),
             report: Report {
                 txs: vec![TxReport::default(); c.txs.len()],
@@ -421,6 +524,7 @@ impl World {
             w.at(t + 50 * MS, Ev::Arrive(i as u32));
         }
         w.at(0, Ev::Timer(Timer::StartRound(1, 0)));
+        w.at(w.cfg.probe_interval_ns, Ev::Timer(Timer::Probe));
         for j in 0..w.cfg.tds {
             w.at(50 * MS, Ev::Timer(Timer::TdTick(j)));
         }
@@ -489,6 +593,9 @@ impl World {
                     Msg::Decided(_) => "decided",
                     Msg::Finalized(_) => "finalized",
                     Msg::FetchBlock(_) => "fetch-block",
+                    Msg::Commitment(..) => "commitment",
+                    Msg::Status => "status",
+                    Msg::Head(_) => "head",
                 },
                 Ev::Timer(t) => match t {
                     Timer::SeqPoll => "t-seq-poll",
@@ -499,6 +606,7 @@ impl World {
                     Timer::TdTick(_) => "t-td-tick",
                     Timer::NotarySync(_) => "t-notary-sync",
                     Timer::ClientCheck(_) => "t-client-check",
+                    Timer::Probe => "t-probe",
                 },
                 Ev::Arrive(_) => "arrive",
                 Ev::Down(_) | Ev::Up(_) => "up-down",
@@ -537,7 +645,8 @@ impl World {
             }
         }
         self.report.refs = self.decided.iter().map(|fb| fb.block.batches.clone()).collect();
-        self.report.td_halted = self.tds.iter().map(|t| t.halted).collect();
+        self.report.td_heads = self.tds.iter().map(|t| t.replica.height()).collect();
+        self.report.td_halts = self.tds.iter().map(|t| t.replica.halted().cloned()).collect();
         self.report.end_ns = self.end_ns;
         self.report
     }
@@ -591,11 +700,40 @@ impl World {
                 }
             }
             Node::Td(j) => {
-                // Restart from scratch: genesis, then everything from notaries.
-                let mut fresh = new_td(&self.notary_infos, &self.producer_keys);
-                fresh.stuck_since = self.now;
-                self.tds[j as usize] = fresh;
-                self.report.td_roots.get_mut(j as usize).map(Vec::clear);
+                // Volatile state is lost. Restore from the newest snapshot
+                // that verifies (or genesis), then replay from notaries.
+                let c = corpus::corpus();
+                let boots = self.tds[j as usize].boots + 1;
+                let (replica, skipped) = Replica::recover(
+                    td_config(&self.notary_infos, &self.producer_keys),
+                    td_keys(j, boots),
+                    memo(&self.cfg, j),
+                    &self.snapshots,
+                    || c.genesis.clone(),
+                );
+                self.report.restores.push((j, replica.height(), skipped.len()));
+                // A new boot has a new output key, registered via attestation.
+                let key = replica.output_key();
+                self.td_keys.insert(j, key);
+                for t in &mut self.tds {
+                    t.checker.set_key(j, key);
+                }
+                let latest_seen = replica.height();
+                self.tds[j as usize] = TdNode {
+                    up: true,
+                    replica,
+                    checker: Checker::new(adapter::TEST_CHAIN, self.td_keys.clone()),
+                    synced: false,
+                    latest_seen,
+                    boots,
+                    blocks: BTreeMap::new(),
+                    batches: BTreeMap::new(),
+                    requested: BTreeMap::new(),
+                    stuck_since: self.now,
+                    attempt: 0,
+                };
+                let n = self.rng.below(self.cfg.notaries as u64) as u16;
+                self.send(Node::Td(j), Node::Notary(n), Msg::Status);
                 self.timer(self.now + 10 * MS, Timer::TdTick(j));
             }
             _ => {}
@@ -830,6 +968,10 @@ impl World {
                 if let Some(fb) = self.notaries[i as usize].finalized.get(h as usize - 1).cloned() {
                     self.send(Node::Notary(i), from, Msg::Finalized(fb));
                 }
+            }
+            Msg::Status => {
+                let head = self.notaries[i as usize].finalized.len() as Height;
+                self.send(Node::Notary(i), from, Msg::Head(head));
             }
             _ => {}
         }
@@ -1215,7 +1357,8 @@ impl World {
         match msg {
             Msg::Finalized(fb) => {
                 let td = &mut self.tds[j as usize];
-                if fb.block.height > td.lc.height() {
+                td.latest_seen = td.latest_seen.max(fb.block.height);
+                if fb.block.height > td.replica.height() {
                     td.blocks.entry(fb.block.height).or_insert(fb);
                 }
             }
@@ -1225,31 +1368,48 @@ impl World {
                 td.requested.remove(&id);
                 td.batches.entry(id).or_insert(b);
             }
+            Msg::Head(h) => {
+                let td = &mut self.tds[j as usize];
+                td.latest_seen = td.latest_seen.max(h);
+                td.synced = true;
+                return;
+            }
+            Msg::Commitment(from, sc) => {
+                self.td_observe(j, from, &sc);
+                return;
+            }
             _ => return,
         }
         self.td_progress(j);
     }
 
+    /// Compares another replica's commitment with this one's; halts signing
+    /// on the first disagreement.
+    fn td_observe(&mut self, j: u16, from: u16, sc: &SignedCommitment) {
+        let td = &mut self.tds[j as usize];
+        // Commitments signed by a key from an earlier boot are stale.
+        if let Ok(Some(d)) = td.checker.observe(from, sc) {
+            let height = d.height;
+            td.replica.halt(Halt::Divergence { height });
+        }
+    }
+
     fn td_progress(&mut self, j: u16) {
-        let c = corpus::corpus();
         loop {
             let td = &mut self.tds[j as usize];
-            if td.halted {
+            if td.replica.halted().is_some() {
                 return;
             }
-            let h = td.lc.height() + 1;
+            let h = td.replica.height() + 1;
             let Some(fb) = td.blocks.get(&h).cloned() else { return };
-            match td.lc.verify(&fb) {
-                LcVerdict::Accept => {}
-                LcVerdict::Reject(why) => {
+            match td.replica.precheck(&fb) {
+                Ok(()) => {}
+                Err(StepError::Rejected(why)) => {
                     td.blocks.remove(&h);
                     self.report.td_rejections.push(format!("td {j} height {h}: {why:?}"));
                     return;
                 }
-                LcVerdict::Halt { .. } => {
-                    td.halted = true;
-                    return;
-                }
+                Err(StepError::Halted(_)) => return,
             }
             let now = self.now;
             let missing: Vec<Hash32> = fb
@@ -1277,34 +1437,94 @@ impl World {
                 .iter()
                 .map(|x| td.batches.get(&x.id).map(|b| &**b))
                 .collect();
-            if let Err(why) = td.lc.verify_batches(&fb.block, &batches) {
-                td.blocks.remove(&h);
-                self.report.td_rejections.push(format!("td {j} height {h}: {why:?}"));
-                return;
-            }
-            let inputs = batches
-                .iter()
-                .flat_map(|b| b.expect("checked").txs.iter())
-                .map(|t| c.memo[&t.leaf_hash()].clone())
-                .collect();
-            let out = td
-                .state
-                .apply(&InputBlock {
-                    height: h + 1,
-                    time_ns: fb.block.time_ns,
-                    inputs,
-                })
-                .expect("next height");
-            let roots = td.committer.commit(h + 1, &out.changes);
-            td.lc.advance(&fb.block, None);
+            let applied = match td.replica.apply_block(&fb, &batches) {
+                Ok(a) => a,
+                Err(StepError::Rejected(why)) => {
+                    td.blocks.remove(&h);
+                    self.report.td_rejections.push(format!("td {j} height {h}: {why:?}"));
+                    return;
+                }
+                Err(StepError::Halted(_)) => return,
+            };
             td.blocks.remove(&h);
+            // Applied batches are never needed again.
+            for x in &fb.block.batches {
+                td.batches.remove(&x.id);
+            }
             td.stuck_since = self.now;
             td.attempt = 0;
-            while self.report.td_roots.len() <= j as usize {
-                self.report.td_roots.push(Vec::new());
+            let sc = applied.commitment;
+            while self.report.td_commitments.len() <= j as usize {
+                self.report.td_commitments.push(BTreeMap::new());
             }
-            self.report.td_roots[j as usize].push((h, outcomes_root(&out.outcomes), roots.state_root));
+            self.report.td_commitments[j as usize].insert(h, agreement(&sc.commitment));
+            self.td_observe(j, j, &sc);
+            for k in 0..self.cfg.tds {
+                if k != j {
+                    self.send(Node::Td(j), Node::Td(k), Msg::Commitment(j, Box::new(sc)));
+                }
+            }
+            if h.is_multiple_of(self.cfg.snapshot_every) && !self.snapshots.0.contains_key(&h) {
+                self.td_snapshot(j, h);
+            }
         }
+    }
+
+    /// Seals a snapshot into shared storage, which may corrupt it.
+    fn td_snapshot(&mut self, j: u16, h: Height) {
+        let mut nonce = [0u8; 16];
+        nonce[..8].copy_from_slice(&self.rng.next_u64().to_le_bytes());
+        let mut bytes = self.tds[j as usize].replica.snapshot(nonce);
+        let ppm = self.cfg.faults.corrupt_snapshot_ppm;
+        if ppm > 0 && self.rng.chance_ppm(ppm) {
+            let bit = self.rng.below(bytes.len() as u64 * 8);
+            bytes[(bit / 8) as usize] ^= 1 << (bit % 8);
+            self.report.snapshots_corrupted += 1;
+        }
+        self.snapshots.put(h, &bytes).expect("in memory");
+        self.snapshots.prune(4).expect("in memory");
+        self.report.snapshots_written += 1;
+    }
+
+    /// Whether replica `j` would answer a client query now.
+    fn td_serving(&self, j: u16) -> bool {
+        let td = &self.tds[j as usize];
+        td.up && td.synced && td.replica.can_serve(td.latest_seen)
+    }
+
+    /// The probe client queries the serving replica. When it stops
+    /// answering, the client times out, the router picks another replica
+    /// that can serve, and the client reconnects.
+    fn probe(&mut self) {
+        let answered = self
+            .server
+            .is_some_and(|j| self.now >= self.server_ready_at && self.td_serving(j));
+        if answered {
+            let j = self.server.expect("checked");
+            let height = self.tds[j as usize].replica.height();
+            let lag = (self.decided.len() as Height).saturating_sub(height);
+            self.report.max_served_lag = self.report.max_served_lag.max(lag);
+            let cutoff = self.now.saturating_sub(1_000 * MS);
+            let old = self.report.decided_at.iter().filter(|t| **t <= cutoff).count() as Height;
+            self.report.max_served_stale = self.report.max_served_stale.max(old.saturating_sub(height));
+            self.report.queries_ok += 1;
+            let gap = self.now - self.last_answer;
+            if self.last_answer > 0 && gap > 2 * self.cfg.probe_interval_ns {
+                self.report.serve_gaps.push(gap);
+            }
+            self.last_answer = self.now;
+        } else {
+            self.report.queries_failed += 1;
+            let current_ok = self.server.is_some_and(|j| self.td_serving(j));
+            if !current_ok {
+                let next = (0..self.cfg.tds).find(|k| self.td_serving(*k));
+                if next != self.server || next.is_none() {
+                    self.server = next;
+                    self.server_ready_at = self.now + self.cfg.query_timeout_ns + self.cfg.reconnect_ns;
+                }
+            }
+        }
+        self.timer(self.now + self.cfg.probe_interval_ns, Timer::Probe);
     }
 
     /// Fetches a batch, rotating through notaries and then the archive.
@@ -1323,12 +1543,16 @@ impl World {
         if !self.tds[j as usize].up {
             return;
         }
+        if !self.tds[j as usize].synced {
+            let n = self.rng.below(self.cfg.notaries as u64) as u16;
+            self.send(Node::Td(j), Node::Notary(n), Msg::Status);
+        }
         let stuck = self.now.saturating_sub(self.tds[j as usize].stuck_since) > 100 * MS;
-        if stuck {
+        if stuck && self.tds[j as usize].replica.halted().is_none() {
             let td = &mut self.tds[j as usize];
             td.attempt += 1;
             let attempt = td.attempt;
-            let h = td.lc.height() + 1;
+            let h = td.replica.height() + 1;
             let missing: Vec<Hash32> = td
                 .blocks
                 .get(&h)
@@ -1365,6 +1589,7 @@ impl World {
             Timer::TdTick(j) => self.td_tick(j),
             Timer::NotarySync(i) => self.notary_sync(i),
             Timer::ClientCheck(tx) => self.client_check(tx),
+            Timer::Probe => self.probe(),
         }
     }
 }

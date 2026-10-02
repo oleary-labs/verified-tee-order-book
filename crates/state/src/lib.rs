@@ -16,6 +16,7 @@
 mod commit;
 pub mod input;
 pub mod outcome;
+pub mod snapshot;
 mod window;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -162,7 +163,9 @@ impl State {
             admin_seq: 0,
             deposits: BTreeSet::new(),
             notary_set: None,
-            dirty: BTreeSet::new(),
+            // The global leaf exists from the first block, so the set of
+            // leaves is a function of the state alone (see `snapshot`).
+            dirty: BTreeSet::from([Leaf::Global]),
         }
     }
 
@@ -487,6 +490,8 @@ impl State {
                     let k = key(&order);
                     self.resting.insert(k, market);
                     touched.insert(k);
+                    // The book's next priority number moved.
+                    self.dirty.insert(Leaf::Market(market));
                     fx.push(Effect::Rested {
                         market,
                         order: k,
@@ -765,70 +770,86 @@ impl State {
     fn drain_changes(&mut self) -> StateChanges {
         let mut out = StateChanges::default();
         for leaf in std::mem::take(&mut self.dirty) {
-            let (ns, id, value): (Namespace, Vec<u8>, Option<Vec<u8>>) = match leaf {
-                Leaf::Balance(a, asset) => {
-                    let b = self.balance(a, asset);
-                    let v = (b != Balance::default()).then(|| enc(&(b.free, b.locked)));
-                    (Namespace::Balance, enc(&(a, asset)), v)
-                }
-                Leaf::Account(a) => {
-                    let acc = &self.accounts[a as usize];
-                    (
-                        Namespace::Account,
-                        enc(&a),
-                        Some(enc(&(acc.pubkey, acc.nonces.high, acc.nonces.used, acc.channels))),
-                    )
-                }
-                Leaf::Order(market, k) => {
-                    let v = self.markets[&market]
-                        .book
-                        .get(&OrderRef {
-                            account: k.account,
-                            id: k.id,
-                        })
-                        .map(|r| {
-                            let lock = self.locks.get(&k).map_or(0, |l| l.amount);
-                            enc(&(
-                                side_byte(r.side),
-                                r.price_ticks,
-                                r.qty_lots,
-                                r.expiry_height,
-                                r.seq,
-                                lock,
-                            ))
-                        });
-                    (Namespace::Order, enc(&(market, k)), v)
-                }
-                Leaf::Market(m) => {
-                    let mk = &self.markets[&m];
-                    (Namespace::Market, enc(&m), Some(enc(&(mk.config, mk.oracle_price))))
-                }
-                Leaf::Channel(id) => {
-                    let v = self.channels.get(&id).map(|c| {
-                        enc(&(
-                            c.account,
-                            c.active_from,
-                            c.expires_at,
-                            c.last_used,
-                            c.seqs.high,
-                            c.seqs.used,
-                        ))
-                    });
-                    (Namespace::Channel, enc(&id), v)
-                }
-                Leaf::Global => {
-                    let notary_hash = self.notary_set.as_ref().map(|n| n.set_hash());
-                    (
-                        Namespace::Global,
-                        Vec::new(),
-                        Some(enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash))),
-                    )
-                }
-                Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
-            };
+            let (ns, id, value) = self.leaf_value(leaf);
             out.insert(ns, id, value);
+            match leaf {
+                Leaf::Channel(c) => {
+                    out.channel_keys.insert(c, self.channels.get(&c).map(|c| c.key));
+                }
+                Leaf::Global => out.notary_set.clone_from(&self.notary_set),
+                _ => {}
+            }
         }
         out
+    }
+
+    /// A leaf's namespace, entity ID and current encoding (`None` if absent).
+    fn leaf_value(&self, leaf: Leaf) -> (Namespace, Vec<u8>, Option<Vec<u8>>) {
+        match leaf {
+            Leaf::Balance(a, asset) => {
+                let b = self.balance(a, asset);
+                let v = (b != Balance::default()).then(|| enc(&(b.free, b.locked)));
+                (Namespace::Balance, enc(&(a, asset)), v)
+            }
+            Leaf::Account(a) => {
+                let acc = &self.accounts[a as usize];
+                (
+                    Namespace::Account,
+                    enc(&a),
+                    Some(enc(&(acc.pubkey, acc.nonces.high, acc.nonces.used, acc.channels))),
+                )
+            }
+            Leaf::Order(market, k) => {
+                let v = self.markets[&market]
+                    .book
+                    .get(&OrderRef {
+                        account: k.account,
+                        id: k.id,
+                    })
+                    .map(|r| {
+                        let lock = self.locks.get(&k).map_or(0, |l| l.amount);
+                        enc(&(
+                            side_byte(r.side),
+                            r.price_ticks,
+                            r.qty_lots,
+                            r.expiry_height,
+                            r.seq,
+                            lock,
+                        ))
+                    });
+                (Namespace::Order, enc(&(market, k)), v)
+            }
+            Leaf::Market(m) => {
+                let mk = &self.markets[&m];
+                (
+                    Namespace::Market,
+                    enc(&m),
+                    Some(enc(&(mk.config, mk.oracle_price, mk.book.next_seq()))),
+                )
+            }
+            Leaf::Channel(id) => {
+                let v = self.channels.get(&id).map(|c| {
+                    enc(&(
+                        c.account,
+                        c.active_from,
+                        c.expires_at,
+                        c.last_used,
+                        c.seqs.high,
+                        c.seqs.used,
+                    ))
+                });
+                (Namespace::Channel, enc(&id), v)
+            }
+            Leaf::Global => {
+                let notary_hash = self.notary_set.as_ref().map(|n| n.set_hash());
+                (
+                    Namespace::Global,
+                    Vec::new(),
+                    Some(enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash))),
+                )
+            }
+            Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
+        }
     }
 
     /// Checks the accounting invariants; for tests. `supply` is deposits

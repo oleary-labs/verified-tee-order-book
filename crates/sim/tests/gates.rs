@@ -1,13 +1,16 @@
-//! Gates (chunk 6), in simulation: availability, durability, forced
-//! inclusion, offline proposers, receipts, equivocation, crash recovery,
-//! degraded mode, and many seeded runs with random faults.
+//! Gates, in simulation. Chunk 6: availability, durability, forced
+//! inclusion, offline proposers, receipts, equivocation, crash recovery and
+//! degraded mode. Chunk 7: replica restarts from snapshots (including
+//! corrupt ones), divergence detection, serving-role failover. And many
+//! seeded runs with random faults.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use detrand::Rng;
 use notary::SEQUENCER;
 use sim::corpus::corpus;
 use sim::{Config, Faults, MS, Report, run};
+use td_node::Halt;
 use workload::Fault;
 
 /// Transactions the system must finalize: everything except envelopes to an
@@ -22,26 +25,39 @@ fn unfinalized(r: &Report) -> Vec<usize> {
         .collect()
 }
 
-/// Every TD applied the same blocks with the same roots, reaching every
-/// height decided at least a second before the run ended, and none halted.
+/// Every TD signed the same commitment at every height any two of them
+/// signed, every TD reached every height decided at least a second before
+/// the run ended, none halted, and clients were only ever answered by a
+/// caught-up replica.
 fn tds_agree(r: &Report, label: &str) {
     let settled = r.decided_at.iter().filter(|t| **t + 1_000 * MS <= r.end_ns).count() as u64;
-    if r.td_roots.iter().any(|x| (x.len() as u64) < settled) {
+    if r.td_heads.iter().any(|h| *h < settled) {
         for line in r.td_rejections.iter().take(8) {
             println!("{label}: {line}");
         }
     }
-    assert!(r.td_halted.iter().all(|h| !h), "{label}: a TD halted");
-    let first = &r.td_roots[0];
-    for (j, roots) in r.td_roots.iter().enumerate() {
-        let n = roots.len().min(first.len());
-        assert_eq!(roots[..n], first[..n], "{label}: TD {j} diverged");
+    assert!(
+        r.td_halts.iter().all(Option::is_none),
+        "{label}: a TD halted: {:?}",
+        r.td_halts
+    );
+    let mut agreed = BTreeMap::new();
+    for (j, signed) in r.td_commitments.iter().enumerate() {
+        for (h, d) in signed {
+            let first = *agreed.entry(*h).or_insert(*d);
+            assert_eq!(first, *d, "{label}: TD {j} diverged at height {h}");
+        }
+    }
+    for (j, head) in r.td_heads.iter().enumerate() {
         assert!(
-            roots.len() as u64 >= settled,
-            "{label}: TD {j} applied {} of {settled} settled heights",
-            roots.len()
+            *head >= settled,
+            "{label}: TD {j} reached {head} of {settled} settled heights"
         );
     }
+    // Blocks in flight are fine; missing a block decided a second ago (a
+    // replica restored from a stale snapshot answering early) is not.
+    assert_eq!(r.max_served_stale, 0, "{label}: answered with a stale state");
+    assert!(r.queries_ok > 0, "{label}: no query was answered");
 }
 
 fn basic(r: &Report, label: &str) {
@@ -108,7 +124,7 @@ fn runs_are_deterministic() {
         ..Config::default()
     };
     let (a, b) = (run(cfg.clone()), run(cfg));
-    assert_eq!(a.td_roots, b.td_roots);
+    assert_eq!(a.td_commitments, b.td_commitments);
     assert_eq!(a.decided_at, b.decided_at);
 }
 
@@ -194,8 +210,8 @@ fn offline_proposer() {
 }
 
 /// Gate: a notary offline longer than the sequencer's buffer recovers what
-/// it missed from peers, and a TD restarted from scratch replays to the tip
-/// using only notaries and the archive.
+/// it missed from peers, and a TD restarted from scratch (every snapshot is
+/// corrupt) replays to the tip using only notaries and the archive.
 #[test]
 fn durability() {
     let cfg = Config {
@@ -203,6 +219,7 @@ fn durability() {
         faults: Faults {
             notary_down: vec![(3, 200 * MS, 2_000 * MS)],
             td_down: vec![(1, 900 * MS, 2_600 * MS)],
+            corrupt_snapshot_ppm: 1_000_000,
             ..Faults::default()
         },
         ..Config::default()
@@ -211,6 +228,11 @@ fn durability() {
     assert!(1_800 > buffer_ms, "the outage must outlast the sequencer's buffer");
     let r = run(cfg);
     basic(&r, "durability");
+    assert!(
+        r.restores.iter().all(|(_, h, skipped)| *h == 0 && *skipped > 0),
+        "restarted from genesis after skipping corrupt snapshots: {:?}",
+        r.restores
+    );
     assert!(
         r.notary_missing_recent.iter().any(|(i, _)| *i == 3),
         "notary 3 is back up"
@@ -301,6 +323,121 @@ fn degraded_mode() {
     assert!(via > 300, "most transactions went through notaries: {via}");
 }
 
+/// Gate (chunk 7): a restarted replica resumes from the newest snapshot,
+/// skipping corrupt ones, and catches up with the others.
+#[test]
+fn replicas_restart_from_snapshots() {
+    for (ppm, label) in [(0, "clean"), (500_000, "half corrupt")] {
+        let cfg = Config {
+            faults: Faults {
+                td_down: vec![
+                    (1, 2_000 * MS, 2_400 * MS),
+                    (2, 3_000 * MS, 3_900 * MS),
+                    (1, 5_000 * MS, 5_100 * MS),
+                ],
+                corrupt_snapshot_ppm: ppm,
+                ..Faults::default()
+            },
+            ..Config::default()
+        };
+        let r = run(cfg);
+        basic(&r, label);
+        assert_eq!(r.restores.len(), 3);
+        assert!(r.restores.iter().all(|(_, h, _)| *h > 0), "{label}: {:?}", r.restores);
+        if ppm > 0 {
+            assert!(r.snapshots_corrupted > 0);
+        }
+        println!(
+            "{label}: restores {:?}, {} snapshots written, {} corrupted",
+            r.restores, r.snapshots_written, r.snapshots_corrupted
+        );
+    }
+}
+
+/// Gate (chunk 7): a nondeterminism bug in one replica is detected at the
+/// first divergent height; every replica halts there and signs nothing more
+/// than one block past it.
+#[test]
+fn divergence_halts_every_replica() {
+    // Early: the corpus arrives in its first 1.5 s, so later blocks are empty.
+    let at = 5;
+    let cfg = Config {
+        faults: Faults {
+            diverge: Some((2, at)),
+            drop_ppm: 20_000,
+            ..Faults::default()
+        },
+        ..Config::default()
+    };
+    let r = run(cfg);
+    assert!(r.heights > at + 10);
+    for (j, halt) in r.td_halts.iter().enumerate() {
+        assert_eq!(*halt, Some(Halt::Divergence { height: at }), "TD {j}");
+        let last = r.td_commitments[j].keys().last().copied().unwrap_or(0);
+        assert!(last <= at + 1, "TD {j} signed up to {last}");
+    }
+    // Before the bug, everyone agreed.
+    let below = |j: usize| {
+        r.td_commitments[j]
+            .range(..at)
+            .map(|(h, d)| (*h, *d))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(below(0), below(2));
+    assert_ne!(r.td_commitments[0][&at], r.td_commitments[2][&at]);
+}
+
+/// Gate (chunk 7): when the serving replica goes down, clients are served
+/// by another caught-up replica after a query timeout and a reconnect.
+#[test]
+fn serving_role_fails_over() {
+    let cfg = Config {
+        faults: Faults {
+            td_down: vec![(0, 2_000 * MS, 3_000 * MS), (1, 2_500 * MS, 4_000 * MS)],
+            ..Faults::default()
+        },
+        ..Config::default()
+    };
+    let bound = cfg.query_timeout_ns + cfg.reconnect_ns + 2 * cfg.probe_interval_ns;
+    let r = run(cfg);
+    basic(&r, "failover");
+    assert!(!r.serve_gaps.is_empty(), "the server went down");
+    for g in &r.serve_gaps {
+        assert!(*g <= bound, "client saw a {} ms gap", g / MS);
+    }
+    println!(
+        "failover gaps: {:?} ms; {} queries answered, {} not",
+        r.serve_gaps.iter().map(|g| g / MS).collect::<Vec<_>>(),
+        r.queries_ok,
+        r.queries_failed
+    );
+}
+
+/// Gate (chunk 7): a replica restored from a stale snapshot doesn't answer
+/// clients until it has caught up, even when it is the only one up.
+#[test]
+fn stale_replica_waits_before_serving() {
+    let cfg = Config {
+        snapshot_every: 8,
+        faults: Faults {
+            td_down: vec![
+                (1, 500 * MS, u64::MAX),
+                (2, 500 * MS, u64::MAX),
+                (0, 4_000 * MS, 4_300 * MS),
+            ],
+            ..Faults::default()
+        },
+        ..Config::default()
+    };
+    let r = run(cfg);
+    let (td, from, _) = r.restores[0];
+    assert_eq!(td, 0);
+    let behind_by = r.decided_at.iter().filter(|t| **t <= 4_300 * MS).count() as u64 - from;
+    assert!(behind_by >= 3, "the snapshot was only {behind_by} blocks stale");
+    assert_eq!(r.max_served_stale, 0, "answered {} blocks behind", r.max_served_lag);
+    assert!(r.queries_ok > 0);
+}
+
 fn runs() -> u64 {
     std::env::var("SIM_RUNS")
         .ok()
@@ -326,9 +463,12 @@ fn random_config(seed: u64) -> (Config, String) {
         let (a, b) = window(&mut g, 1_500);
         faults.notary_down.push((g.below(4) as u16, a, b));
     }
-    if g.below(3) == 0 {
+    for _ in 0..g.below(3) {
         let (a, b) = window(&mut g, 1_500);
-        faults.td_down.push((g.below(2) as u16, a, b));
+        faults.td_down.push((g.below(3) as u16, a, b));
+    }
+    if g.below(3) == 0 {
+        faults.corrupt_snapshot_ppm = g.below(600_000) as u32;
     }
     if g.below(3) == 0 {
         faults.faulty_proposers.insert(g.below(4) as u16);

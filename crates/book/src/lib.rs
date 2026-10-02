@@ -263,6 +263,57 @@ impl Book {
         }
     }
 
+    /// The time-priority number the next resting order will get.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Rebuilds a book from its resting orders (in any order) and its next
+    /// priority number, as recorded in a snapshot. Matching on the result is
+    /// identical to matching on the original: levels are FIFO by `seq`.
+    pub fn restore(
+        market: MarketId,
+        fees: Fees,
+        next_seq: u64,
+        mut orders: Vec<Resting>,
+    ) -> Result<Self, &'static str> {
+        fees.validate()?;
+        orders.sort_unstable_by_key(|o| o.seq);
+        let mut book = Book::new(market, fees);
+        for (i, r) in orders.iter().enumerate() {
+            if i > 0 && orders[i - 1].seq == r.seq {
+                return Err("duplicate priority number");
+            }
+            if r.seq >= next_seq {
+                return Err("priority number at or past next_seq");
+            }
+            if r.qty_lots == 0 || r.qty_lots > MAX_QTY_LOTS || r.price_ticks == 0 || r.price_ticks > MAX_PRICE_TICKS {
+                return Err("resting order out of range");
+            }
+            if book.index.contains_key(&r.order) {
+                return Err("duplicate order");
+            }
+            let o = NewOrder {
+                account: r.order.account,
+                id: r.order.id,
+                side: r.side,
+                kind: OrderKind::Limit,
+                stp: Stp::CancelTaker,
+                price_ticks: r.price_ticks,
+                qty_lots: r.qty_lots,
+                expiry_height: r.expiry_height,
+            };
+            book.insert_at(o, r.qty_lots, r.seq);
+        }
+        if let (Some(b), Some(a)) = (book.best_bid(), book.best_ask())
+            && b >= a
+        {
+            return Err("crossed book");
+        }
+        book.next_seq = next_seq;
+        Ok(book)
+    }
+
     /// Slots in the order slab, live or free. Bounded by the peak number of
     /// resting orders, since freed slots are reused.
     pub fn slab_len(&self) -> usize {
@@ -506,6 +557,10 @@ impl Book {
     fn insert(&mut self, o: NewOrder, qty: u64) {
         let seq = self.next_seq;
         self.next_seq += 1;
+        self.insert_at(o, qty, seq);
+    }
+
+    fn insert_at(&mut self, o: NewOrder, qty: u64, seq: u64) {
         let node = Node {
             account: o.account,
             id: o.id,

@@ -16,6 +16,8 @@ types = { path = "../crates/types" }
 state = { path = "../crates/state" }
 ingress = { path = "../crates/ingress" }
 crypto = { path = "../crates/crypto" }
+merkle = { path = "../crates/merkle" }
+td-node = { path = "../crates/td-node" }
 borsh = { version = "1.8", features = ["derive"] }
 
 [[bin]]
@@ -56,6 +58,13 @@ bench = false
 [[bin]]
 name = "ingress_prevalidate"
 path = "fuzz_targets/ingress_prevalidate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot_restore"
+path = "fuzz_targets/snapshot_restore.rs"
 test = false
 doc = false
 bench = false

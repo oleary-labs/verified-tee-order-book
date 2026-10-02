@@ -622,7 +622,7 @@ Every failure is a recorded outcome, never a silent skip. Replicas must agree on
 
 Two rules follow from this:
 
-- A TD serves clients only after it has caught up to the latest certified height. Before that point its book is stale, even though it is correct.
+- A TD serves clients only after it has caught up to the latest certified height. Before that point its book is stale, even though it is correct. A TD restored from a stale snapshot has heard of no later block, so it believes it is caught up: after a restart it must first ask notaries for the latest decided height (found in chunk 7's simulation).
 - Output work (hashing, snapshot encryption, feed serialization, session I/O) runs on threads outside `apply`, and is fed immutable per-block change sets. It must never block matching of the next block.
 
 ## Matching core
@@ -845,7 +845,7 @@ The finalized block log, with the batches it references, is the source of truth.
 
 - **Replicas.** Run two or more TDs, ideally in different zones, all consuming the same block stream. One is designated to serve client sessions; the others verify. Commitments are compared per block.
 - **Snapshots.** Every N blocks, a TD writes an encrypted snapshot (state plus the `BlockCommitment` it matches) to untrusted storage. A restarting TD loads the snapshot, checks its `state_root` against the signed commitment, and replays from there.
-- **Divergence.** If replica commitments differ at some height, halt output signing and alert. Replaying from the last agreed snapshot on a fresh TD identifies the faulty replica.
+- **Divergence.** Replicas exchange signed commitments. If they differ at some height, every replica halts output signing and alerts, since a disagreement can't say which side is wrong. Replaying from the last agreed snapshot on a fresh TD identifies the faulty replica. Replicas compare what they computed (height, block hash, outcomes root, state root and market data hash), not the code measurement or the commitment chain, so replicas on different approved builds during an upgrade are still compared.
 - **Upgrades.** A new code measurement gets its own output key and epoch-key release. The switchover is a height announced in advance through a finalized block, so every replica flips at the same point.
 - **Auditing.** Auditors holding a key epoch can replay the log offline. Later, the same replay can run in a zkVM to produce proofs per batch.
 
@@ -875,7 +875,10 @@ Persistence is therefore just snapshots. The log already lives with the notaries
 **Snapshots**
 
 - Taken at a block boundary every N blocks, from that block's immutable change-set image, and encrypted and written by a background worker. N trades snapshot I/O against replay time on restart.
-- Encrypted with an AEAD under a KMS-released snapshot key. The AAD binds the height, `state_root` and snapshot format version.
+- **Contents:** the state in committed form, meaning every tree leaf (namespace, entity ID, encoded value) with the height it was last written at, which is its blinding version. Plus the light client's checkpoint, and the two secrets the tree doesn't commit to: channel keys, and the full notary set (only its hash is committed). The snapshot worker maintains this image from each block's change set, so `apply` never pauses for a snapshot.
+- **Verified, not trusted.** Restore rebuilds the state from leaves alone, recomputes every blinded value hash, and requires the root to equal the commitment's `state_root`. The rebuilt state must also re-encode to exactly the committed leaves. Only the secrets rely on the AEAD alone. This required committing everything restore needs: chunk 7 found that each market's next time-priority number lived only in memory, and moved it into the market leaf.
+- Encrypted with XChaCha20-Poly1305 under a KMS-released snapshot key, in 1 MiB segments that seal and open in parallel. Each segment's nonce is a random prefix plus its index. Its AAD is the clear header: format version, chain, the `BlockCommitment` the snapshot matches, and the segment count. So segments can't be reordered, dropped or moved between snapshots.
+- Recovery tries the newest snapshot, falls back to older ones if one fails to open or verify, and falls back to genesis if none does.
 - The host can serve an old snapshot. That is safe, because the TD replays forward from it. But the TD must not serve clients until it reaches the latest certified height (see TD I/O boundary).
 - The snapshot key is released per measurement policy, and must also be released to approved *successor* measurements so upgrades can read old snapshots.
 
@@ -887,7 +890,14 @@ With two or more replicas, a restart is a failover:
 2. Clients reconnect and re-attest.
 3. The restarted TD attests, gets keys, restores, replays, and rejoins as a verifier.
 
-Recovery time is snapshot load plus tree rebuild plus replay of up to N blocks. M3 measures it.
+Recovery time is snapshot load plus tree rebuild plus replay of up to N blocks, and replay has to outrun blocks that keep arriving. Measured in chunk 7 (Apple M4, 100k inputs/s of new blocks):
+
+| Live orders | Restore (before replay) | Replay rate | Caught up, snapshot 150 blocks old |
+| --- | --- | --- | --- |
+| 1M | 0.75 s | 17.8 blocks/s | about 13 s |
+| 10M | 10.2 s | 9.7 blocks/s | about 55 s |
+
+Snapshots are about 76 bytes per leaf (79 MB at 1M live orders). Proposed N: 150 blocks (30 s). At 10M live orders, writing a snapshot slowed `apply` by about half for the 2 s it took, which needs a look on production hardware (see open questions).
 
 **Code upgrades (blue/green)**
 
@@ -975,6 +985,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
 - [x] Block-time target: 200 ms (batch-design measurements). Propose timeout about 300 ms (modeled; confirm with the prototype's failure test).
+- [ ] Snapshot interval: 150 blocks (30 s) proposed, from chunk 7's recovery measurements. At very large books (10M live orders), snapshot export slows `apply` by about half while it runs: confirm on production hardware, and if it holds, use incremental snapshots or a structure with cheap clones.
 - [ ] Key-context activation for pipelining: do registrations, rotations and channel opens take effect at h+2, so pre-validation of h+1 can overlap `apply(h)`, or does pre-validation wait for `apply(h)`?
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
 - [x] Batch delivery: the sequencer pushes; a notary fetches missing batches by hash (implemented and measured in the prototype). TD replicas fetch from notaries.

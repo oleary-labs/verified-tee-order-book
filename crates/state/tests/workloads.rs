@@ -153,4 +153,4 @@ fn million_entry_replay_is_deterministic() {
     }
 }
 
-const GOLDEN: &str = "694ba910a3f3d1ffb6f5dd05fc9f0de6006f5fa6ae787c16695119f3732e5655";
+const GOLDEN: &str = "9eb6b2b537887075750c24a2fe06d733cbc5b8f37aecf77a0d7669bfc9e5103b";

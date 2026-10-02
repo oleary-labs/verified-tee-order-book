@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use borsh::{BorshDeserialize, BorshSerialize};
 use crypto::sig::Batch as SigBatch;
 use types::batch::Batch;
 use types::block::{Block, FinalizedBlock};
@@ -19,6 +20,10 @@ use types::{ChainId, Height, ProducerId, PublicKey};
 /// A notary-set change takes effect this many blocks after the block that
 /// carries it, so every replica switches at the same height.
 pub const SET_CHANGE_DELAY: Height = 2;
+
+/// How many recent heights' block hashes are kept for equivocation checks.
+/// A second certificate for an older height is rejected as stale instead.
+pub const ACCEPTED_WINDOW: Height = 1_024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -48,6 +53,7 @@ pub enum Verdict {
 
 #[derive(Clone, Debug)]
 struct NotarySet {
+    change: NotarySetChange,
     keys: Vec<PublicKey>,
     power: Vec<u64>,
     total: u128,
@@ -57,12 +63,26 @@ struct NotarySet {
 impl NotarySet {
     fn from(change: &NotarySetChange) -> Self {
         NotarySet {
+            change: change.clone(),
             keys: change.notaries.iter().map(|n| n.pubkey).collect(),
             power: change.notaries.iter().map(|n| n.power).collect(),
             total: change.notaries.iter().map(|n| n.power as u128).sum(),
             hash: change.set_hash(),
         }
     }
+}
+
+/// Everything a light client knows, for snapshots. Restoring one resumes
+/// verification at the next height without replaying from genesis.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub height: Height,
+    pub last_hash: Hash32,
+    pub last_time: u64,
+    pub set: NotarySetChange,
+    pub pending: Option<(Height, NotarySetChange)>,
+    pub accepted: Vec<(Height, Hash32)>,
+    pub producers: Vec<(ProducerId, u64, Hash32)>,
 }
 
 pub struct LightClient {
@@ -98,6 +118,39 @@ impl LightClient {
 
     pub fn height(&self) -> Height {
         self.height
+    }
+
+    /// The hash of the last verified block.
+    pub fn last_hash(&self) -> Hash32 {
+        self.last_hash
+    }
+
+    pub fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            height: self.height,
+            last_hash: self.last_hash,
+            last_time: self.last_time,
+            set: self.set.change.clone(),
+            pending: self.pending.as_ref().map(|(h, s)| (*h, s.change.clone())),
+            accepted: self.accepted.iter().map(|(h, x)| (*h, *x)).collect(),
+            producers: self.producers.iter().map(|(p, (s, id))| (*p, *s, *id)).collect(),
+        }
+    }
+
+    /// Resumes from a checkpoint. Producer keys come from configuration, as
+    /// in [`LightClient::new`].
+    pub fn from_checkpoint(chain: ChainId, cp: &Checkpoint, producer_keys: BTreeMap<ProducerId, PublicKey>) -> Self {
+        LightClient {
+            chain,
+            height: cp.height,
+            last_hash: cp.last_hash,
+            last_time: cp.last_time,
+            set: NotarySet::from(&cp.set),
+            pending: cp.pending.as_ref().map(|(h, s)| (*h, NotarySet::from(s))),
+            accepted: cp.accepted.iter().copied().collect(),
+            producers: cp.producers.iter().map(|(p, s, id)| (*p, (*s, *id))).collect(),
+            producer_keys,
+        }
     }
 
     pub fn notary_set_hash(&self) -> Hash32 {
@@ -216,6 +269,9 @@ impl LightClient {
         self.last_hash = block.hash();
         self.last_time = block.time_ns;
         self.accepted.insert(block.height, block.hash());
+        if block.height > ACCEPTED_WINDOW {
+            self.accepted.remove(&(block.height - ACCEPTED_WINDOW));
+        }
         if let Some(change) = set_change {
             self.pending = Some((block.height + SET_CHANGE_DELAY, NotarySet::from(change)));
         }

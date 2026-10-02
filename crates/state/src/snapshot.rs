@@ -1,0 +1,501 @@
+//! State images for snapshots (implementation plan, chunk 7).
+//!
+//! An [`Image`] is the state in committed form: every leaf's namespace,
+//! entity ID, encoded value and the version (height) it was last written
+//! at, plus the two things the tree doesn't commit to: channel keys, and the
+//! full notary set (only its hash is committed). It is maintained from each
+//! block's [`StateChanges`] alone, so a snapshot worker can keep one on its
+//! own thread and serialize it without pausing `apply`.
+//!
+//! [`restore`] rebuilds the [`State`] and the [`Committer`] from an image,
+//! recomputing every blinded value hash and all four subtree roots. It
+//! accepts the image only if the result matches the expected `state_root`,
+//! and only if re-encoding the rebuilt state gives back exactly the image's
+//! leaves. So everything but the secrets is checked against the commitment
+//! rather than trusted.
+
+use std::collections::BTreeMap;
+
+use book::{Book, Fees, OrderRef, Resting};
+use borsh::{BorshDeserialize, BorshSerialize};
+use merkle::{Blinding, Namespace, Tree, state_key};
+use types::hash::{Hash32, ProtocolHash};
+use types::order::Side;
+use types::system::{ChannelPolicy, MarketConfig, NotarySetChange};
+use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
+
+use crate::commit::{Committer, StateChanges, namespace, subtree};
+use crate::{Account, Balance, Channel, Leaf, Lock, Market, OrderKey, State, Window};
+
+/// One committed leaf.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ImageLeaf {
+    pub ns: u8,
+    pub id: Vec<u8>,
+    pub value: Vec<u8>,
+    /// The height it was last written at: the blinding version.
+    pub version: Height,
+}
+
+/// The serialized form of an [`Image`]: leaves in `(namespace, id)` order.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StateImage {
+    pub height: Height,
+    pub leaves: Vec<ImageLeaf>,
+    pub channel_keys: Vec<(ChannelId, [u8; 32])>,
+    pub notary_set: Option<NotarySetChange>,
+}
+
+/// The state in committed form, maintained from change sets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Image {
+    height: Height,
+    leaves: BTreeMap<(u8, Vec<u8>), (Vec<u8>, Height)>,
+    channel_keys: BTreeMap<ChannelId, [u8; 32]>,
+    notary_set: Option<NotarySetChange>,
+}
+
+impl Image {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn height(&self) -> Height {
+        self.height
+    }
+
+    pub fn len(&self) -> usize {
+        self.leaves.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    /// Applies one block's changes. Blocks must arrive in height order.
+    pub fn apply(&mut self, height: Height, changes: &StateChanges) {
+        assert!(height > self.height, "image updates must arrive in height order");
+        self.height = height;
+        for (ns, id, value) in changes.iter() {
+            match value {
+                Some(v) => {
+                    self.leaves.insert((ns, id.to_vec()), (v.to_vec(), height));
+                }
+                None => {
+                    self.leaves.remove(&(ns, id.to_vec()));
+                }
+            }
+        }
+        for (c, k) in &changes.channel_keys {
+            match k {
+                Some(k) => self.channel_keys.insert(*c, *k),
+                None => self.channel_keys.remove(c),
+            };
+        }
+        if let Some(n) = &changes.notary_set {
+            self.notary_set = Some(n.clone());
+        }
+    }
+
+    pub fn to_state_image(&self) -> StateImage {
+        StateImage {
+            height: self.height,
+            leaves: self
+                .leaves
+                .iter()
+                .map(|((ns, id), (value, version))| ImageLeaf {
+                    ns: *ns,
+                    id: id.clone(),
+                    value: value.clone(),
+                    version: *version,
+                })
+                .collect(),
+            channel_keys: self.channel_keys.iter().map(|(c, k)| (*c, *k)).collect(),
+            notary_set: self.notary_set.clone(),
+        }
+    }
+
+    /// Appends the borsh encoding of [`Image::to_state_image`] to `out`
+    /// without building it: one buffer instead of an allocation per leaf,
+    /// so a snapshot worker doesn't contend with `apply` for the allocator.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        fn bytes(out: &mut Vec<u8>, b: &[u8]) {
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        let leaf_bytes: usize = self
+            .leaves
+            .iter()
+            .map(|((_, id), (v, _))| 17 + id.len() + v.len())
+            .sum();
+        out.reserve(leaf_bytes + 64 + self.channel_keys.len() * 36);
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&(self.leaves.len() as u32).to_le_bytes());
+        for ((ns, id), (value, version)) in &self.leaves {
+            out.push(*ns);
+            bytes(out, id);
+            bytes(out, value);
+            out.extend_from_slice(&version.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.channel_keys.len() as u32).to_le_bytes());
+        for (c, k) in &self.channel_keys {
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(k);
+        }
+        borsh::to_writer(out, &self.notary_set).expect("encodable");
+    }
+
+    fn from_state_image(img: &StateImage) -> Self {
+        Image {
+            height: img.height,
+            leaves: img
+                .leaves
+                .iter()
+                .map(|l| ((l.ns, l.id.clone()), (l.value.clone(), l.version)))
+                .collect(),
+            channel_keys: img.channel_keys.iter().copied().collect(),
+            notary_set: img.notary_set.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The image can't be a state `apply` produced.
+    Malformed(&'static str),
+    /// The rebuilt tree's root isn't the one the image was expected to have.
+    RootMismatch { expected: Hash32, got: Hash32 },
+}
+
+fn malformed(why: &'static str) -> RestoreError {
+    RestoreError::Malformed(why)
+}
+
+fn de<T: BorshDeserialize>(bytes: &[u8], why: &'static str) -> Result<T, RestoreError> {
+    borsh::from_slice(bytes).map_err(|_| malformed(why))
+}
+
+/// What [`restore`] rebuilds.
+pub struct Restored {
+    pub state: State,
+    pub committer: Committer,
+    pub image: Image,
+}
+
+/// Rebuilds state, tree and image from a state image, and checks them
+/// against `expected_root`. `threads` only changes speed.
+pub fn restore(
+    blinding: Blinding,
+    img: &StateImage,
+    expected_root: &Hash32,
+    threads: usize,
+) -> Result<Restored, RestoreError> {
+    check_shape(img)?;
+    let committer = rebuild_tree(blinding, &img.leaves, threads);
+    let got = committer.roots().state_root;
+    if got != *expected_root {
+        return Err(RestoreError::RootMismatch {
+            expected: *expected_root,
+            got,
+        });
+    }
+    let state = rebuild_state(img)?;
+    check_encoding(&state, img, threads)?;
+    Ok(Restored {
+        state,
+        committer,
+        image: Image::from_state_image(img),
+    })
+}
+
+/// The phases of [`restore`], public for benchmarks: leaves sorted, unique,
+/// in known namespaces and with versions inside the image's history.
+pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
+    if img
+        .leaves
+        .windows(2)
+        .any(|w| (w[0].ns, &w[0].id) >= (w[1].ns, &w[1].id))
+    {
+        return Err(malformed("leaves not sorted or not unique"));
+    }
+    if img.leaves.iter().any(|l| !(1..=7).contains(&l.ns)) {
+        return Err(malformed("unknown namespace"));
+    }
+    if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
+        return Err(malformed("leaf version outside the image's history"));
+    }
+    Ok(())
+}
+
+/// Every leaf of `state` must re-encode to exactly what `img` committed,
+/// and the state must hold no entity the image doesn't.
+pub fn check_encoding(state: &State, img: &StateImage, threads: usize) -> Result<(), RestoreError> {
+    let all = state.leaf_list();
+    // Each present leaf must be in the image with the same bytes. State
+    // entities are distinct, so equal counts make this a bijection.
+    let check = |chunk: &[Leaf]| -> Result<usize, RestoreError> {
+        let mut present = 0;
+        for leaf in chunk {
+            let (ns, id, value) = state.leaf_value(*leaf);
+            let Some(value) = value else { continue };
+            let i = img
+                .leaves
+                .binary_search_by(|l| (l.ns, l.id.as_slice()).cmp(&(ns as u8, id.as_slice())))
+                .map_err(|_| malformed("state has a leaf the image lacks"))?;
+            if img.leaves[i].value != value {
+                return Err(malformed("leaf doesn't re-encode to its committed value"));
+            }
+            present += 1;
+        }
+        Ok(present)
+    };
+    let threads = threads.clamp(1, all.len().max(1));
+    let per = all.len().div_ceil(threads).max(1);
+    let counts: Vec<Result<usize, RestoreError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = all.chunks(per).map(|c| s.spawn(move || check(c))).collect();
+        handles.into_iter().map(|h| h.join().expect("check thread")).collect()
+    });
+    let mut present = 0;
+    for c in counts {
+        present += c?;
+    }
+    if present != img.leaves.len() {
+        return Err(malformed("image has leaves the state can't represent"));
+    }
+    Ok(())
+}
+
+/// Hashes every leaf (in parallel) and builds the four subtrees.
+pub fn rebuild_tree(blinding: Blinding, leaves: &[ImageLeaf], threads: usize) -> Committer {
+    let hash = |chunk: &[ImageLeaf]| -> Vec<(usize, [u8; 32], Hash32)> {
+        chunk
+            .iter()
+            .map(|l| {
+                let key = state_key::<ProtocolHash>(namespace(l.ns), &l.id);
+                (
+                    subtree(l.ns),
+                    key,
+                    blinding.value_hash::<ProtocolHash>(&key, l.version, &l.value),
+                )
+            })
+            .collect()
+    };
+    let threads = threads.clamp(1, leaves.len().max(1));
+    let hashed: Vec<(usize, [u8; 32], Hash32)> = if threads == 1 {
+        hash(leaves)
+    } else {
+        let per = leaves.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = leaves.chunks(per).map(|c| s.spawn(move || hash(c))).collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("hashing thread"))
+                .collect()
+        })
+    };
+    let mut parts: [Vec<([u8; 32], Hash32)>; 4] = Default::default();
+    for (t, k, v) in hashed {
+        parts[t].push((k, v));
+    }
+    let trees = std::thread::scope(|s| {
+        let handles: Vec<_> = parts
+            .iter_mut()
+            .map(|p| {
+                s.spawn(move || {
+                    p.sort_unstable_by_key(|a| a.0);
+                    Tree::from_sorted(p)
+                })
+            })
+            .collect();
+        let mut out = handles.into_iter().map(|h| h.join().expect("tree thread"));
+        std::array::from_fn(|_| out.next().expect("four subtrees"))
+    });
+    Committer { trees, blinding }
+}
+
+/// Rebuilds the state from leaves, with cross-checks the root can't make.
+pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
+    let mut s = State::new();
+    s.dirty.clear();
+    s.height = img.height;
+    let by_ns = |ns: Namespace| img.leaves.iter().filter(move |l| l.ns == ns as u8);
+
+    for l in by_ns(Namespace::Global) {
+        if !l.id.is_empty() {
+            return Err(malformed("global leaf with an ID"));
+        }
+        let (admin_seq, next_channel, policy, notary_hash): (u64, ChannelId, ChannelPolicy, Option<Hash32>) =
+            de(&l.value, "global leaf")?;
+        if notary_hash != img.notary_set.as_ref().map(|n| n.set_hash()) {
+            return Err(malformed("notary set doesn't match its committed hash"));
+        }
+        s.admin_seq = admin_seq;
+        s.next_channel = next_channel;
+        s.policy = policy;
+        s.notary_set = img.notary_set.clone();
+    }
+
+    // IDs are little-endian, so leaves aren't in numeric order.
+    let mut accounts = BTreeMap::new();
+    for l in by_ns(Namespace::Account) {
+        let id: AccountId = de(&l.id, "account ID")?;
+        let (pubkey, high, used, channels): (PublicKey, u64, u64, u16) = de(&l.value, "account leaf")?;
+        let account = Account {
+            pubkey,
+            nonces: Window { high, used },
+            channels,
+        };
+        accounts.insert(id, account);
+    }
+    for (i, (id, a)) in accounts.into_iter().enumerate() {
+        if id as usize != i {
+            return Err(malformed("account IDs not contiguous"));
+        }
+        s.accounts.push(a);
+    }
+
+    for l in by_ns(Namespace::Balance) {
+        let k: (AccountId, AssetId) = de(&l.id, "balance ID")?;
+        let (free, locked): (u128, u128) = de(&l.value, "balance leaf")?;
+        s.balances.insert(k, Balance { free, locked });
+    }
+
+    let mut next_seqs = BTreeMap::new();
+    for l in by_ns(Namespace::Market) {
+        let id: MarketId = de(&l.id, "market ID")?;
+        let (config, oracle_price, next_seq): (MarketConfig, Option<u64>, u64) = de(&l.value, "market leaf")?;
+        if config.market != id {
+            return Err(malformed("market leaf under the wrong ID"));
+        }
+        let fees = Fees {
+            maker_bps: config.maker_fee_bps,
+            taker_bps: config.taker_fee_bps,
+        };
+        fees.validate().map_err(malformed)?;
+        next_seqs.insert(id, next_seq);
+        s.markets.insert(
+            id,
+            Market {
+                config,
+                book: Book::new(id, fees),
+                oracle_price,
+            },
+        );
+    }
+
+    let mut resting: BTreeMap<MarketId, Vec<Resting>> = BTreeMap::new();
+    for l in by_ns(Namespace::Order) {
+        let (market, k): (MarketId, OrderKey) = de(&l.id, "order ID")?;
+        let (side, price_ticks, qty_lots, expiry_height, seq, lock): (u8, u64, u64, u32, u64, u128) =
+            de(&l.value, "order leaf")?;
+        let cfg = &s
+            .markets
+            .get(&market)
+            .ok_or(malformed("order in an unknown market"))?
+            .config;
+        let (side, asset) = match side {
+            0 => (Side::Bid, cfg.quote_asset),
+            1 => (Side::Ask, cfg.base_asset),
+            _ => return Err(malformed("order side")),
+        };
+        if k.account as usize >= s.accounts.len() || s.resting.insert(k, market).is_some() {
+            return Err(malformed("order for an unknown account, or in two markets"));
+        }
+        s.locks.insert(k, Lock { asset, amount: lock });
+        resting.entry(market).or_default().push(Resting {
+            order: OrderRef {
+                account: k.account,
+                id: k.id,
+            },
+            side,
+            price_ticks,
+            qty_lots,
+            expiry_height,
+            seq,
+        });
+    }
+    for (id, m) in s.markets.iter_mut() {
+        let orders = resting.remove(id).unwrap_or_default();
+        m.book = Book::restore(*id, m.book.fees(), next_seqs[id], orders).map_err(malformed)?;
+    }
+
+    let keys: BTreeMap<ChannelId, [u8; 32]> = img.channel_keys.iter().copied().collect();
+    if keys.len() != img.channel_keys.len() {
+        return Err(malformed("duplicate channel key"));
+    }
+    for l in by_ns(Namespace::Channel) {
+        let id: ChannelId = de(&l.id, "channel ID")?;
+        let (account, active_from, expires_at, last_used, high, used): (AccountId, Height, Height, Height, u64, u64) =
+            de(&l.value, "channel leaf")?;
+        let key = *keys.get(&id).ok_or(malformed("channel without its key"))?;
+        if account as usize >= s.accounts.len() || id >= s.next_channel {
+            return Err(malformed("channel for an unknown account, or past next_channel"));
+        }
+        s.channels.insert(
+            id,
+            Channel {
+                account,
+                key,
+                active_from,
+                expires_at,
+                last_used,
+                seqs: Window { high, used },
+            },
+        );
+        s.channel_expiry.insert((expires_at, id));
+    }
+    if keys.len() != s.channels.len() {
+        return Err(malformed("key for a channel that isn't open"));
+    }
+
+    for l in by_ns(Namespace::Deposit) {
+        let id: u64 = de(&l.id, "deposit ID")?;
+        if !l.value.is_empty() {
+            return Err(malformed("deposit leaf value"));
+        }
+        s.deposits.insert(id);
+    }
+
+    // Cross-checks the root can't catch on its own: derived indexes agree.
+    let mut locked: BTreeMap<(AccountId, AssetId), u128> = BTreeMap::new();
+    for (k, l) in &s.locks {
+        *locked.entry((k.account, l.asset)).or_default() += l.amount;
+    }
+    let balance_locks: BTreeMap<(AccountId, AssetId), u128> = s
+        .balances
+        .iter()
+        .filter(|(_, b)| b.locked > 0)
+        .map(|(k, b)| (*k, b.locked))
+        .collect();
+    locked.retain(|_, v| *v > 0);
+    if locked != balance_locks {
+        return Err(malformed("locked balances don't match order locks"));
+    }
+    let mut per_account: BTreeMap<AccountId, u16> = BTreeMap::new();
+    for c in s.channels.values() {
+        *per_account.entry(c.account).or_default() += 1;
+    }
+    if s.accounts
+        .iter()
+        .enumerate()
+        .any(|(i, a)| a.channels != per_account.get(&(i as AccountId)).copied().unwrap_or(0))
+    {
+        return Err(malformed("channel counts don't match open channels"));
+    }
+    Ok(s)
+}
+
+impl State {
+    /// Every leaf the state could hold, in no particular order.
+    fn leaf_list(&self) -> Vec<Leaf> {
+        let mut all: Vec<Leaf> = Vec::new();
+        all.extend(self.balances.keys().map(|(a, asset)| Leaf::Balance(*a, *asset)));
+        all.extend((0..self.accounts.len()).map(|a| Leaf::Account(a as AccountId)));
+        all.extend(self.resting.iter().map(|(k, m)| Leaf::Order(*m, *k)));
+        all.extend(self.markets.keys().map(|m| Leaf::Market(*m)));
+        all.extend(self.channels.keys().map(|c| Leaf::Channel(*c)));
+        all.push(Leaf::Global);
+        all.extend(self.deposits.iter().map(|d| Leaf::Deposit(*d)));
+        all
+    }
+}

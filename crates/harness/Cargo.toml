@@ -27,9 +27,11 @@ sequencer.workspace = true
 notary.workspace = true
 lightclient.workspace = true
 sim.workspace = true
+td-node.workspace = true
 detrand.workspace = true
 hdrhistogram.workspace = true
 clap.workspace = true
+borsh.workspace = true
 
 [lints]
 workspace = true

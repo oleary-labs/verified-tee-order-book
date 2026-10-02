@@ -9,7 +9,17 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0–6 are in place: the test and measurement harness, wire formats and canonical encoding, the matching core, the state machine, the state tree, crypto ingress, and ingress, ordering and data availability (with a deterministic simulator). Commitments, snapshots and replicas (chunk 7) is next.
+Chunks 0–7 are in place:
+- the test and measurement harness;
+- wire formats and canonical encoding;
+- the matching core;
+- the state machine;
+- the state tree;
+- crypto ingress;
+- ingress, ordering and data availability, with a deterministic simulator;
+- commitments, encrypted snapshots and replicas.
+
+Market data and client sessions (chunk 8) is next.
 
 ## Layout
 
@@ -31,6 +41,7 @@ Chunks 0–6 are in place: the test and measurement harness, wire formats and ca
 | `crates/sequencer` | Batch producer: admission checks, batching, durable log, receipts |
 | `crates/notary` | Notary batch store: verification, equivocation, proposals, availability check, gap repair |
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
+| `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |

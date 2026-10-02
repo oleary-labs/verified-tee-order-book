@@ -5,6 +5,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
+
+mod recovery;
 use faults::{FaultPlan, FaultyWriter, Injector};
 use loadgen::{MockConfig, MockTarget, NullTarget, RunOptions, Schedule, Stall};
 use replay::blocks::{BlockRule, LogBlocks};
@@ -130,6 +132,18 @@ enum Cmd {
         markets: u16,
         #[arg(long, default_value_t = 1_000)]
         accounts: u32,
+    },
+    /// Snapshot size and cost, recovery time by phase, replay cost per
+    /// block, and apply slowdown under a concurrent snapshot.
+    RecoveryBench {
+        /// Live order counts, comma-separated.
+        #[arg(long, value_delimiter = ',', default_value = "100000,1000000")]
+        orders: Vec<usize>,
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Inputs per steady-state block (half cancels, half places).
+        #[arg(long, default_value_t = 20_000)]
+        block: usize,
     },
     /// Measure the cost of recording one stage-trace event.
     TraceBench {
@@ -319,6 +333,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::RecoveryBench { orders, threads, block } => recovery::run(&orders, threads, block)?,
         Cmd::OrderingBench => ordering_bench()?,
         Cmd::SimLatency => sim_latency(),
         Cmd::IngressBench { block } => ingress_bench(block)?,

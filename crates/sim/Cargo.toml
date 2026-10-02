@@ -11,13 +11,13 @@ types.workspace = true
 crypto.workspace = true
 sequencer.workspace = true
 notary.workspace = true
-lightclient.workspace = true
 ingress.workspace = true
 state.workspace = true
 merkle.workspace = true
 adapter.workspace = true
 workload.workspace = true
 detrand.workspace = true
+td-node.workspace = true
 
 [lints]
 workspace = true

@@ -303,6 +303,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Replicas that agree, survive restarts, and catch divergence at the height where it happens.
 
+**Status.** Built; gates pass, including 10,000 seeded simulation runs with three replicas restarting from snapshots (some corrupted). The replica (`td-node`) is a sans-IO library run by tests and the simulator; a networked, pipelined process arrives with chunks 8 and 10. Restore takes 0.75 s at 1M live orders; under full load, a replica whose snapshot is 150 blocks old is caught up in about 13 s. At 10M live orders, writing a snapshot slows `apply` by about half while it runs. Results are in [`bench/results/chunk7`](bench/results/chunk7/results.md).
+
 **Build**
 
 - `td-node` running outside TDX: the stream-in, pre-validate, apply, commit and sign pipeline, with signed `BlockCommitment`s.

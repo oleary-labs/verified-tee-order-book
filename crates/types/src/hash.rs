@@ -113,6 +113,8 @@ pub enum Domain {
     StateNode,
     StateEmpty,
     StateRoot,
+    /// What replicas compare to detect divergence.
+    Agreement,
 }
 
 impl Domain {
@@ -145,10 +147,11 @@ impl Domain {
             Domain::StateNode => b"vtob/v1/state-node",
             Domain::StateEmpty => b"vtob/v1/state-empty",
             Domain::StateRoot => b"vtob/v1/state-root",
+            Domain::Agreement => b"vtob/v1/agreement",
         }
     }
 
-    pub const ALL: [Domain; 27] = [
+    pub const ALL: [Domain; 28] = [
         Domain::Order,
         Domain::ChannelOrder,
         Domain::AccountOp,
@@ -176,6 +179,7 @@ impl Domain {
         Domain::StateNode,
         Domain::StateEmpty,
         Domain::StateRoot,
+        Domain::Agreement,
     ];
 }
 

@@ -2,7 +2,7 @@
 
 How the system is deployed, sized and run. The [design doc](verified-tee-order-book-design.md) explains what the system is and why it is correct; this doc holds the numbers and procedures an operator needs, and links back for the reasoning. Figures marked *measured* come from the benchmarks in [`bench/results/`](bench/results/); everything else is an estimate to be replaced as measurements arrive.
 
-Status: started during the chunk 6 operational review. Sections marked **TBD** are placeholders for topics still to discuss.
+Status: started during the chunk 6 operational review; restarts, snapshots, monitoring and the divergence runbook updated with chunk 7. Sections marked **TBD** are placeholders for topics still to discuss.
 
 ## Topology
 
@@ -48,8 +48,10 @@ Starting points per role, at a target of 100k tx/s (95% channel orders). Replace
 | --- | --- | --- | --- |
 | Sequencer | 2–4 cores (one producer thread plus networking) | Egress about 90 Mbps × notary count | Durable batch log, fsync per batch: low-latency persistent disk |
 | Notary | 2–4 cores | About 90 Mbps in, plus serving TD replicas and peers | About 11 MB/s written; about 1 TB/day; a 24–72 hour hot window is 1–3 TB |
-| TD replica | 2 for `apply` and commit, plus 1 pre-validation core per ~150k tx/s (x86: per ~75k) | About 90 Mbps in | Snapshots only, written to object storage |
+| TD replica | 2 for `apply` and commit, 1 for the snapshot worker, plus 1 pre-validation core per ~150k tx/s (x86: per ~75k) | About 90 Mbps in | Snapshots only, written to object storage: about 76 bytes per state leaf (79 MB at 1M live orders) every snapshot interval |
 | Object storage | — | — | About 1 TB/day per copy of the archive |
+
+TD memory is dominated by state: in chunk 7's benchmark, peak resident memory was about 1.7 GB at 1M live orders and 8.8 GB at 10M, including the snapshot worker's copy of the state and a restore.
 
 TD replicas run on GCP confidential VMs with Intel TDX (C3 family). Confirm zone availability before choosing regions. TDX VMs cannot be live-migrated, so host maintenance restarts them; see Restarts.
 
@@ -90,28 +92,51 @@ Open:
 
 Procedures are in the design doc (Persistence, restarts and upgrades; Replicas, replay and recovery). Operator summary:
 
-- **TD restart** (maintenance or crash): move the serving role to a caught-up replica, let clients reconnect and re-attest, then the restarted TD attests, receives keys, restores the latest snapshot, replays to the head, and rejoins as a verifier. Recovery time is snapshot load plus tree rebuild plus replay of up to N blocks; to be measured in chunk 7.
+- **TD restart** (maintenance or crash): the router moves the serving role to a caught-up replica; clients see about a query timeout plus a reconnect (140 ms modeled). The restarted TD:
+  1. attests and receives keys;
+  2. restores the newest snapshot that verifies (older ones, then genesis, if it doesn't);
+  3. asks notaries for the latest decided height;
+  4. replays to the head, and rejoins as a verifier.
+
+  It serves no client until it is caught up. Measured under 100k inputs/s of new blocks (Apple M4):
+
+  | Live orders | Restore | Caught up, snapshot 150 blocks (30 s) old |
+  | --- | --- | --- |
+  | 1M | 0.75 s | about 13 s |
+  | 10M | 10.2 s | about 55 s |
 - **Code upgrade** (blue/green): announce the new measurement and a switch height H in a finalized block; boot new TDs early in shadow mode; they take over signing at H.
 - **Notary restart:** a notary that was down catches up by fetching missing batches from peers, falling back to the archive. It cannot vote on a block until it holds every referenced batch.
 - **Sequencer restart:** recovers its sequence number and chain head from its durable log. Receipts are only issued for logged batches, so none are lost.
 
-**TBD:** snapshot interval N, KMS availability requirements, key rotation cadence, notary-set changes.
+**Snapshot interval:** every 150 blocks (30 s) proposed. Shorter intervals shorten catch-up roughly in proportion and cost one snapshot write each. At 10M live orders, a snapshot write slowed `apply` by about half for the 2 s it took on a laptop; check this on production hardware before choosing an interval for very large books.
+
+**TBD:** KMS availability requirements, key rotation cadence, notary-set changes.
 
 ## Monitoring
 
-**TBD**, to be filled in with chunk 7. Candidate signals:
+Signals, with what chunk 7 adds marked as such. Thresholds are **TBD** until real deployments give baselines.
 
-- Sequencer: batch cut lag, log fsync latency, admission rejections by reason, egress utilization.
-- Notaries: rounds that needed a propose timeout, batch fetches on miss, hot-window disk usage, decision latency.
-- TD replicas: pre-validation backlog, `apply` time per block, commit lag, height behind the head, commitment mismatches between replicas (page immediately: halt signing).
-- End to end: submission-to-finality p50 and p99, from client-side probes.
+- **Sequencer:** batch cut lag, log fsync latency, admission rejections by reason, egress utilization.
+- **Notaries:** rounds that needed a propose timeout, batch fetches on miss, hot-window disk usage, decision latency.
+- **TD replicas:** pre-validation backlog, `apply` time per block, commit lag, height behind the head.
+- **Divergence (chunk 7): page immediately.** A replica halted with `Divergence { height }`, or any two replicas signed different results for one height. Every replica stops signing; nothing further is committed until an operator resolves it (see runbooks).
+- **Snapshots (chunk 7):** age of the newest snapshot, against the interval; write failures; snapshots skipped at restore and why (corruption or a failed decrypt points at storage or key problems).
+- **Restarts (chunk 7):** time from restart to caught up. Alert if it exceeds the budget, since that means replay isn't outrunning new blocks.
+- **Serving (chunk 7):** which replica serves, failovers, and client query failures.
+- **End to end:** submission-to-finality p50 and p99, from client-side probes.
 
 ## Failure runbooks
 
-**TBD.** To cover: sequencer down (clients fall back to direct submission to notaries), notary down or withholding data, TD replica divergence, KMS unavailable during a restart, Intel TCB status downgrade.
+**TD replica divergence** (chunk 7). All replicas halt signing at the first divergent height.
+1. Keep them halted; don't restart them blindly.
+2. Restore the last snapshot before that height on a fresh TD of each build involved, and replay through the divergent height.
+3. The replica whose commitments the fresh replay reproduces is correct; the other has a nondeterminism bug or a fault.
+4. Fix or replace it, then resume from the agreed state.
+
+**TBD.** To cover: sequencer down (clients fall back to direct submission to notaries), notary down or withholding data, KMS unavailable during a restart, Intel TCB status downgrade.
 
 ## Data retention
 
 - **Notaries:** 24–72 hour hot window (proposed), longer than the TD snapshot interval so any replica can restore and replay from notaries.
 - **Archive:** older batches in object storage, addressed by content hash; finalized blocks make them self-verifying. About 1 TB/day at 100k tx/s; encrypted data doesn't compress.
-- **Snapshots:** encrypted, in object storage. Retention **TBD** (at least the hot window).
+- **Snapshots:** encrypted, in object storage. Keep at least the last few (recovery falls back past corrupt ones), and keep snapshots at least as long as the notaries' hot window, so a replica can always restore and replay from notaries. Longer retention **TBD**.

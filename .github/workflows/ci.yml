@@ -50,6 +50,8 @@ jobs:
           ./target/release/vtob diff "$T/r1.trace" "$T/debug.trace"
       # Simulation (chunk 6): more seeded runs with random faults than the default 300.
       - run: SIM_RUNS=2000 cargo test --release -p sim --test gates random_faults
+      # Recovery (chunk 7): snapshot and restore costs at 100k and 1M live orders. Informational.
+      - run: cargo run --release -q -p harness -- recovery-bench --orders 100000,1000000 --threads 4
       # Ingress (chunk 5): crypto primitive costs and pre-validation scaling. Informational.
       - run: cargo run --release -q -p harness -- ingress-bench --block 20000
       # Hash spike (chunk 1): SHA-256 vs BLAKE3 on this runner's CPU. Informational.
@@ -60,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [workload_log, trace, fault_plan, types_decode, state_apply, ingress_prevalidate]
+        target: [workload_log, trace, fault_plan, types_decode, state_apply, ingress_prevalidate, snapshot_restore]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

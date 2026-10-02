@@ -1,0 +1,26 @@
+[package]
+name = "td-node"
+description = "The TD node outside TDX: verify, pre-validate, apply, commit and sign; encrypted snapshots; divergence checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+state.workspace = true
+merkle.workspace = true
+lightclient.workspace = true
+ingress.workspace = true
+crypto.workspace = true
+faults.workspace = true
+borsh.workspace = true
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+adapter.workspace = true
+workload.workspace = true
+detrand.workspace = true
+
+[lints]
+workspace = true
