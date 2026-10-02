@@ -1,0 +1,23 @@
+[package]
+name = "sim"
+description = "Deterministic discrete-event simulation of ingress, ordering, data availability and TD replicas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+sequencer.workspace = true
+notary.workspace = true
+lightclient.workspace = true
+ingress.workspace = true
+state.workspace = true
+merkle.workspace = true
+adapter.workspace = true
+workload.workspace = true
+detrand.workspace = true
+
+[lints]
+workspace = true

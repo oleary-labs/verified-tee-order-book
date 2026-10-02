@@ -95,6 +95,12 @@ enum Cmd {
         #[arg(long)]
         large: bool,
     },
+    /// Measure ordering-path CPU costs: batch production, durable logging,
+    /// batch verification, the availability check, certificate verification.
+    OrderingBench,
+    /// Modeled latency from the simulator across batch intervals, block
+    /// targets, round trips and propose timeouts.
+    SimLatency,
     /// Measure crypto primitives and parallel pre-validation throughput.
     IngressBench {
         /// Transactions per block for the pre-validation runs.
@@ -313,6 +319,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("{report}");
         }
         Cmd::HashSpike => hash_spike(),
+        Cmd::OrderingBench => ordering_bench()?,
+        Cmd::SimLatency => sim_latency(),
         Cmd::IngressBench { block } => ingress_bench(block)?,
         Cmd::StateBench {
             profile,
@@ -861,4 +869,219 @@ fn ingress_bench(block: usize) -> Result<()> {
         println!("{row}");
     }
     Ok(())
+}
+
+fn ordering_bench() -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crypto::client::OrderChannel;
+    use crypto::sig::Keypair;
+    use lightclient::LightClient;
+    use notary::Store;
+    use sequencer::{Config as PCfg, FileLog, MemLog, Producer, RateLimit};
+    use types::block::{BatchRef, Block, CommitCertificate, FinalizedBlock, Vote};
+    use types::order::{OrderBody, OrderKind, Side, SideKind, Stp};
+    use types::system::NotaryInfo;
+
+    let chain = adapter::TEST_CHAIN;
+    let cfg = |p: u16| PCfg {
+        producer: p,
+        chain,
+        interval_ns: 20_000_000,
+        max_txs: 5_000,
+        epochs: BTreeSet::from([1]),
+        per_source: RateLimit {
+            capacity: u64::MAX / 2_000,
+            per_sec: u64::MAX / 2_000,
+        },
+    };
+    // 113-byte channel envelopes, the primary path.
+    let key = Keypair::from_seed([1; 32]);
+    let mut ch = OrderChannel::new(1, [7; 32]);
+    let body = OrderBody::Place {
+        market: 0,
+        side_kind: SideKind::new(Side::Bid, OrderKind::Limit, Stp::CancelTaker),
+        price_ticks: 100,
+        qty_lots: 1,
+    };
+    let txs: Vec<_> = (0..60_000).map(|_| ch.order(&chain, &key, u32::MAX, body)).collect();
+
+    println!("== sequencer: admit + cut + sign + data_root, 3,000-tx batches (113-byte channel orders), one core");
+    let mut p = Producer::recover(cfg(0), Keypair::from_seed([2; 32]), MemLog::default())?;
+    p.authorize_channel(1, 1);
+    let t = Instant::now();
+    let mut batches = Vec::new();
+    for (i, tx) in txs.iter().enumerate() {
+        p.submit(tx.clone(), 1, i as u64).map_err(|e| format!("{e:?}"))?;
+        if (i + 1) % 3_000 == 0 {
+            batches.push(p.poll(u64::MAX / 2)?.expect("cut").batch);
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "{:.0}k tx/s ({:.1} ms per 3,000-tx batch)",
+        txs.len() as f64 / secs / 1e3,
+        secs * 1e3 / batches.len() as f64
+    );
+
+    let dir = std::env::temp_dir().join(format!("vtob-bench-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let mut lat = stagetrace::new_histogram();
+    let mut log = FileLog::open(&dir.join("batches.log"))?;
+    for b in &batches {
+        let t = Instant::now();
+        sequencer::BatchLog::append(&mut log, b)?;
+        lat.saturating_record(t.elapsed().as_nanos() as u64);
+    }
+    std::fs::remove_dir_all(&dir)?;
+    println!(
+        "durable log append + fsync, ~340 KB batch: {}",
+        stagetrace::summarize(&lat)
+    );
+
+    println!("== notary");
+    let producers = BTreeMap::from([(0u16, p.public_key())]);
+    let mut store = Store::new(chain, producers, 16);
+    let t = Instant::now();
+    for b in &batches {
+        store.insert(b.clone()).map_err(|e| format!("{e:?}"))?;
+    }
+    println!(
+        "verify + store a 3,000-tx batch: {:.2} ms",
+        t.elapsed().as_secs_f64() * 1e3 / batches.len() as f64
+    );
+    let refs: Vec<BatchRef> = batches.iter().take(11).map(|b| BatchRef::of(&b.header)).collect();
+    let n = 10_000;
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(store.check(&refs));
+    }
+    println!(
+        "availability check, 11-batch proposal: {:.1} us",
+        t.elapsed().as_nanos() as f64 / n as f64 / 1e3
+    );
+
+    println!("== light client: certificate verification (2/3 + 1 signatures, batch-verified)");
+    for size in [1usize, 4, 16, 100] {
+        let keys: Vec<Keypair> = (0..size)
+            .map(|i| Keypair::from_seed([(i % 250) as u8 + 3; 32]))
+            .collect();
+        let infos: Vec<NotaryInfo> = keys
+            .iter()
+            .map(|k| NotaryInfo {
+                pubkey: k.public(),
+                power: 1,
+            })
+            .collect();
+        let lc = LightClient::new(chain, &infos, BTreeMap::new());
+        let block = Block {
+            height: 1,
+            prev_hash: [0; 32],
+            time_ns: 1,
+            notary_set_hash: lc.notary_set_hash(),
+            batches: refs.clone(),
+        };
+        let vote = Vote {
+            height: 1,
+            round: 0,
+            block_hash: block.hash(),
+        };
+        let msg = vote.signing_message(&chain);
+        let signers = size * 2 / 3 + 1;
+        let sigs = (0..signers).map(|i| (i as u16, keys[i].sign(&msg))).collect();
+        let fb = FinalizedBlock {
+            cert: CommitCertificate {
+                height: 1,
+                round: 0,
+                block_hash: block.hash(),
+                sigs,
+            },
+            block,
+        };
+        let reps = 200;
+        let t = Instant::now();
+        for _ in 0..reps {
+            assert_eq!(lc.verify(&fb), lightclient::Verdict::Accept);
+        }
+        println!(
+            "{size:>3} notaries ({signers} signatures): {:.2} ms",
+            t.elapsed().as_secs_f64() * 1e3 / reps as f64
+        );
+    }
+    Ok(())
+}
+
+fn sim_latency() {
+    use sim::{Config, Faults, MS, run};
+
+    fn pct(mut v: Vec<u64>, q: f64) -> f64 {
+        v.sort_unstable();
+        v[((v.len() - 1) as f64 * q) as usize] as f64 / 1e6
+    }
+    fn latencies(cfg: Config, seeds: u64) -> (Vec<u64>, Vec<u64>) {
+        let (mut rec, mut fin) = (vec![], vec![]);
+        for seed in 0..seeds {
+            let r = run(Config { seed, ..cfg.clone() });
+            for t in &r.txs {
+                if let Some(a) = t.receipt_at {
+                    rec.push(a - t.submitted_at);
+                }
+                if let Some(a) = t.finalized_at {
+                    fin.push(a - t.submitted_at);
+                }
+            }
+        }
+        (rec, fin)
+    }
+    let row = |label: &str, (rec, fin): (Vec<u64>, Vec<u64>)| {
+        println!(
+            "{label:<44} receipt p50 {:6.1} p99 {:6.1} | final p50 {:6.1} p99 {:6.1} p99.9 {:6.1} ms",
+            pct(rec.clone(), 0.5),
+            pct(rec, 0.99),
+            pct(fin.clone(), 0.5),
+            pct(fin.clone(), 0.99),
+            pct(fin, 0.999)
+        )
+    };
+    println!("Modeled latency (simulation; 4 notaries; submit to receipt and to decision). 20 seeds each.");
+    for interval in [10u64, 20, 50] {
+        row(
+            &format!("batch {interval} ms, block 200 ms, RTT 2 ms"),
+            latencies(
+                Config {
+                    batch_interval_ns: interval * MS,
+                    ..Config::default()
+                },
+                20,
+            ),
+        );
+    }
+    for (target, one_way) in [(200u64, 1u64), (200, 25), (500, 1), (500, 25)] {
+        let cfg = Config {
+            block_target_ns: target * MS,
+            one_way_ns: one_way * MS,
+            receipt_timeout_ns: (150 + 4 * one_way) * MS,
+            ..Config::default()
+        };
+        row(
+            &format!("batch 20 ms, block {target} ms, RTT {} ms", 2 * one_way),
+            latencies(cfg, 20),
+        );
+    }
+    for timeout in [300u64, 500, 3_000] {
+        let faults = Faults {
+            notary_down: vec![(1, 0, u64::MAX)],
+            ..Faults::default()
+        };
+        let cfg = Config {
+            propose_timeout_ns: timeout * MS,
+            faults,
+            finality_timeout_ns: (timeout + 2_000) * MS,
+            ..Config::default()
+        };
+        row(
+            &format!("one notary offline, propose timeout {timeout} ms"),
+            latencies(cfg, 20),
+        );
+    }
 }

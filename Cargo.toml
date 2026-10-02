@@ -24,6 +24,10 @@ merkle = { path = "crates/merkle" }
 state = { path = "crates/state" }
 crypto = { path = "crates/crypto" }
 ingress = { path = "crates/ingress" }
+sequencer = { path = "crates/sequencer" }
+notary = { path = "crates/notary" }
+lightclient = { path = "crates/lightclient" }
+sim = { path = "crates/sim" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

@@ -654,9 +654,13 @@ dependencies = [
  "faults",
  "hdrhistogram",
  "ingress",
+ "lightclient",
  "loadgen",
  "merkle",
+ "notary",
  "replay",
+ "sequencer",
+ "sim",
  "stagetrace",
  "state",
  "types",
@@ -807,6 +811,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "lightclient"
+version = "0.1.0"
+dependencies = [
+ "adapter",
+ "crypto",
+ "sequencer",
+ "types",
+]
+
+[[package]]
 name = "loadgen"
 version = "0.1.0"
 dependencies = [
@@ -826,6 +840,16 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "detrand",
+ "types",
+]
+
+[[package]]
+name = "notary"
+version = "0.1.0"
+dependencies = [
+ "adapter",
+ "crypto",
+ "sequencer",
  "types",
 ]
 
@@ -1054,6 +1078,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
+name = "sequencer"
+version = "0.1.0"
+dependencies = [
+ "adapter",
+ "borsh",
+ "crypto",
+ "types",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1125,6 +1159,23 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sim"
+version = "0.1.0"
+dependencies = [
+ "adapter",
+ "crypto",
+ "detrand",
+ "ingress",
+ "lightclient",
+ "merkle",
+ "notary",
+ "sequencer",
+ "state",
+ "types",
+ "workload",
+]
 
 [[package]]
 name = "slab"

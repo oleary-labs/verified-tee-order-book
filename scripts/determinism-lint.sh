@@ -5,7 +5,7 @@
 # exempted with a `det-allow: <reason>` comment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-crates=(crates/types/src crates/book/src crates/merkle/src crates/state/src)
+crates=(crates/types/src crates/book/src crates/merkle/src crates/state/src crates/sequencer/src crates/notary/src crates/lightclient/src)
 pattern='\bHash(Map|Set)\b|RandomState|\bf(32|64)\b|SystemTime|\bInstant\b|thread_rng|\brand::'
 hits=$(grep -rnE "$pattern" "${crates[@]}" | grep -v 'det-allow:' || true)
 if [ -n "$hits" ]; then

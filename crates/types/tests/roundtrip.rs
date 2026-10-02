@@ -176,7 +176,9 @@ fn finalized(r: &mut Rng) -> FinalizedBlock {
         prev_hash: arr(r),
         time_ns: r.next_u64(),
         notary_set_hash: arr(r),
-        batches: (0..r.below(5)).map(|_| batch(r).header).collect(),
+        batches: (0..r.below(5))
+            .map(|_| types::block::BatchRef::of(&batch(r).header))
+            .collect(),
     };
     let sigs = sorted_indices(r, 8).into_iter().map(|i| (i, arr(r))).collect();
     let cert = CommitCertificate {

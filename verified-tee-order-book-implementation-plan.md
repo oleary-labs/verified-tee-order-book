@@ -258,6 +258,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** The ingress and ordering design from the design doc, end to end with a notary set of one: a sequencer that pushes signed batches and issues receipts; a notary that persists batches, enforces the availability and inclusion rules and finalizes blocks of batch references; and a TD-side light client that treats the output exactly like Malachite's. The Malachite prototype's batch-design measurements (see the design doc) are the reference these are compared against.
 
+**Status.** Built; gates pass, including 10,000 seeded runs with random faults (375,660 decided heights, no TD divergence, nothing unavailable finalized, every transaction delivered). Consensus is modeled in the simulator, not run; Malachite arrives in chunk 12. Latency figures are modeled; CPU costs are measured. Results are in [`bench/results/chunk6`](bench/results/chunk6/results.md).
+
 **Build**
 
 - `types`: blocks carry 42-byte `BatchRef`s (producer, `seq`, batch ID) instead of full headers; signed headers travel with batch data. Size gates updated.
@@ -436,7 +438,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 ## Open questions for the plan
 
-- [ ] Choose between `turmoil` and `madsim` for simulation, or build a thin custom one. This affects how the I/O traits are written in chunks 6–7.
+- [x] Simulation framework: a custom discrete-event simulator (`sim` crate) over sans-IO components. `turmoil` and `madsim` are built around tokio; a custom one stays fully deterministic and replays any failure from its seed.
 - [ ] Machine types for benchmarks: pin one C3 size for all comparisons.
 - [ ] Workload realism: is there real order flow (anonymized) we can model the profiles on?
 - [ ] Where benchmark results live over time: files in the repo, or a small time-series store.

@@ -8,7 +8,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0–5 are in place: the test and measurement harness, wire formats and canonical encoding, the matching core, the state machine, the state tree, and crypto ingress. Ingress, ordering and data availability (chunk 6) is next.
+Chunks 0–6 are in place: the test and measurement harness, wire formats and canonical encoding, the matching core, the state machine, the state tree, crypto ingress, and ingress, ordering and data availability (with a deterministic simulator). Commitments, snapshots and replicas (chunk 7) is next.
 
 ## Layout
 
@@ -27,6 +27,10 @@ Chunks 0–5 are in place: the test and measurement harness, wire formats and ca
 | `crates/state` | State machine: `apply(state, block)` with balances, locks, nonces, channels and rejections |
 | `crates/crypto` | HPKE envelopes, order channel AEAD, ZIP-215 Ed25519 with batch verification, client SDK |
 | `crates/ingress` | Parallel pre-validation: transactions to state machine inputs |
+| `crates/sequencer` | Batch producer: admission checks, batching, durable log, receipts |
+| `crates/notary` | Notary batch store: verification, equivocation, proposals, availability check, gap repair |
+| `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
+| `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
@@ -83,6 +87,13 @@ $V state-bench --profile mixed
 
 # Crypto: primitive costs and pre-validation throughput by thread count.
 $V ingress-bench
+
+# Ordering: CPU costs, and modeled latency from the simulator.
+$V ordering-bench
+$V sim-latency
+
+# The chunk 6 simulation gates, with 10,000 seeded fault runs.
+SIM_RUNS=10000 cargo test --release -p sim --test gates
 $V replay mm.wlog --stage state --interval-ms 500 -o state.trace
 
 # Kill test: abort the process on the 3rd write to the log.

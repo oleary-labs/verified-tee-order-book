@@ -2,12 +2,38 @@
 
 use borsh::{BorshDeserialize, BorshSerialize};
 
+use crate::ProducerId;
 use crate::batch::BatchHeader;
 use crate::canonical::{Canonical, Error, strictly_increasing};
 use crate::hash::{Domain, Hash32, hash_value, signing_message};
 use crate::{ChainId, Height, NotaryIndex, Signature};
 
-/// About 140 bytes per referenced batch, regardless of transaction volume.
+/// A block's reference to one batch: 42 bytes. The signed header and the
+/// data travel separately; `id` binds both.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BatchRef {
+    pub producer: ProducerId,
+    pub seq: u64,
+    /// `BatchBody::id()` of the referenced batch.
+    pub id: Hash32,
+}
+
+impl BatchRef {
+    pub fn of(header: &BatchHeader) -> Self {
+        BatchRef {
+            producer: header.body.producer,
+            seq: header.body.seq,
+            id: header.body.id(),
+        }
+    }
+
+    /// Whether `header` is the batch this reference names.
+    pub fn matches(&self, header: &BatchHeader) -> bool {
+        *self == BatchRef::of(header)
+    }
+}
+
+/// 42 bytes per referenced batch, regardless of transaction volume.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Block {
     pub height: Height,
@@ -16,7 +42,7 @@ pub struct Block {
     pub time_ns: u64,
     pub notary_set_hash: Hash32,
     /// In the deterministic order defined in the design doc.
-    pub batches: Vec<BatchHeader>,
+    pub batches: Vec<BatchRef>,
 }
 
 impl Block {

@@ -3,7 +3,7 @@
 
 use crate::account::{AccountOp, AccountOpBody, RegisterAccount};
 use crate::batch::{Batch, BatchBody, BatchHeader, data_root};
-use crate::block::{Block, CommitCertificate, FinalizedBlock};
+use crate::block::{BatchRef, Block, CommitCertificate, FinalizedBlock};
 use crate::commitment::{BlockCommitment, SignedCommitment};
 use crate::envelope::{
     ACCOUNT_OP_CIPHERTEXT, AccountOpEnvelope, CHANNEL_CIPHERTEXT, ChannelEnvelope, ENVELOPE_CIPHERTEXT, Envelope,
@@ -224,7 +224,14 @@ pub fn block() -> Block {
         prev_hash: bytes(24),
         time_ns: 1_700_000_000_123_456_789,
         notary_set_hash: notary_set().set_hash(),
-        batches: vec![b.header, b.header],
+        batches: vec![
+            BatchRef::of(&b.header),
+            BatchRef {
+                producer: 1,
+                seq: 2,
+                id: bytes(40),
+            },
+        ],
     }
 }
 

@@ -62,5 +62,5 @@ fn batch_header_size() {
         })
         .len())
         / block.batches.len();
-    assert_eq!(per_batch, 142);
+    assert_eq!(per_batch, 42, "a block carries 42 bytes per referenced batch");
 }

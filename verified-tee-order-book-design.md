@@ -341,7 +341,7 @@ The sequencer can see arrival metadata, delay or reorder envelopes before batchi
 
 **Direct submission (fallback)**
 
-Every notary exposes a public endpoint and acts as a batch producer for what it receives, using the same batch format and chaining. Clients use it when the sequencer is down, or when they believe it is censoring them. Notary batches have tighter per-producer rate limits and a per-block size cap, so the fallback can't become a spam or bandwidth path.
+Every notary exposes a public endpoint and acts as a batch producer for what it receives, using the same batch format and chaining. Clients use it when the sequencer is down, or when they believe it is censoring them. Notary batches have tighter per-source rate limits and a per-block cap *per notary producer*, so the fallback can't become a spam or bandwidth path. The cap must be per producer, not a total across notaries: in simulation, a total cap filled in producer order let one notary's batches crowd out every other notary's whenever the sequencer was unavailable.
 
 **Receipts**
 
@@ -387,7 +387,7 @@ The fallback path gets a later position. That is acceptable, because it exists f
 | Sequencer censors or reorders | Receipted envelopes are delayed or missing | Receipts are evidence; clients resubmit through notaries |
 | Sequencer equivocates | Two signed headers with the same `seq` | Notaries stop accepting its batches and publish the evidence |
 | Proposer omits available batches | Those batches wait for the next honest proposer | Included within at most f + 1 heights |
-| Proposer offline | Its height stalls until the propose timeout, then the next round proceeds | Propose timeout of 300–500 ms instead of Malachite's 3 s default, which would otherwise dominate p99 (to be validated) |
+| Proposer offline | Its height stalls until the propose timeout, then the next round proceeds | Propose timeout of about 300 ms. Modeled with one of four notaries down: 300 ms gives 145 ms p50 and 498 ms p99; Malachite's 3 s default gives about 2.5 s p50 |
 | Notary withholds data | It can't vote, and can't block a commit alone | Data is fetched from any honest holder |
 | Notary offline longer than the sequencer's buffer | It can't fetch old batches from the sequencer | Fetches from peers (required; not yet in the prototype) |
 
@@ -415,6 +415,34 @@ Client → sequencer (receipt within one batch interval) → batch pushed to not
 - BFT time from the notaries replaces the single notary's clock.
 - Notary-set changes become `NotarySetChange` txs, finalized by the outgoing set.
 - Notaries' batch and block stores are the data-availability and replay source.
+
+**Implementation requirements found in simulation** (chunk 6)
+
+The deterministic simulation (`sim` crate) runs the sequencer, four notaries, two TD replicas and clients under drops, delays, crashes, censorship, an equivocating sequencer and a faulty proposer. These requirements came out of it; each was a failing gate before it was met.
+
+- **Commit before propose or validate.** A notary checks a proposal for height h only after it has committed h − 1, and a proposer builds h only on a committed h − 1. Otherwise a lagging proposer re-proposes batches that h − 1 already finalized, lagging notaries accept it, and every TD then correctly refuses the finalized block and stalls. Malachite gives this ordering; the integration must not break it.
+- **Fetch from the proposer, and retry within the round.** A proposer holds every batch it references, so a voter missing one asks the proposer first. A single lost request or reply shouldn't cost the vote, so the voter retries until the round's vote timeout.
+- **Repair chain gaps.** A lost push leaves a gap in a producer's chain, and no proposer can propose past it. Notaries continuously fetch missing slots by `(producer, seq)` from the producer or a peer. This matches the prototype's leader fetch-by-sequence-number, done by every notary rather than only the leader.
+- **Notary sync.** A notary that didn't vote on a block still fetches its batches afterwards, falling back to the archive, because the durability guarantee is about every notary in the retention window, not only the voters.
+- **TD fetch de-duplication.** A TD catching up must re-request a missing batch only after a retry interval. Re-requesting every missing batch whenever any batch arrives produced a fetch storm in simulation: 8.5 million fetches in one run instead of 385.
+- **Receipts in O(n log n).** Building each receipt's Merkle path from a fresh tree is quadratic per batch; at 3,000 transactions per batch it capped the sequencer at about 2k tx/s. Building the tree's levels once gives 1.7M tx/s per core.
+
+**Modeled latency** (simulation: 4 notaries, 20 ms batches, 20 seeds each; network round trip as shown; consensus modeled as about 1.5 round trips plus processing; Malachite's own overheads not modeled, so these are optimistic against the prototype's measurements)
+
+| Setting | Submit to receipt, p50 / p99 | Submit to final, p50 / p99 / p99.9 |
+| --- | --- | --- |
+| 200 ms blocks, 2 ms RTT | 15 / 24 ms | 109 / 216 / 226 ms |
+| 200 ms blocks, 50 ms RTT | 63 / 72 ms | 195 / 316 / 322 ms |
+| 500 ms blocks, 2 ms RTT | 15 / 24 ms | 264 / 517 / 523 ms |
+| 10 ms / 50 ms batches (200 ms blocks) | 11 / 29 ms p50 | 108 / 123 ms p50 |
+
+With one of four notaries offline, every fourth height waits a full propose timeout, and everything queued behind it waits too:
+
+| Propose timeout | Submit to final, p50 / p99 |
+| --- | --- |
+| 300 ms | 145 / 498 ms |
+| 500 ms | 171 / 684 ms |
+| 3 s (Malachite's default) | 2,490 / 3,184 ms |
 
 **Rules that hold in all modes**
 
@@ -865,10 +893,11 @@ verified-tee-order-book/
     book/         # matching core (no I/O, no_std-friendly)
     state/        # apply(state, FinalizedBlock) -> outputs; balances, nonces, change sets
     merkle/       # sparse Merkle tree, bulk build, proofs, leaf blinding (no I/O)
-    lightclient/  # commit-certificate + notary-set verification
     crypto/       # HPKE envelope, signatures, domain separation
-    sequencer/    # batch producer: ingress API, rate limits, receipts
-    notary/       # notary: batch store, availability and inclusion rules, block production
+    sequencer/    # batch producer: admission checks, batching, durable log, receipts (sans-IO)
+    notary/       # notary batch store: verification, equivocation, proposals, availability check, gap repair, retention
+    lightclient/  # TD-side block, certificate, notary-set and batch verification
+    sim/          # deterministic simulation of ingress, ordering, availability and TD replicas
     td-node/      # TD binary: stream in, apply, sign, snapshot, serve sessions
     attest/       # configfs-tsm quote generation, REPORTDATA binding
     kms/          # dcap-qvl verification, policy, epoch-key release
@@ -916,7 +945,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Anti-spam for `OpenChannel` and for per-order HPKE on notary endpoints: fee proof, anonymous rate-limit tokens, or per-IP limits?
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
-- [x] Block-time target: 200 ms (batch-design measurements). Propose timeout 300–500 ms, pending the failure test.
+- [x] Block-time target: 200 ms (batch-design measurements). Propose timeout about 300 ms (modeled; confirm with the prototype's failure test).
 - [ ] Key-context activation for pipelining: do registrations, rotations and channel opens take effect at h+2, so pre-validation of h+1 can overlap `apply(h)`, or does pre-validation wait for `apply(h)`?
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?
 - [x] Batch delivery: the sequencer pushes; a notary fetches missing batches by hash (implemented and measured in the prototype). TD replicas fetch from notaries.

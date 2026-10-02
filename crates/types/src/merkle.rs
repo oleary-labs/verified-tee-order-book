@@ -98,6 +98,46 @@ pub fn proof(d: TreeDomains, leaves: &[Hash32], index: usize) -> Vec<Hash32> {
     proof_with::<ProtocolHash>(d, leaves, index)
 }
 
+/// Every level of the tree, leaves first and the root last. Build once to
+/// extract many proofs with [`proof_from_levels`] in O(log n) each.
+pub fn levels_with<H: HashFunction>(d: TreeDomains, leaves: &[Hash32]) -> Vec<Vec<Hash32>> {
+    let mut out = vec![leaves.to_vec()];
+    while out.last().expect("non-empty").len() > 1 {
+        let next = out
+            .last()
+            .expect("non-empty")
+            .chunks(2)
+            .map(|c| {
+                if c.len() == 2 {
+                    node_hash_with::<H>(d, &c[0], &c[1])
+                } else {
+                    c[0]
+                }
+            })
+            .collect();
+        out.push(next);
+    }
+    out
+}
+
+pub fn levels(d: TreeDomains, leaves: &[Hash32]) -> Vec<Vec<Hash32>> {
+    levels_with::<ProtocolHash>(d, leaves)
+}
+
+/// The proof for leaf `index`, from precomputed levels.
+pub fn proof_from_levels(levels: &[Vec<Hash32>], index: usize) -> Vec<Hash32> {
+    let mut path = Vec::new();
+    let mut idx = index;
+    for level in &levels[..levels.len().saturating_sub(1)] {
+        let sibling = idx ^ 1;
+        if sibling < level.len() {
+            path.push(level[sibling]);
+        }
+        idx /= 2;
+    }
+    path
+}
+
 /// Checks that `leaf` is at `index` in a tree of `len` leaves with `root`.
 pub fn verify_with<H: HashFunction>(
     d: TreeDomains,
@@ -173,6 +213,18 @@ mod tests {
                 bad[0] ^= 1;
                 assert!(!verify(DATA, &bad, i, n, &p, &r));
                 assert!(!verify(OUTCOMES, &l[i], i, n, &p, &r) || n == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn proofs_from_levels_match() {
+        for n in 1..70 {
+            let l = leaves(n);
+            let lv = levels(DATA, &l);
+            assert_eq!(lv.last().unwrap()[0], root(DATA, &l));
+            for i in 0..n {
+                assert_eq!(proof_from_levels(&lv, i), proof(DATA, &l, i), "n={n} i={i}");
             }
         }
     }

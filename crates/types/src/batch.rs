@@ -60,7 +60,8 @@ impl Batch {
         Ok(())
     }
 
-    /// A receipt for the transaction at `index`.
+    /// A receipt for the transaction at `index`. For many receipts, use
+    /// [`Batch::receipts`], which builds the tree once.
     pub fn receipt(&self, index: u32) -> Receipt {
         let leaves: Vec<Hash32> = self.txs.iter().map(Tx::leaf_hash).collect();
         Receipt {
@@ -68,6 +69,19 @@ impl Batch {
             index,
             path: merkle::proof(DATA, &leaves, index as usize),
         }
+    }
+
+    /// Receipts for every transaction, in order: O(n log n) in total.
+    pub fn receipts(&self) -> Vec<Receipt> {
+        let leaves: Vec<Hash32> = self.txs.iter().map(Tx::leaf_hash).collect();
+        let levels = merkle::levels(DATA, &leaves);
+        (0..self.txs.len())
+            .map(|i| Receipt {
+                header: self.header,
+                index: i as u32,
+                path: merkle::proof_from_levels(&levels, i),
+            })
+            .collect()
     }
 }
 

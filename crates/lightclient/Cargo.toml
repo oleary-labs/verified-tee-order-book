@@ -1,0 +1,18 @@
+[package]
+name = "lightclient"
+description = "TD-side verification of finalized blocks, certificates, notary-set changes and batch data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+adapter.workspace = true
+sequencer.workspace = true
