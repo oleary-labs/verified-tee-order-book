@@ -393,7 +393,7 @@ The fallback path gets a later position. That is acceptable, because it exists f
 
 **Bandwidth**
 
-Every batch reaches every notary and every TD replica. The sequencer pushes to notaries; TD replicas fetch from notaries, so sequencer egress is the notary count times the data rate. At 150k tx/s of 151-byte envelopes that is about 23 MB/s (181 Mbps) per notary. On a 1 Gbps link the sequencer would top out at about 207k tx/s with 4 notaries and 118k with 7; with 113-byte channel envelopes, about a third more. Instances in production should have far more than 1 Gbps, so in practice bandwidth is unlikely to bind, but it bends throughput before consensus does and should be measured on real NICs. If sequencer egress ever becomes the limit, erasure-coding the fan-out is the known next step.
+Every batch reaches every notary and every TD replica. The sequencer pushes to notaries; TD replicas fetch from notaries, so sequencer egress is the notary count times the data rate. At 150k tx/s of 151-byte envelopes that is about 23 MB/s (181 Mbps) per notary. On a 1 Gbps link the sequencer would top out at about 207k tx/s with 4 notaries and 118k with 7; with 113-byte channel envelopes, about a third more. Instances in production should have far more than 1 Gbps, so in practice bandwidth is unlikely to bind, but it is the first limit the ordering layer hits (see Throughput limits) and should be measured on real NICs. If sequencer egress ever becomes the limit, erasure-coding the fan-out is the known next step.
 
 **Durability and retention**
 
@@ -452,7 +452,7 @@ With one of four notaries offline, every fourth height waits a full propose time
 
 **Preliminary Malachite measurements**
 
-A Malachite prototype (4 nodes on one laptop, release build, ordering only, 100-byte transactions) gave these results with a 500 ms block-time target and a 60,000-tx block cap (about 6 MB):
+A Malachite prototype of the earlier design, in which blocks carried full transactions (4 nodes on one laptop, release build, ordering only, 100-byte transactions), gave these results with a 500 ms block-time target and a 60,000-tx block cap (about 6 MB):
 
 | Round trip between notaries | Throughput | Actual block interval |
 | --- | --- | --- |
@@ -499,6 +499,34 @@ A second round on the batch design: 4 notaries plus the sequencer on one laptop,
 - **Notary ingress cost.** At 100k tx/s, per-tx signature-based anti-spam would mean about 100k signature verifications per second on every notary. Rate limiting at the sequencer, per order channel, avoids that.
 - **Multiple sequencer instances.** The TD assumes one totally ordered log, because balances, nonces and margin are shared across markets. Batches offer a natural answer: several sequencer instances each produce a batch chain, and the block's deterministic order merges them into one log. This still needs confirming against the multi-sequencer plan before chunk 3 of the implementation plan.
 
+**Throughput limits**
+
+The figures above are measurements of particular test setups, not a consensus ceiling. In the batch design consensus does no per-transaction work: a proposal carries 42-byte batch references, and votes and certificates are fixed size, so agreeing on a block costs about the same whether its batches hold 1,000 transactions or 100,000. Consensus cost scales with blocks per second, which the block-time target sets. That target trades latency against per-block overhead; it doesn't cap throughput.
+
+- **The first round (about 110k tx/s)** measured the earlier design, where blocks carried full transactions and the leader spent about 400 ms building each block and notaries about 550 ms checking it. That per-transaction consensus cost is what the batch design removed.
+- **The second round (150k tx/s)** was bound by the laptop's CPU: the sequencer, 4 notaries, the load generator and the relays shared 10 cores. It is a property of the test rig.
+
+What does scale with the transaction rate (113-byte channel envelopes; CPU figures measured in chunk 6, one Apple M4 core):
+
+| Component | Per-transaction work | Approximate limit |
+| --- | --- | --- |
+| Sequencer egress (every batch to every notary) | 113 bytes × notary count | 1 Gbps: about 276k tx/s with 4 notaries, 158k with 7; 10 Gbps: 10× that. **The first real limit** |
+| Sequencer CPU (admission, batching, signing, data root, receipts) | about 0.6 µs | 1.7M tx/s per core |
+| Sequencer durable log | one fsync per batch | A latency cost (about 4 ms on macOS), not a throughput one |
+| Notary ingress | 113 bytes in, plus serving TDs and peers | About 90 Mbps in at 100k tx/s |
+| Notary CPU (header signature, data root) | about 0.23 µs | About 4M tx/s per core |
+| Notary storage | 113 bytes written and retained | About 11 MB/s and 1 TB/day at 100k tx/s: a cost, not a limit |
+
+Vote traffic grows with the square of the notary count, but votes are small and their rate is per block, not per transaction.
+
+With production networking (10 Gbps or more), the ordering layer should sustain well over 1M tx/s, and the binding limits move into the TD replicas:
+
+- **`apply`:** one thread for all markets, 0.75–1.4M inputs/s. This is the practical system ceiling, at roughly 1M tx/s. Going past it means parallelizing `apply`, which the shared balances and margin across markets make hard (see Multiple sequencer instances).
+- **Pre-validation:** about 156k channel orders/s per core, so roughly 7 cores per replica at 1M tx/s. It scales with cores.
+- **Merkle commit:** on its own thread, about 0.3 of a core at 1M leaf changes/s.
+
+Still unmeasured: the prototype on separate machines with real NICs, which is the only way to see Malachite's own overhead without the test rig's CPU contention; sequencer egress at the target notary count, and TD replicas fetching from notaries under load; and fsync latency on the deployment's disks, which feeds directly into receipt latency.
+
 **Next measurements to ask for**
 
 1. Failure behavior with the propose timeout lowered to 300–500 ms: an offline leader, a slow leader, a notary restart. This decides p99.
@@ -506,6 +534,7 @@ A second round on the batch design: 4 notaries plus the sequencer on one laptop,
 3. 113-byte and mixed (95% 113-byte) streams, and 7 notaries.
 4. A bandwidth-capped run, and CPU per notary.
 5. How multiple sequencer instances combine into ordering.
+6. A run on separate machines with real NICs, to find the ordering layer's own limit without CPU contention.
 
 ## TD runtime
 
@@ -536,7 +565,7 @@ Crypto, not matching, bounds throughput. With per-order HPKE, each envelope cost
 - **Indexed results.** The stage produces one result per tx position: a decoded, verified payload, or a `DECRYPT` or `SIG` rejection. `apply` consumes the results strictly in block order. Thread count and scheduling therefore cannot affect outputs: `apply(state, block, prevalidate(block))` is still a pure function of the state and the block.
 - **Batch verification.** Signatures in a block are batch-verified with the ZIP-215 rule (`ed25519-consensus`), whose batch and single verification accept exactly the same signatures. If a batch fails, the stage falls back to verifying each signature individually to find which txs get `SIG`. Batches of 32 or more verify at 3.6–4.3× the speed of single verification. The batch's random coefficients come from the OS RNG: they must be unpredictable to an attacker, or a crafted batch of invalid signatures could pass. They never change which signatures are valid, so they don't affect determinism.
 - **Pipelining.** Pre-validating block h+1 overlaps `apply` of block h, which overlaps the Merkle commit of block h−1 (see State merkleization). Each stage runs on its own threads and hands off immutable per-block results in height order. One consequence: the key context for block h+1 is the state *after* block h, which isn't known while block h is still being applied. Either key-context changes (registrations, rotations, channel opens) take effect at h+2 instead of h+1, or pre-validation of h+1 waits for `apply(h)`. The chunk 5 implementation reads the context after `apply(h)`; the choice is open (see open questions).
-- **Scaling.** Pre-validation scales with cores, and `apply` remains single-threaded per market shard. The system's throughput ceiling is roughly the lower of (pre-validation throughput per core × pre-validation cores) and serial `apply` throughput. Every replica pays the full pre-validation cost, so the ceiling applies to the whole system. Measured (chunk 5, Apple M4): a 60k-transaction block of channel orders pre-validates at 697k tx/s on 10 threads (86 ms), against 74k tx/s (810 ms) for per-order HPKE. With channels, `apply` (0.75–1.4M inputs/s) and consensus (about 110k tx/s in the Malachite prototype) bound throughput, not crypto.
+- **Scaling.** Pre-validation scales with cores, and `apply` remains single-threaded per market shard. The system's throughput ceiling is roughly the lower of (pre-validation throughput per core × pre-validation cores) and serial `apply` throughput. Every replica pays the full pre-validation cost, so the ceiling applies to the whole system. Measured (chunk 5, Apple M4): a 60k-transaction block of channel orders pre-validates at 697k tx/s on 10 threads (86 ms), against 74k tx/s (810 ms) for per-order HPKE. With channels, serial `apply` (0.75–1.4M inputs/s) bounds throughput, not crypto; the ordering layer is not expected to bind first (see Throughput limits).
 
 **Deterministic rejections**
 
