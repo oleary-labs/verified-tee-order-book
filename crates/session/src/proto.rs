@@ -42,6 +42,19 @@ pub enum Request {
     Fills {
         after: u64,
     },
+    /// What happened to the account's orders and operations, with sequence
+    /// numbers above `after`: filled, rested, cancelled or rejected.
+    Activity {
+        after: u64,
+    },
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityRow {
+    /// Per-account sequence number, from 1.
+    pub seq: u64,
+    pub height: Height,
+    pub outcome: td_node::OrderOutcome,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +111,11 @@ pub enum Response {
         fills: Vec<FillRow>,
         next: u64,
         truncated: bool,
+    },
+    Activity {
+        height: Height,
+        rows: Vec<ActivityRow>,
+        next: u64,
     },
     /// The replica hasn't caught up to the latest certified height.
     NotCaughtUp {

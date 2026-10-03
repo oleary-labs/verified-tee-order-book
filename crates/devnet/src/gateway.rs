@@ -52,6 +52,8 @@ pub struct AccountView {
     pub orders: Vec<session::proto::OpenOrder>,
     pub fills: VecDeque<session::proto::FillRow>,
     pub fill_cursor: u64,
+    pub activity: VecDeque<session::proto::ActivityRow>,
+    pub activity_cursor: u64,
     pub error: Option<String>,
 }
 
@@ -436,11 +438,19 @@ impl Gateway {
             }
             let (_, j, c) = client.as_mut().expect("connected");
             let j = *j;
-            let cursor = self.lock().account.fill_cursor;
-            let answers = [Request::Balances, Request::OpenOrders, Request::Fills { after: cursor }]
-                .iter()
-                .map(|r| c.request(r))
-                .collect::<Result<Vec<Response>, _>>();
+            let (cursor, activity) = {
+                let s = self.lock();
+                (s.account.fill_cursor, s.account.activity_cursor)
+            };
+            let answers = [
+                Request::Balances,
+                Request::OpenOrders,
+                Request::Fills { after: cursor },
+                Request::Activity { after: activity },
+            ]
+            .iter()
+            .map(|r| c.request(r))
+            .collect::<Result<Vec<Response>, _>>();
             let mut s = self.lock();
             let v = &mut s.account;
             match answers {
@@ -464,6 +474,13 @@ impl Gateway {
                                 }
                                 v.fills.truncate(50);
                                 v.fill_cursor = next;
+                            }
+                            Response::Activity { rows, next, .. } => {
+                                for r in rows {
+                                    v.activity.push_front(r);
+                                }
+                                v.activity.truncate(50);
+                                v.activity_cursor = next;
                             }
                             Response::NotCaughtUp { height, latest } => {
                                 v.error = Some(format!("td-{j} catching up: {height} of {latest}"));

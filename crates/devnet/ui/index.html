@@ -71,6 +71,8 @@
     <div class="row"><label>size</label><input id="qty" type="number" min="1" value="5"><span class="dim">lots</span></div>
     <div class="row"><button class="buy" onclick="place('buy')">Buy</button><button class="sell" onclick="place('sell')">Sell</button></div>
     <div id="msg"></div>
+    <h2 style="margin-top:12px">Order activity</h2>
+    <div class="scroll" style="max-height:170px"><table><thead><tr><th>height</th><th>order</th><th>result</th></tr></thead><tbody id="activity"></tbody></table></div>
     <h2 style="margin-top:12px">Balances</h2>
     <table><thead><tr><th>asset</th><th>free</th><th>locked</th></tr></thead><tbody id="bal"></tbody></table>
     <h2 style="margin-top:12px">Open orders</h2>
@@ -90,6 +92,31 @@
 <script>
 const ASSETS = ["USD", "BTC", "ETH", "SOL", "ATOM"];
 let market = 0, last = null, rateTouched = false;
+// What each order the UI sent was, by order ID (its nonce), to label results.
+const sent = {};
+const CODES = {
+  Decrypt: "couldn't decrypt", Sig: "bad signature", Nonce: "nonce already used", Expired: "expired",
+  Context: "market not accepting orders", Funds: "insufficient funds",
+  Book: "refused by the book (post-only would cross, or unknown order)", Channel: "channel", Invalid: "invalid",
+};
+function describe(a) {
+  if (a.status !== "accepted") return `<span class=ask>rejected: ${CODES[a.status] || a.status}</span>`;
+  if (a.kind === "Cancel") return "cancel applied";
+  if (a.kind === "CancelAll") return "cancel-all applied";
+  if (a.kind === "AccountOp") return "applied";
+  const parts = [];
+  if (a.filled) parts.push(`<span class=bid>filled ${a.filled}</span>`);
+  if (a.rested) parts.push(`resting ${a.rested}`);
+  if (a.cancelled) parts.push(`<span class=warn>${a.cancelled[0]} cancelled (${a.cancelled[1] === "Unfilled" ? "nothing to match at that price" : a.cancelled[1]})</span>`);
+  return parts.join(", ") || "accepted";
+}
+function selectMarket(id) {
+  market = id;
+  const m = last && last.markets[id];
+  // Start from the touch in the new market, so a price from another market never carries over.
+  if (m && m.bids[0]) $("price").value = m.bids[0][0];
+  render(last);
+}
 const $ = id => document.getElementById(id);
 const fmt = n => Number(n).toLocaleString();
 const ms = v => v ? v.toFixed(0) + "ms" : "–";
@@ -103,7 +130,8 @@ async function place(side) {
                  price: Number($("price").value), qty: Number($("qty").value) };
   if (!body.price || !body.qty) { $("msg").textContent = "price and size, please"; return; }
   const r = await post("order", body);
-  $("msg").textContent = r.error ? "error: " + r.error : `submitted ${side} #${r.order}`;
+  if (!r.error) sent[r.order] = `${side} ${body.qty} ${last.markets[market].name} @ ${body.price} ${body.kind}`;
+  $("msg").textContent = r.error ? "error: " + r.error : `submitted ${sent[r.order]}; waiting for the result…`;
 }
 async function cancel(id) { const r = await post("cancel", { account: Number($("acct").value), order: id }); $("msg").textContent = r.error || "cancel submitted"; }
 async function node(action, name) { await post(action, { node: name }); }
@@ -121,7 +149,7 @@ function render(s) {
   if (!rateTouched) { $("rate").value = st.bots_rate; }
   $("ratev").textContent = $("rate").value;
 
-  $("tabs").innerHTML = s.markets.map(m => `<button class="${m.id === market ? "on" : ""}" onclick="market=${m.id};render(last)">${m.name}</button>`).join("");
+  $("tabs").innerHTML = s.markets.map(m => `<button class="${m.id === market ? "on" : ""}" onclick="selectMarket(${m.id})">${m.name}</button>`).join("");
   const m = s.markets[market];
   $("bookname").textContent = m.name;
   const maxq = Math.max(1, ...m.bids.concat(m.asks).map(l => Number(l[1])));
@@ -138,6 +166,11 @@ function render(s) {
   $("acctinfo").className = a.error ? "warn" : "dim";
   $("bal").innerHTML = a.balances.map(b => `<tr><td>${ASSETS[b[0]] || b[0]}</td><td>${fmt(b[1])}</td><td>${fmt(b[2])}</td></tr>`).join("");
   $("orders").innerHTML = a.orders.map(o => `<tr><td>${s.markets[o.market]?.name}</td><td class="${o.side ? "ask" : "bid"}">${o.side ? "sell" : "buy"}</td><td>${fmt(o.price)}</td><td>${o.qty}</td><td><button onclick="cancel(${o.id})">cancel</button></td></tr>`).join("");
+  $("activity").innerHTML = (a.activity || []).map(x => `<tr><td>${x.height}</td><td style="text-align:left">${sent[x.id] || x.kind.toLowerCase() + " #" + x.id}</td><td style="text-align:left">${describe(x)}</td></tr>`).join("");
+  const latest = (a.activity || []).find(x => sent[x.id]);
+  if (latest && $("msg").textContent.includes("waiting") && $("msg").textContent.includes(sent[latest.id])) {
+    $("msg").innerHTML = `${sent[latest.id]}: ${describe(latest)}`;
+  }
   $("fills").innerHTML = a.fills.map(f => `<tr><td>${f.height}</td><td>${s.markets[f.market]?.name}</td><td class="${f.side ? "ask" : "bid"}">${f.side ? "sell" : "buy"}</td><td>${fmt(f.price)}</td><td>${f.qty}</td><td class="dim">${f.maker ? "maker" : "taker"}</td></tr>`).join("");
 
   $("nodes").innerHTML = s.nodes.map(n => {

@@ -8,13 +8,15 @@ use state::{Effect, OrderKey, State};
 use td_node::{Applied, Prevalidate, Replica};
 use types::{AccountId, Height, PublicKey};
 
-use crate::proto::{BalanceRow, FillRow, OpenOrder, Request, Response};
+use crate::proto::{ActivityRow, BalanceRow, FillRow, OpenOrder, Request, Response};
 
-/// Recent fills per account. Not part of the committed state: a node
-/// rebuilds it from block outputs, and it starts empty after a restart.
+/// Recent fills and order outcomes per account. Not part of the committed
+/// state: a node rebuilds it from block outputs, and it starts empty after
+/// a restart.
 #[derive(Default)]
 pub struct FillIndex {
     per_account: BTreeMap<AccountId, (u64, VecDeque<FillRow>)>,
+    activity: BTreeMap<AccountId, (u64, VecDeque<ActivityRow>)>,
     keep: usize,
 }
 
@@ -22,8 +24,35 @@ impl FillIndex {
     pub fn new(keep: usize) -> Self {
         FillIndex {
             per_account: BTreeMap::new(),
+            activity: BTreeMap::new(),
             keep: keep.max(1),
         }
+    }
+
+    /// Indexes a block's order outcomes under chain height `height`.
+    pub fn record_outcomes(&mut self, height: Height, outcomes: &[td_node::OrderOutcome]) {
+        for o in outcomes {
+            let (seq, rows) = self.activity.entry(o.account).or_default();
+            *seq += 1;
+            rows.push_back(ActivityRow {
+                seq: *seq,
+                height,
+                outcome: *o,
+            });
+            while rows.len() > self.keep {
+                rows.pop_front();
+            }
+        }
+    }
+
+    /// Outcomes after cursor `after`, at most `limit`, and the next cursor.
+    pub fn activity_after(&self, account: AccountId, after: u64, limit: usize) -> (Vec<ActivityRow>, u64) {
+        let Some((_, rows)) = self.activity.get(&account) else {
+            return (Vec::new(), after);
+        };
+        let v: Vec<ActivityRow> = rows.iter().filter(|r| r.seq > after).take(limit).copied().collect();
+        let next = v.last().map_or(after, |r| r.seq);
+        (v, next)
     }
 
     /// Indexes a block's fills under chain height `height`.
@@ -131,6 +160,7 @@ impl<P: Prevalidate> NodeView<P> {
         if let Some(a) = applied {
             let h = a.commitment.commitment.height;
             g.fills.record(h, &a.output);
+            g.fills.record_outcomes(h, &a.orders);
             g.latest_seen = g.latest_seen.max(h);
             g.synced = true;
         }
@@ -205,6 +235,10 @@ impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
                     next,
                     truncated,
                 }
+            }
+            Request::Activity { after } => {
+                let (rows, next) = g.fills.activity_after(account, *after, FILL_PAGE);
+                Response::Activity { height, rows, next }
             }
             Request::Auth { .. } => Response::Denied("already authenticated".into()),
         }

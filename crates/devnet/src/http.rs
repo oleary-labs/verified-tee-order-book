@@ -205,6 +205,21 @@ pub fn snapshot(gw: &Gateway, sup: &Supervisor) -> Value {
                 "market": o.market, "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } => seq as u64 },
                 "side": o.side, "price": o.price_ticks, "qty": o.qty_lots,
             })).collect::<Vec<_>>(),
+            "activity": a.activity.iter().take(30).map(|r| {
+                let o = &r.outcome;
+                json!({
+                    "height": r.height,
+                    "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } => seq as u64 },
+                    "kind": format!("{:?}", o.kind),
+                    "status": match o.status {
+                        state::Status::Accepted => "accepted".to_string(),
+                        state::Status::Rejected(c) => format!("{c:?}"),
+                    },
+                    "filled": o.filled,
+                    "rested": o.rested,
+                    "cancelled": o.cancelled.map(|(q, why)| json!([q, format!("{why:?}")])),
+                })
+            }).collect::<Vec<_>>(),
             "fills": a.fills.iter().take(20).map(|f| json!({
                 "height": f.height, "market": f.market, "side": f.side, "price": f.price_ticks,
                 "qty": f.qty_lots, "maker": f.maker, "fee": f.fee.to_string(),

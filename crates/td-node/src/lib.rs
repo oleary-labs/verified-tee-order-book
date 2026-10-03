@@ -113,6 +113,97 @@ pub enum StepError {
 pub struct Applied {
     pub commitment: SignedCommitment,
     pub output: BlockOutput,
+    /// What happened to each order and account operation this block, by
+    /// account: the private results a session returns to their owner.
+    pub orders: Vec<OrderOutcome>,
+}
+
+/// One order's (or account operation's) result in a block.
+#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrderOutcome {
+    pub account: types::AccountId,
+    pub id: types::order::OrderId,
+    pub kind: OutcomeKind,
+    pub status: Status,
+    /// Lots filled as taker on arrival.
+    pub filled: u64,
+    /// Lots left resting on the book.
+    pub rested: u64,
+    /// Lots removed without filling, and why.
+    pub cancelled: Option<(u64, state::CancelReason)>,
+}
+
+#[derive(borsh::BorshSerialize, borsh::BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeKind {
+    Place,
+    Cancel,
+    CancelAll,
+    AccountOp,
+}
+
+/// Each attributable input's outcome. Inputs that failed to decrypt name no
+/// account, so they can't be returned to anyone.
+fn order_outcomes(block: &InputBlock, out: &BlockOutput) -> Vec<OrderOutcome> {
+    use types::order::{OrderBody, OrderId};
+    let mut v = Vec::new();
+    for rec in out.outcomes.iter().filter(|o| o.index != state::BLOCK_LEVEL) {
+        let Some(input) = block.inputs.get(rec.index as usize) else {
+            continue;
+        };
+        let (account, id, body) = match input {
+            Input::Order(o) => (Some(o.account), OrderId::Nonce(o.nonce), Some(o.body)),
+            Input::ChannelOrder { channel, seq, order } => {
+                // The channel's account appears in the order's effects.
+                let account = rec.effects.iter().find_map(|e| match e {
+                    Effect::Fill { taker, .. } => Some(taker.account),
+                    Effect::Rested { order, .. } | Effect::Cancelled { order, .. } => Some(order.account),
+                    _ => None,
+                });
+                (
+                    account,
+                    OrderId::Channel {
+                        channel: *channel,
+                        seq: *seq,
+                    },
+                    Some(order.body),
+                )
+            }
+            Input::AccountOp { op, .. } => (Some(op.account), OrderId::Nonce(op.nonce), None),
+            _ => continue,
+        };
+        let Some(account) = account else { continue };
+        let kind = match body {
+            Some(OrderBody::Place { .. }) => OutcomeKind::Place,
+            Some(OrderBody::Cancel { .. }) => OutcomeKind::Cancel,
+            Some(OrderBody::CancelAll { .. }) => OutcomeKind::CancelAll,
+            None => OutcomeKind::AccountOp,
+        };
+        let me = state::OrderKey { account, id };
+        let mut o = OrderOutcome {
+            account,
+            id,
+            kind,
+            status: rec.status,
+            filled: 0,
+            rested: 0,
+            cancelled: None,
+        };
+        for e in &rec.effects {
+            match *e {
+                Effect::Fill { taker, qty_lots, .. } if taker == me => o.filled += qty_lots,
+                Effect::Rested { order, qty_lots, .. } if order == me => o.rested = qty_lots,
+                Effect::Cancelled {
+                    order,
+                    qty_lots,
+                    reason,
+                    ..
+                } if order == me => o.cancelled = Some((qty_lots, reason)),
+                _ => {}
+            }
+        }
+        v.push(o);
+    }
+    v
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +365,7 @@ impl<P: Prevalidate> Replica<P> {
         let sig = self.keys.output.sign(&commitment.signing_message(&self.cfg.chain));
         Ok(Applied {
             commitment: SignedCommitment { commitment, sig },
+            orders: order_outcomes(&block, &output),
             output,
         })
     }

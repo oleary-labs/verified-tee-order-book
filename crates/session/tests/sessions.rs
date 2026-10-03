@@ -100,6 +100,7 @@ fn an_account_sees_exactly_its_own_data() {
     let (server, policy) = start(&s);
     let height = s.view.height();
     let mut checked_orders = 0;
+    let mut activity = 0;
     for account in 0..30u32 {
         let mut c = connect(&server, &policy, account);
         let expected = s.view.with_replica(|r| {
@@ -155,8 +156,17 @@ fn an_account_sees_exactly_its_own_data() {
             s.fills.get(&account).copied().unwrap_or(0),
             "account {account} fills"
         );
+        // Every order outcome returned is the account's own.
+        match c.request(&Request::Activity { after: 0 }).unwrap() {
+            Response::Activity { rows, .. } => {
+                assert!(!rows.is_empty(), "account {account} has activity");
+                assert!(rows.iter().all(|r| r.outcome.account == account));
+                activity += rows.len();
+            }
+            other => panic!("{other:?}"),
+        }
     }
-    assert!(checked_orders > 20 && s.fills.values().sum::<usize>() > 100);
+    assert!(checked_orders > 20 && s.fills.values().sum::<usize>() > 100 && activity > 100);
 }
 
 #[test]
