@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+mod feedbench;
 mod recovery;
 use faults::{FaultPlan, FaultyWriter, Injector};
 use loadgen::{MockConfig, MockTarget, NullTarget, RunOptions, Schedule, Stall};
@@ -144,6 +145,31 @@ enum Cmd {
         /// Inputs per steady-state block (half cancels, half places).
         #[arg(long, default_value_t = 20_000)]
         block: usize,
+    },
+    /// Feed size per block per profile, relay fan-out over TCP, and
+    /// subscriber verification cost.
+    FeedBench {
+        #[arg(long, default_value_t = 20_000)]
+        rate: u64,
+        #[arg(long, default_value_t = 20)]
+        secs: u64,
+        /// Subscriber counts for the fan-out runs, comma-separated.
+        #[arg(long, value_delimiter = ',', default_value = "10,100,500")]
+        subscribers: Vec<usize>,
+    },
+    /// Session handshake and query latency, idle and while blocks apply.
+    SessionBench {
+        #[arg(long, value_delimiter = ',', default_value = "1,8,64")]
+        clients: Vec<usize>,
+    },
+    /// Thin-market leakage: how often the feed reveals a single order, under each mitigation.
+    Leakage {
+        #[arg(long, value_delimiter = ',', default_value = "20,200,2000")]
+        rates: Vec<u64>,
+        #[arg(long, default_value_t = 120)]
+        secs: u64,
+        #[arg(long, default_value_t = 4)]
+        markets: u16,
     },
     /// Measure the cost of recording one stage-trace event.
     TraceBench {
@@ -334,6 +360,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::HashSpike => hash_spike(),
         Cmd::RecoveryBench { orders, threads, block } => recovery::run(&orders, threads, block)?,
+        Cmd::FeedBench {
+            rate,
+            secs,
+            subscribers,
+        } => {
+            feedbench::sizes(rate, secs)?;
+            feedbench::verify_cost()?;
+            feedbench::fanout(rate, &subscribers)?;
+        }
+        Cmd::SessionBench { clients } => feedbench::sessions(&clients)?,
+        Cmd::Leakage { rates, secs, markets } => {
+            for r in rates {
+                feedbench::leakage(r, secs, markets)?;
+            }
+        }
         Cmd::OrderingBench => ordering_bench()?,
         Cmd::SimLatency => sim_latency(),
         Cmd::IngressBench { block } => ingress_bench(block)?,

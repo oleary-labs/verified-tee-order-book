@@ -791,6 +791,18 @@ The book must be visible from outside to support price discovery, but order-leve
 
 The mitigations for L2 leakage are configurable per market: publish only the top N levels, bucket or round quantities, or publish depth every k blocks instead of every block. The PoC publishes full L2 every block and measures what it reveals; the production policy comes later.
 
+**Measured leakage** (chunk 8, Mixed workload). An order is *exposed* when it is the only change at its level between two publications and the published quantity change equals its exact size.
+
+| Policy | Thin market (1 order per market per block) | 10 per block | 100 per block |
+| --- | --- | --- | --- |
+| Full L2 every block | 90% exposed | 59% | 31% |
+| Top 5 levels | 76% | 41% | 11% |
+| Quantities in buckets of 10 lots, no counts | 9% (none provable) | 6% | 3% |
+| Every 5 blocks (1 s) | 64% | 23% | 7% |
+| Top 5 + buckets of 10 + every 5 blocks | 6% (none provable) | 1% | 0.2% |
+
+Full L2 in a thin market is close to publishing every order. Dropping order counts removes proof, not exposure. Bucketing does the most on its own. The combination is the candidate default for thin markets, with full L2 kept for liquid ones (see open questions).
+
 **Mechanism: a pushed, verifiable feed**
 
 The feed is a deterministic output of `apply`. For each block it contains L2 deltas and trades, plus a full L2 image every M blocks. Each replica serializes the same message and puts its hash in `BlockCommitment.market_data_hash`. The TD pushes the message to an untrusted relay tier outside the TD, which handles fan-out (websockets, a CDN) and history.
@@ -799,8 +811,23 @@ The feed is a deterministic output of `apply`. For each block it contains L2 del
 - **Small attack surface.** There is no public, unauthenticated query API inside the TD. Scaling to many subscribers happens entirely outside it.
 - **Gap detection.** Messages are sequenced by height. A late joiner fetches the latest full image from a relay and applies deltas from there.
 - **Granularity.** Per block is the finest possible granularity, because matching happens per block.
+- **Message (chunk 8).** Per market:
+  - trades in execution order (price, size, aggressor side);
+  - every level whose aggregate changed, as absolute new values (so applying an update twice is harmless);
+  - every 50 state heights, a full image.
+
+  A level that changes and changes back within a block is left out. The book records which levels a block touched, so building the message costs O(changes). The schema carries market, side, price, quantity, count and trade fields and nothing else, so no account or order identifier can appear. About 55 KB per block at 20k orders/s, under 0.5 MB/s per subscriber even in bursts.
+- **Clients** start from an image, apply deltas, detect gaps by height, fill them from relay history (or restart from the latest image), and check their rebuilt book against every later image. Verifying and applying a frame costs about 60 µs.
 
 Private data works the other way: pulled, authenticated and attested. Open orders, balances, fills and nonce state are served by the TD over the account's RA-TLS session. So public data is pushed and verifiable, and private data is pulled and attested.
+
+**Sessions (chunk 8).**
+1. **TLS 1.3** under a key the TD generates at boot. The server's first message is a quote whose report data is `H(certificate || output key)`. The client checks the quote against its pinned trust root and approved measurements, and that it names the certificate this connection used, so a genuine quote replayed by a man in the middle fails. The PoC quote is a mock; chunk 9 makes it a TDX quote.
+2. **Authentication.** The client signs the TLS session's exported keying material with its account key. The proof is bound to the connection, so it can't be replayed or relayed.
+3. **Answers** cover only the authenticated account, and only once the replica has caught up; otherwise it answers `NotCaughtUp`.
+4. **Fills** come from an index the node keeps from block outputs. It is not committed state, so it starts empty after a restart.
+
+Measured on loopback: 0.3 ms to connect, attest and authenticate; 15–60 µs per query; over 100k queries/s across clients. A query that arrives while a block is being applied waits for it, because the state is behind one lock. Serving from the previous block's snapshot would remove that wait if it matters.
 
 ## Attestation and key management
 
@@ -985,6 +1012,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.
 - [x] Block-time target: 200 ms (batch-design measurements). Propose timeout about 300 ms (modeled; confirm with the prototype's failure test).
+- [ ] Market-data disclosure policy per market: full L2 every block leaks most orders in thin markets (90% at one order per market per block). Proposed default for thin markets: top 5 levels, quantities in buckets, no counts, published every 5 blocks; full L2 for liquid markets. Needs a per-market policy setting, and a rule for when a market counts as thin.
 - [ ] Snapshot interval: 150 blocks (30 s) proposed, from chunk 7's recovery measurements. At very large books (10M live orders), snapshot export slows `apply` by about half while it runs: confirm on production hardware, and if it holds, use incremental snapshots or a structure with cheap clones.
 - [ ] Key-context activation for pipelining: do registrations, rotations and channel opens take effect at h+2, so pre-validation of h+1 can overlap `apply(h)`, or does pre-validation wait for `apply(h)`?
 - [ ] Multiple sequencer instances: several batch chains merged into one log by one notary set, or separate notary sets?

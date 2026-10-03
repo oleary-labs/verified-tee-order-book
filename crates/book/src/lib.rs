@@ -212,6 +212,18 @@ pub struct Book {
     asks: BTreeMap<u64, Level>,
     index: BTreeMap<OrderRef, u32>,
     next_seq: u64,
+    /// Levels changed since the last [`Book::take_level_changes`], with
+    /// their `(qty, count)` before the first change.
+    touched: BTreeMap<(Side, u64), (u128, u32)>,
+}
+
+/// A price level's aggregate after a change; `count == 0` means it's gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelChange {
+    pub side: Side,
+    pub price_ticks: u64,
+    pub qty: u128,
+    pub count: u32,
 }
 
 impl Book {
@@ -226,6 +238,7 @@ impl Book {
             asks: BTreeMap::new(),
             index: BTreeMap::new(),
             next_seq: 0,
+            touched: BTreeMap::new(),
         }
     }
 
@@ -311,7 +324,43 @@ impl Book {
             return Err("crossed book");
         }
         book.next_seq = next_seq;
+        book.touched.clear();
         Ok(book)
+    }
+
+    /// Levels whose aggregate changed since the last call, by side then
+    /// price, with their new `(qty, count)`. A level changed and changed
+    /// back is left out.
+    pub fn take_level_changes(&mut self) -> Vec<LevelChange> {
+        let touched = std::mem::take(&mut self.touched);
+        touched
+            .into_iter()
+            .filter_map(|((side, price), before)| {
+                let now = self.level_value(side, price);
+                (now != before).then_some(LevelChange {
+                    side,
+                    price_ticks: price,
+                    qty: now.0,
+                    count: now.1,
+                })
+            })
+            .collect()
+    }
+
+    fn level_value(&self, side: Side, price: u64) -> (u128, u32) {
+        let levels = match side {
+            Side::Bid => &self.bids,
+            Side::Ask => &self.asks,
+        };
+        levels.get(&price).map_or((0, 0), |l| (l.qty, l.count))
+    }
+
+    /// Records a level's value before its first change in this period.
+    fn touch(&mut self, side: Side, price: u64) {
+        if !self.touched.contains_key(&(side, price)) {
+            let v = self.level_value(side, price);
+            self.touched.insert((side, price), v);
+        }
     }
 
     /// Slots in the order slab, live or free. Bounded by the peak number of
@@ -438,6 +487,7 @@ impl Book {
                 taker_fee,
             });
             remaining -= qty;
+            self.touch(maker.side, price);
             if qty == maker.qty {
                 self.remove(head);
             } else {
@@ -561,6 +611,7 @@ impl Book {
     }
 
     fn insert_at(&mut self, o: NewOrder, qty: u64, seq: u64) {
+        self.touch(o.side, o.price_ticks);
         let node = Node {
             account: o.account,
             id: o.id,
@@ -610,6 +661,7 @@ impl Book {
     /// Unlinks a resting order and frees its slot.
     fn remove(&mut self, h: u32) {
         let n = self.nodes[h as usize];
+        self.touch(n.side, n.price);
         if n.prev != NIL {
             self.nodes[n.prev as usize].next = n.next;
         }

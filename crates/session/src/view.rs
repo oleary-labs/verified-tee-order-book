@@ -1,0 +1,206 @@
+//! What sessions read: the replica's state, a per-account fill index the
+//! node keeps from block outputs, and the latest certified height.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::RwLock;
+
+use state::{Effect, OrderKey, State};
+use td_node::{Applied, Prevalidate, Replica};
+use types::{AccountId, Height, PublicKey};
+
+use crate::proto::{BalanceRow, FillRow, OpenOrder, Request, Response};
+
+/// Recent fills per account. Not part of the committed state: a node
+/// rebuilds it from block outputs, and it starts empty after a restart.
+#[derive(Default)]
+pub struct FillIndex {
+    per_account: BTreeMap<AccountId, (u64, VecDeque<FillRow>)>,
+    keep: usize,
+}
+
+impl FillIndex {
+    pub fn new(keep: usize) -> Self {
+        FillIndex {
+            per_account: BTreeMap::new(),
+            keep: keep.max(1),
+        }
+    }
+
+    /// Indexes a block's fills under chain height `height`.
+    pub fn record(&mut self, height: Height, out: &state::BlockOutput) {
+        for e in out.outcomes.iter().flat_map(|o| &o.effects) {
+            let Effect::Fill {
+                market,
+                maker,
+                taker,
+                taker_side,
+                price_ticks,
+                qty_lots,
+                maker_fee,
+                taker_fee,
+                ..
+            } = *e
+            else {
+                continue;
+            };
+            for (who, is_maker, side, fee) in [
+                (maker, true, 1 - taker_side, maker_fee),
+                (taker, false, taker_side, taker_fee as i128),
+            ] {
+                self.push(
+                    who,
+                    FillRow {
+                        seq: 0,
+                        height,
+                        market,
+                        order: who.id,
+                        maker: is_maker,
+                        side,
+                        price_ticks,
+                        qty_lots,
+                        fee,
+                    },
+                );
+            }
+        }
+    }
+
+    fn push(&mut self, who: OrderKey, mut row: FillRow) {
+        let (seq, rows) = self.per_account.entry(who.account).or_default();
+        *seq += 1;
+        row.seq = *seq;
+        rows.push_back(row);
+        while rows.len() > self.keep {
+            rows.pop_front();
+        }
+    }
+
+    /// Fills after cursor `after`, at most `limit`; and whether older ones
+    /// the caller hasn't seen were dropped.
+    pub fn after(&self, account: AccountId, after: u64, limit: usize) -> (Vec<FillRow>, u64, bool) {
+        let Some((last, rows)) = self.per_account.get(&account) else {
+            return (Vec::new(), after, false);
+        };
+        let truncated = rows.front().is_some_and(|r| r.seq > after + 1);
+        let fills: Vec<FillRow> = rows.iter().filter(|r| r.seq > after).take(limit).copied().collect();
+        let next = fills.last().map_or(after.min(*last), |r| r.seq);
+        (fills, next, truncated)
+    }
+}
+
+/// The query surface a session server uses.
+pub trait QuerySource: Send + Sync {
+    fn account_key(&self, account: AccountId) -> Option<PublicKey>;
+    /// Answers an authenticated account's request.
+    fn answer(&self, account: AccountId, req: &Request) -> Response;
+}
+
+/// A replica plus its fill index, behind a lock: the node applies blocks
+/// under the write lock, and sessions read concurrently.
+pub struct NodeView<P: Prevalidate> {
+    inner: RwLock<Inner<P>>,
+}
+
+struct Inner<P: Prevalidate> {
+    replica: Replica<P>,
+    fills: FillIndex,
+    latest_seen: Height,
+}
+
+impl<P: Prevalidate> NodeView<P> {
+    pub fn new(replica: Replica<P>, keep_fills: usize) -> Self {
+        let latest_seen = replica.height();
+        NodeView {
+            inner: RwLock::new(Inner {
+                replica,
+                fills: FillIndex::new(keep_fills),
+                latest_seen,
+            }),
+        }
+    }
+
+    /// Runs `f` with the replica under the write lock (to apply a block),
+    /// indexing whatever it applied.
+    pub fn with_replica<T>(&self, f: impl FnOnce(&mut Replica<P>) -> (T, Option<Applied>)) -> T {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let (t, applied) = f(&mut g.replica);
+        if let Some(a) = applied {
+            let h = a.commitment.commitment.height;
+            g.fills.record(h, &a.output);
+            g.latest_seen = g.latest_seen.max(h);
+        }
+        t
+    }
+
+    /// A certified height the node has heard of, possibly ahead of what it applied.
+    pub fn saw_certified(&self, height: Height) {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        g.latest_seen = g.latest_seen.max(height);
+    }
+
+    pub fn height(&self) -> Height {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).replica.height()
+    }
+}
+
+/// Fills returned per request.
+pub const FILL_PAGE: usize = 1_000;
+
+impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
+    fn account_key(&self, account: AccountId) -> Option<PublicKey> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.replica.state().account_key(account)
+    }
+
+    fn answer(&self, account: AccountId, req: &Request) -> Response {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let height = g.replica.height();
+        if !g.replica.can_serve(g.latest_seen) {
+            return Response::NotCaughtUp {
+                height,
+                latest: g.latest_seen,
+            };
+        }
+        let s: &State = g.replica.state();
+        match req {
+            Request::Balances => Response::Balances {
+                height,
+                rows: s
+                    .balances_of(account)
+                    .into_iter()
+                    .map(|(asset, b)| BalanceRow {
+                        asset,
+                        free: b.free,
+                        locked: b.locked,
+                    })
+                    .collect(),
+            },
+            Request::OpenOrders => Response::OpenOrders {
+                height,
+                orders: s
+                    .orders_of(account)
+                    .into_iter()
+                    .map(|(market, r, locked)| OpenOrder {
+                        market,
+                        id: r.order.id,
+                        side: if r.side == types::order::Side::Bid { 0 } else { 1 },
+                        price_ticks: r.price_ticks,
+                        qty_lots: r.qty_lots,
+                        expiry_height: r.expiry_height,
+                        locked,
+                    })
+                    .collect(),
+            },
+            Request::Fills { after } => {
+                let (fills, next, truncated) = g.fills.after(account, *after, FILL_PAGE);
+                Response::Fills {
+                    height,
+                    fills,
+                    next,
+                    truncated,
+                }
+            }
+            Request::Auth { .. } => Response::Denied("already authenticated".into()),
+        }
+    }
+}

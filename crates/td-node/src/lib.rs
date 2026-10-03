@@ -267,7 +267,7 @@ impl<P: Prevalidate> Replica<P> {
             prev_commitment: self.last.hash(),
             outcomes_root: outcomes_root(&output.outcomes),
             state_root: roots.state_root,
-            market_data_hash: [0; 32],
+            market_data_hash: output.market_data.hash(),
             code_measurement: self.keys.measurement,
         };
         self.last = commitment;

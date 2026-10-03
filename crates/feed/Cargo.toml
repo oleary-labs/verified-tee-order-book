@@ -1,0 +1,22 @@
+[package]
+name = "feed"
+description = "Market-data feed: verification against signed commitments, client book rebuilding, relay with history and gap fill"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+borsh.workspace = true
+
+[dev-dependencies]
+td-node.workspace = true
+state.workspace = true
+adapter.workspace = true
+workload.workspace = true
+ingress.workspace = true
+
+[lints]
+workspace = true

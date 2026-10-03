@@ -115,6 +115,9 @@ pub enum Domain {
     StateRoot,
     /// What replicas compare to detect divergence.
     Agreement,
+    MarketData,
+    /// Session attestation and authentication (chunk 8).
+    Attestation,
 }
 
 impl Domain {
@@ -148,10 +151,12 @@ impl Domain {
             Domain::StateEmpty => b"vtob/v1/state-empty",
             Domain::StateRoot => b"vtob/v1/state-root",
             Domain::Agreement => b"vtob/v1/agreement",
+            Domain::MarketData => b"vtob/v1/market-data",
+            Domain::Attestation => b"vtob/v1/attestation",
         }
     }
 
-    pub const ALL: [Domain; 28] = [
+    pub const ALL: [Domain; 30] = [
         Domain::Order,
         Domain::ChannelOrder,
         Domain::AccountOp,
@@ -180,6 +185,8 @@ impl Domain {
         Domain::StateEmpty,
         Domain::StateRoot,
         Domain::Agreement,
+        Domain::MarketData,
+        Domain::Attestation,
     ];
 }
 

@@ -17,6 +17,7 @@ pub mod canonical;
 pub mod commitment;
 pub mod envelope;
 pub mod hash;
+pub mod market_data;
 pub mod merkle;
 pub mod order;
 pub mod samples;

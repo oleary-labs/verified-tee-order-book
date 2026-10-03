@@ -14,7 +14,7 @@ One deployment runs every market on shared infrastructure:
 | Notaries | 4 for the PoC; 7 is the next measured size | Malachite BFT over batch references; store batches; serve them to TDs and peers; accept direct submissions for forced inclusion | Notary signing keys |
 | TD replicas | 2 or more, in different zones | Pre-validate, `apply`, commit state, sign `BlockCommitment`s; one serves client sessions, the others verify | Epoch, snapshot and blinding keys (from the KMS); output and TLS keys (generated at boot) |
 | KMS | 1 for the PoC; an attestor quorum later | Verifies TD quotes and releases keys by policy | Every epoch key |
-| Market-data relays | Any number, untrusted | Fan out the verifiable public feed | None |
+| Market-data relays | Any number, untrusted | Fan out the verifiable public feed; keep recent history for gap fill and a starting image for late joiners | None |
 | Object storage | 1 bucket or equivalent | Archived batches and encrypted snapshots | None (contents are encrypted or public) |
 
 **Many markets, one stack.** Markets do not get their own sequencer, notaries or TDs. Every market's orders flow through the same batches, the same block stream and the same `apply`, because balances, nonces, channels and (later) margin are shared across markets: one totally ordered log is what lets a single account trade several markets against one balance. A market is a row of configuration in the state tree (`MarketConfig`), not a deployment. The cost is that every component's load is the sum over all markets; see Capacity.
@@ -50,6 +50,8 @@ Starting points per role, at a target of 100k tx/s (95% channel orders). Replace
 | Notary | 2–4 cores | About 90 Mbps in, plus serving TD replicas and peers | About 11 MB/s written; about 1 TB/day; a 24–72 hour hot window is 1–3 TB |
 | TD replica | 2 for `apply` and commit, 1 for the snapshot worker, plus 1 pre-validation core per ~150k tx/s (x86: per ~75k) | About 90 Mbps in | Snapshots only, written to object storage: about 76 bytes per state leaf (79 MB at 1M live orders) every snapshot interval |
 | Object storage | — | — | About 1 TB/day per copy of the archive |
+
+**Market-data relays.** The feed is about 55 KB per block at 20k orders/s (under 0.5 MB/s per subscriber, even in bursts). On a laptop, one relay pushed 5 frames/s to 500 subscribers at 7.7 ms p50 latency, with about 9× headroom. Add relays to add subscribers. Keep at least one image interval (50 blocks) of history, so a subscriber can fill gaps without restarting.
 
 TD memory is dominated by state: in chunk 7's benchmark, peak resident memory was about 1.7 GB at 1M live orders and 8.8 GB at 10M, including the snapshot worker's copy of the state and a restore.
 
@@ -123,6 +125,8 @@ Signals, with what chunk 7 adds marked as such. Thresholds are **TBD** until rea
 - **Snapshots (chunk 7):** age of the newest snapshot, against the interval; write failures; snapshots skipped at restore and why (corruption or a failed decrypt points at storage or key problems).
 - **Restarts (chunk 7):** time from restart to caught up. Alert if it exceeds the budget, since that means replay isn't outrunning new blocks.
 - **Serving (chunk 7):** which replica serves, failovers, and client query failures.
+- **Feed (chunk 8):** relay lag behind the newest commitment, subscriber count per relay, frames refused by subscribers (a relay serving bad data), and how often subscribers restart from an image.
+- **Sessions (chunk 8):** connections, authentication failures, `NotCaughtUp` answers, and query latency (it rises while blocks apply).
 - **End to end:** submission-to-finality p50 and p99, from client-side probes.
 
 ## Failure runbooks

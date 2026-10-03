@@ -329,6 +329,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A public feed that can be verified, and private per-account sessions.
 
+**Status.** Built; gates pass. `apply` produces the feed message and its hash is committed. Clients rebuild the TD's depth exactly, and catch tampering, gaps and relay history loss. No identifier appears in the feed. Sessions run over TLS 1.3 with a mock quote and connection-bound account authentication. The leakage study shows full L2 exposes 90% of orders in thin markets; top 5 levels with bucketed quantities published every second brings that under 6%. Results are in [`bench/results/chunk8`](bench/results/chunk8/results.md).
+
 **Build**
 
 - A market-data message produced by `apply` (L2 deltas, trades, and a full image every M blocks), with its hash in `BlockCommitment`.

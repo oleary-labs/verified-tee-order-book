@@ -29,6 +29,8 @@ notary = { path = "crates/notary" }
 lightclient = { path = "crates/lightclient" }
 sim = { path = "crates/sim" }
 td-node = { path = "crates/td-node" }
+feed = { path = "crates/feed" }
+session = { path = "crates/session" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

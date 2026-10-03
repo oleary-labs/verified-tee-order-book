@@ -109,5 +109,6 @@ impl Stage<Block> for StateStage {
         self.last_roots = (outcomes_root(&output.outcomes), roots.state_root);
         sha2::Digest::update(out, self.last_roots.0);
         sha2::Digest::update(out, self.last_roots.1);
+        sha2::Digest::update(out, output.market_data.hash());
     }
 }

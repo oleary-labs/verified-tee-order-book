@@ -1,0 +1,25 @@
+[package]
+name = "session"
+description = "Per-account client sessions over TLS with (mock) attestation: balances, open orders, fills"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+state.workspace = true
+book.workspace = true
+crypto.workspace = true
+td-node.workspace = true
+borsh.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[dev-dependencies]
+adapter.workspace = true
+workload.workspace = true
+ingress.workspace = true
+
+[lints]
+workspace = true

@@ -17,9 +17,10 @@ Chunks 0–7 are in place:
 - the state tree;
 - crypto ingress;
 - ingress, ordering and data availability, with a deterministic simulator;
-- commitments, encrypted snapshots and replicas.
+- commitments, encrypted snapshots and replicas;
+- a verifiable market-data feed and attested per-account sessions.
 
-Market data and client sessions (chunk 8) is next.
+TDX, attestation and the KMS (chunk 9) is next.
 
 ## Layout
 
@@ -42,6 +43,8 @@ Market data and client sessions (chunk 8) is next.
 | `crates/notary` | Notary batch store: verification, equivocation, proposals, availability check, gap repair |
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
+| `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
+| `crates/session` | Per-account sessions over TLS 1.3 with (mock) attestation: balances, open orders, fills |
 | `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |

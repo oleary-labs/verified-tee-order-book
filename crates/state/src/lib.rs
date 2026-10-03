@@ -25,6 +25,7 @@ use book::{Book, Event, Fees, NewOrder, OrderRef};
 use borsh::BorshSerialize;
 use merkle::Namespace;
 use types::account::{AccountOpBody, RegisterAccount};
+use types::market_data::{self, BookImage, Level, LevelUpdate, MarketData, MarketUpdate, Trade};
 use types::order::{OrderBody, OrderId, Side};
 use types::system::{AdminAction, ChannelPolicy, Deposit, MarketConfig, MarketStatus, NotarySetChange};
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
@@ -97,6 +98,8 @@ pub struct BlockOutput {
     /// The block-level record (if any) first, then one per input, in order.
     pub outcomes: Vec<OutcomeRecord>,
     pub changes: StateChanges,
+    /// The public feed message for this block (chunk 8).
+    pub market_data: MarketData,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +131,8 @@ pub struct State {
     deposits: BTreeSet<u64>,
     notary_set: Option<NotarySetChange>,
     dirty: BTreeSet<Leaf>,
+    /// Trades in the current block, by market, in execution order.
+    trades: BTreeMap<MarketId, Vec<Trade>>,
 }
 
 impl Default for State {
@@ -166,6 +171,7 @@ impl State {
             // The global leaf exists from the first block, so the set of
             // leaves is a function of the state alone (see `snapshot`).
             dirty: BTreeSet::from([Leaf::Global]),
+            trades: BTreeMap::new(),
         }
     }
 
@@ -187,6 +193,34 @@ impl State {
 
     pub fn nonce_window(&self, account: AccountId) -> Option<Window> {
         self.accounts.get(account as usize).map(|a| a.nonces)
+    }
+
+    /// Every non-zero balance an account holds, by asset.
+    pub fn balances_of(&self, account: AccountId) -> Vec<(AssetId, Balance)> {
+        self.balances
+            .range((account, 0)..=(account, AssetId::MAX))
+            .filter(|(_, b)| **b != Balance::default())
+            .map(|((_, asset), b)| (*asset, *b))
+            .collect()
+    }
+
+    /// An account's resting orders, in order-ID order, with what each has locked.
+    pub fn orders_of(&self, account: AccountId) -> Vec<(MarketId, book::Resting, u128)> {
+        let from = OrderKey {
+            account,
+            id: OrderId::Nonce(0),
+        };
+        self.resting
+            .range(from..)
+            .take_while(|(k, _)| k.account == account)
+            .filter_map(|(k, m)| {
+                let r = self.markets[m].book.get(&OrderRef {
+                    account: k.account,
+                    id: k.id,
+                })?;
+                Some((*m, r, self.locks.get(k).map_or(0, |l| l.amount)))
+            })
+            .collect()
     }
 
     pub fn resting_orders(&self) -> usize {
@@ -246,7 +280,50 @@ impl State {
             height: h,
             outcomes,
             changes: self.drain_changes(),
+            market_data: self.drain_market_data(h),
         })
+    }
+
+    /// Trades and changed levels per market, plus full images at image
+    /// heights. Only aggregates: nothing identifies an account or order.
+    fn drain_market_data(&mut self, h: Height) -> MarketData {
+        let image_height = h.is_multiple_of(market_data::IMAGE_EVERY);
+        let mut trades = std::mem::take(&mut self.trades);
+        let mut markets = Vec::new();
+        for (id, m) in self.markets.iter_mut() {
+            let levels: Vec<LevelUpdate> = m
+                .book
+                .take_level_changes()
+                .into_iter()
+                .map(|c| LevelUpdate {
+                    side: side_byte(c.side),
+                    price_ticks: c.price_ticks,
+                    qty_lots: c.qty,
+                    count: c.count,
+                })
+                .collect();
+            let trades = trades.remove(id).unwrap_or_default();
+            let image = image_height.then(|| {
+                let level = |(price_ticks, qty_lots, count)| Level {
+                    price_ticks,
+                    qty_lots,
+                    count,
+                };
+                BookImage {
+                    bids: m.book.depth(Side::Bid, usize::MAX).into_iter().map(level).collect(),
+                    asks: m.book.depth(Side::Ask, usize::MAX).into_iter().map(level).collect(),
+                }
+            });
+            if !levels.is_empty() || !trades.is_empty() || image.is_some() {
+                markets.push(MarketUpdate {
+                    market: *id,
+                    trades,
+                    levels,
+                    image,
+                });
+            }
+        }
+        MarketData { markets }
     }
 
     fn apply_input(&mut self, h: Height, input: &Input, fx: &mut Vec<Effect>) -> Result<(), Code> {
@@ -469,6 +546,11 @@ impl State {
                     let net = taker_fee as i128 + maker_fee;
                     debug_assert!(net >= 0, "fees net out negative");
                     self.credit(PROTOCOL_ACCOUNT, cfg.quote_asset, net as u128);
+                    self.trades.entry(market).or_default().push(Trade {
+                        price_ticks,
+                        qty_lots,
+                        taker_side: side_byte(taker_side),
+                    });
                     fx.push(Effect::Fill {
                         market,
                         maker,

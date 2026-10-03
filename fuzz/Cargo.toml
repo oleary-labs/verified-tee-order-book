@@ -18,6 +18,7 @@ ingress = { path = "../crates/ingress" }
 crypto = { path = "../crates/crypto" }
 merkle = { path = "../crates/merkle" }
 td-node = { path = "../crates/td-node" }
+feed = { path = "../crates/feed" }
 borsh = { version = "1.8", features = ["derive"] }
 
 [[bin]]
@@ -65,6 +66,13 @@ bench = false
 [[bin]]
 name = "snapshot_restore"
 path = "fuzz_targets/snapshot_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "market_data"
+path = "fuzz_targets/market_data.rs"
 test = false
 doc = false
 bench = false
