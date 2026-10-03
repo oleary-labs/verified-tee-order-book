@@ -1,0 +1,31 @@
+[package]
+name = "devnet"
+description = "Local devnet: every role as a process over TCP, a launcher, a gateway with a web UI, and trading bots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vtob-devnet"
+path = "src/bin/vtob-devnet.rs"
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+state.workspace = true
+book.workspace = true
+td-node.workspace = true
+session.workspace = true
+feed.workspace = true
+sequencer.workspace = true
+notary.workspace = true
+lightclient.workspace = true
+ingress.workspace = true
+faults.workspace = true
+borsh.workspace = true
+clap.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

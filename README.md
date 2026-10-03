@@ -18,9 +18,30 @@ Chunks 0–7 are in place:
 - crypto ingress;
 - ingress, ordering and data availability, with a deterministic simulator;
 - commitments, encrypted snapshots and replicas;
-- a verifiable market-data feed and attested per-account sessions.
+- a verifiable market-data feed and attested per-account sessions;
+- a local devnet: every role as its own process, with bots and a web UI.
 
 TDX, attestation and the KMS (chunk 9) is next.
+
+## Local devnet
+
+```sh
+cargo run --release -p devnet --bin vtob-devnet -- up --fresh
+```
+
+This starts a sequencer, 4 notaries, 3 TD replicas and a feed relay as separate processes on localhost (ports 27000–27050), plus trading bots at 200 orders/s. The UI is at http://127.0.0.1:27050. From it you can:
+- watch books and trades;
+- place and cancel orders as one of four dev accounts;
+- see balances, open orders and fills from that account's attested session;
+- change the bot rate;
+- kill (SIGKILL) and restart any process.
+
+Data and logs go to `target/devnet`. Pass `--duration 60` to run headless for a minute and print latency and node status.
+
+It is a development network:
+- its consensus is not BFT-safe (Malachite comes later);
+- attestation is mocked;
+- the gateway holds the dev accounts' keys.
 
 ## Layout
 
@@ -45,6 +66,7 @@ TDX, attestation and the KMS (chunk 9) is next.
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
 | `crates/session` | Per-account sessions over TLS 1.3 with (mock) attestation: balances, open orders, fills |
+| `crates/devnet` | Local devnet: each role as a process over TCP, a launcher, a gateway with a web UI, and bots |
 | `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |

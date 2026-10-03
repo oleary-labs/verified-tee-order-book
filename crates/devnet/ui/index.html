@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vtob devnet</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --line: #262c36; --text: #d6dde6; --dim: #7d8794;
+    --bid: #2fbf71; --ask: #e5534b; --accent: #4c9aff; --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0 12px 0 0; }
+  .chip { color: var(--dim); } .chip b { color: var(--text); font-weight: 600; }
+  main { display: grid; grid-template-columns: minmax(300px, 1.1fr) minmax(300px, 1fr) minmax(320px, 1fr); gap: 12px; padding: 12px 16px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; min-width: 0; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--dim); margin: 2px 0 8px; font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { padding: 2px 6px; text-align: right; white-space: nowrap; }
+  th { color: var(--dim); font-weight: 500; }
+  td:first-child, th:first-child { text-align: left; }
+  .bid { color: var(--bid); } .ask { color: var(--ask); } .dim { color: var(--dim); } .warn { color: var(--warn); }
+  .tabs { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
+  button, select, input { background: #0d1117; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; font: inherit; }
+  button { cursor: pointer; } button:hover { border-color: var(--accent); }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  button.buy { background: #12361f; border-color: var(--bid); } button.sell { background: #3d1513; border-color: var(--ask); }
+  .ladder td { position: relative; }
+  .bar { position: absolute; top: 1px; bottom: 1px; right: 0; opacity: .18; }
+  .spread { text-align: center !important; color: var(--dim); padding: 4px; }
+  .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  .row label { color: var(--dim); width: 52px; }
+  .row input { width: 110px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .scroll { max-height: 260px; overflow: auto; }
+  #msg { min-height: 18px; color: var(--dim); }
+  .nodes td button { padding: 1px 6px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>vtob devnet</h1>
+  <span class="chip">finalized <b id="fin">–</b></span>
+  <span class="chip">feed <b id="feedh">–</b></span>
+  <span class="chip">frames verified <b id="fv">–</b> / rejected <b id="fr">–</b></span>
+  <span class="chip">receipt p50/p99 <b id="rl">–</b></span>
+  <span class="chip">final p50/p99 <b id="fl">–</b></span>
+  <span class="chip">submitted <b id="sub">–</b> / finalized <b id="fz">–</b></span>
+</header>
+<main>
+  <section>
+    <div class="tabs" id="tabs"></div>
+    <h2>Book <span class="dim" id="bookname"></span></h2>
+    <table class="ladder"><thead><tr><th>price</th><th>size</th><th>orders</th></tr></thead><tbody id="asks"></tbody></table>
+    <div class="spread" id="spread"></div>
+    <table class="ladder"><tbody id="bids"></tbody></table>
+    <h2 style="margin-top:12px">Trades</h2>
+    <div class="scroll"><table><thead><tr><th>time</th><th>price</th><th>size</th></tr></thead><tbody id="trades"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Order entry</h2>
+    <div class="row"><label>account</label><select id="acct"></select><span class="dim" id="acctinfo"></span></div>
+    <div class="row"><label>type</label>
+      <select id="kind"><option value="limit">limit</option><option value="post">post-only</option><option value="ioc">IOC</option><option value="market">market (protected)</option></select>
+    </div>
+    <div class="row"><label>price</label><input id="price" type="number" min="1"><span class="dim">ticks</span></div>
+    <div class="row"><label>size</label><input id="qty" type="number" min="1" value="5"><span class="dim">lots</span></div>
+    <div class="row"><button class="buy" onclick="place('buy')">Buy</button><button class="sell" onclick="place('sell')">Sell</button></div>
+    <div id="msg"></div>
+    <h2 style="margin-top:12px">Balances</h2>
+    <table><thead><tr><th>asset</th><th>free</th><th>locked</th></tr></thead><tbody id="bal"></tbody></table>
+    <h2 style="margin-top:12px">Open orders</h2>
+    <div class="scroll"><table><thead><tr><th>market</th><th>side</th><th>price</th><th>size</th><th></th></tr></thead><tbody id="orders"></tbody></table></div>
+    <h2 style="margin-top:12px">Fills</h2>
+    <div class="scroll"><table><thead><tr><th>height</th><th>market</th><th>side</th><th>price</th><th>size</th><th>role</th></tr></thead><tbody id="fills"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Bots</h2>
+    <div class="row"><input id="rate" type="range" min="0" max="5000" step="50" style="width:200px" onchange="setRate(this.value)"><b id="ratev"></b><span class="dim">orders/s</span></div>
+    <h2 style="margin-top:12px">Nodes</h2>
+    <table class="nodes"><thead><tr><th>node</th><th>height</th><th>info</th><th></th></tr></thead><tbody id="nodes"></tbody></table>
+    <p class="dim" style="margin-top:12px">Kill is SIGKILL. Notaries run devnet consensus, which is not BFT-safe; Malachite replaces it. Attestation is mocked; the gateway holds dev keys.</p>
+  </section>
+</main>
+<script>
+const ASSETS = ["USD", "BTC", "ETH", "SOL", "ATOM"];
+let market = 0, last = null, rateTouched = false;
+const $ = id => document.getElementById(id);
+const fmt = n => Number(n).toLocaleString();
+const ms = v => v ? v.toFixed(0) + "ms" : "–";
+async function post(path, body) {
+  const r = await fetch("/api/" + path, { method: "POST", body: JSON.stringify(body) });
+  return r.json();
+}
+function setRate(v) { rateTouched = true; post("bots", { rate: Number(v) }); }
+async function place(side) {
+  const body = { account: Number($("acct").value), market, side, kind: $("kind").value,
+                 price: Number($("price").value), qty: Number($("qty").value) };
+  if (!body.price || !body.qty) { $("msg").textContent = "price and size, please"; return; }
+  const r = await post("order", body);
+  $("msg").textContent = r.error ? "error: " + r.error : `submitted ${side} #${r.order}`;
+}
+async function cancel(id) { const r = await post("cancel", { account: Number($("acct").value), order: id }); $("msg").textContent = r.error || "cancel submitted"; }
+async function node(action, name) { await post(action, { node: name }); }
+for (let a = 0; a < 4; a++) $("acct").insertAdjacentHTML("beforeend", `<option value="${a}">account ${a}</option>`);
+$("acct").onchange = () => post("account", { account: Number($("acct").value) });
+
+function render(s) {
+  last = s;
+  $("fin").textContent = s.finalized_height; $("feedh").textContent = s.feed_height ?? "waiting for image";
+  const st = s.stats;
+  $("fv").textContent = fmt(st.frames_verified); $("fr").textContent = st.frames_rejected;
+  $("rl").textContent = ms(st.receipt_p50) + " / " + ms(st.receipt_p99);
+  $("fl").textContent = ms(st.final_p50) + " / " + ms(st.final_p99);
+  $("sub").textContent = fmt(st.submitted); $("fz").textContent = fmt(st.finalized);
+  if (!rateTouched) { $("rate").value = st.bots_rate; }
+  $("ratev").textContent = $("rate").value;
+
+  $("tabs").innerHTML = s.markets.map(m => `<button class="${m.id === market ? "on" : ""}" onclick="market=${m.id};render(last)">${m.name}</button>`).join("");
+  const m = s.markets[market];
+  $("bookname").textContent = m.name;
+  const maxq = Math.max(1, ...m.bids.concat(m.asks).map(l => Number(l[1])));
+  const row = (l, cls) => `<tr onclick="$('price').value=${l[0]}" style="cursor:pointer"><td class="${cls}">${fmt(l[0])}</td><td>${fmt(l[1])}<span class="bar" style="width:${100 * Number(l[1]) / maxq}%;background:var(--${cls})"></span></td><td class="dim">${l[2]}</td></tr>`;
+  $("asks").innerHTML = m.asks.slice(0, 12).reverse().map(l => row(l, "ask")).join("");
+  $("bids").innerHTML = m.bids.slice(0, 12).map(l => row(l, "bid")).join("");
+  const bb = m.bids[0], ba = m.asks[0];
+  $("spread").textContent = bb && ba ? `spread ${ba[0] - bb[0]} · mid ${((ba[0] + bb[0]) / 2).toFixed(1)}` : "–";
+  if (!$("price").value && bb) $("price").value = bb[0];
+  $("trades").innerHTML = m.trades.map(t => `<tr><td class="dim">${new Date(t[3]).toLocaleTimeString()}</td><td class="${t[2] ? "ask" : "bid"}">${fmt(t[0])}</td><td>${t[1]}</td></tr>`).join("");
+
+  const a = s.account;
+  $("acctinfo").textContent = a.error ? a.error : (a.replica != null ? `via td-${a.replica} @ ${a.height}` : "connecting…");
+  $("acctinfo").className = a.error ? "warn" : "dim";
+  $("bal").innerHTML = a.balances.map(b => `<tr><td>${ASSETS[b[0]] || b[0]}</td><td>${fmt(b[1])}</td><td>${fmt(b[2])}</td></tr>`).join("");
+  $("orders").innerHTML = a.orders.map(o => `<tr><td>${s.markets[o.market]?.name}</td><td class="${o.side ? "ask" : "bid"}">${o.side ? "sell" : "buy"}</td><td>${fmt(o.price)}</td><td>${o.qty}</td><td><button onclick="cancel(${o.id})">cancel</button></td></tr>`).join("");
+  $("fills").innerHTML = a.fills.map(f => `<tr><td>${f.height}</td><td>${s.markets[f.market]?.name}</td><td class="${f.side ? "ask" : "bid"}">${f.side ? "sell" : "buy"}</td><td>${fmt(f.price)}</td><td>${f.qty}</td><td class="dim">${f.maker ? "maker" : "taker"}</td></tr>`).join("");
+
+  $("nodes").innerHTML = s.nodes.map(n => {
+    const color = !n.alive ? "var(--ask)" : !n.responding ? "var(--warn)" : n.halted ? "var(--ask)" : "var(--bid)";
+    let info = "";
+    if (n.responding) {
+      if (n.name.startsWith("td")) info = `${n.serving ? "serving" : "<span class=warn>not serving</span>"} · snap ${n.snapshot ?? "–"} · ${n.agreement ?? ""}${n.halted ? " · <span class=ask>HALTED</span>" : ""}`;
+      else if (n.name.startsWith("notary")) info = `${fmt(n.items)} batches`;
+      else if (n.name === "relay") info = `${n.items} subscribers`;
+      else info = "batch seq";
+      info += ` · up ${n.uptime_s}s`;
+    } else info = n.alive ? "starting…" : "down";
+    const btn = n.alive ? `<button onclick="node('kill','${n.name}')">kill</button> <button onclick="node('restart','${n.name}')">restart</button>` : `<button onclick="node('start','${n.name}')">start</button>`;
+    return `<tr><td><span class="dot" style="background:${color}"></span>${n.name}</td><td>${n.height ?? "–"}</td><td class="dim" style="text-align:left">${info}</td><td>${btn}</td></tr>`;
+  }).join("");
+}
+new EventSource("/events").onmessage = e => render(JSON.parse(e.data));
+</script>
+</body>
+</html>

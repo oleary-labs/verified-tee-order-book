@@ -105,6 +105,9 @@ struct Inner<P: Prevalidate> {
     replica: Replica<P>,
     fills: FillIndex,
     latest_seen: Height,
+    /// Whether the node has learned the latest certified height (or applied
+    /// a block) since starting. A restarted node serves no one before.
+    synced: bool,
 }
 
 impl<P: Prevalidate> NodeView<P> {
@@ -115,6 +118,7 @@ impl<P: Prevalidate> NodeView<P> {
                 replica,
                 fills: FillIndex::new(keep_fills),
                 latest_seen,
+                synced: false,
             }),
         }
     }
@@ -128,6 +132,7 @@ impl<P: Prevalidate> NodeView<P> {
             let h = a.commitment.commitment.height;
             g.fills.record(h, &a.output);
             g.latest_seen = g.latest_seen.max(h);
+            g.synced = true;
         }
         t
     }
@@ -136,6 +141,7 @@ impl<P: Prevalidate> NodeView<P> {
     pub fn saw_certified(&self, height: Height) {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         g.latest_seen = g.latest_seen.max(height);
+        g.synced = true;
     }
 
     pub fn height(&self) -> Height {
@@ -155,7 +161,7 @@ impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
     fn answer(&self, account: AccountId, req: &Request) -> Response {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let height = g.replica.height();
-        if !g.replica.can_serve(g.latest_seen) {
+        if !g.synced || !g.replica.can_serve(g.latest_seen) {
             return Response::NotCaughtUp {
                 height,
                 latest: g.latest_seen,

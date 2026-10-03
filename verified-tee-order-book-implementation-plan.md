@@ -33,6 +33,8 @@ flowchart LR
   C6 --> C7
   C7 --> C8[8 Market data and sessions]
   C7 --> C9[9 TDX, attestation, KMS]
+  C8 --> C85[8.5 Local devnet]
+  C85 --> C10
   C8 --> C10[10 End-to-end performance and soak]
   C9 --> C10
   C10 --> C11[11 Upgrades]
@@ -45,7 +47,7 @@ Chunks 2, 4 and 5 can proceed in parallel once chunk 1 lands.
 | --- | --- |
 | 0–4 | M1: Deterministic core |
 | 5–6 | M2: Crypto and inputs |
-| 7–8 | M3: Commitments and replicas |
+| 7–8, 8.5 | M3: Commitments and replicas |
 | 9 | M4: TDX on GCP |
 | 10 | M5: Latency and load |
 | 11–12 | M6: Malachite, plus upgrades |
@@ -348,6 +350,44 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 - Feed size per block for each workload; relay fan-out capacity; latency from block to subscriber.
 - A leakage study on thin markets: how often an L2 change reveals a single order, under each mitigation (top N levels, bucketing, every k blocks).
+
+## Chunk 8.5: Local devnet
+
+**Goal.** The whole system running locally as real processes over real sockets, under load and under failure, with a UI to watch and drive it. It pulls forward the networked TD process that chunk 10 needs, and becomes chunk 10's harness.
+
+**Status.** Built; gates pass. `vtob-devnet up` runs the sequencer, 4 notaries, 3 TDs and a relay as separate processes, with a gateway, bots and a web UI. Under bot load, receipts take 18 ms p50 and finality 113–121 ms p50 on localhost, flat from 500 to 5,000 orders/s. SIGKILLing each role in turn loses no receipted order, and every role recovers within a second. Results are in [`bench/results/chunk8.5`](bench/results/chunk8.5/results.md).
+
+**Build**
+
+- `devnet` crate, one binary (`vtob-devnet`) with two modes:
+  - `node --role <sequencer|notary|td|relay>`: one role per process. A length-prefixed borsh transport over TCP, a real clock, and the same sans-IO components the simulator runs.
+  - `up`: a launcher that starts every role as a child process (sequencer, 4 notaries, 3 TDs, a feed relay), and hosts the gateway, the UI and trading bots.
+- **Devnet consensus:** the simulator's simplified round protocol (rotating proposer, availability check before voting, decide at more than two-thirds of votes, propose timeout), run across 4 notary processes. It is **not BFT-safe under asynchrony**; Malachite replaces it in chunk 12. Notaries persist batches and finalized blocks, and fetch from each other.
+- **TD process:** a replica with snapshots to disk, recovery on start, commitment exchange and divergence halt, a feed publisher, and a session server.
+- **Dev keys and genesis** from a seed: a mock KMS (static epoch, blinding and snapshot keys), funded dev accounts, markets.
+- **Gateway** (in the launcher), custodial for the demo:
+  - verifies the feed and rebuilds books;
+  - holds dev account keys, submits orders, and proxies sessions;
+  - serves a single-page UI over HTTP with server-sent events.
+- **UI:**
+  - depth ladder and trades per market;
+  - order entry and cancel;
+  - balances, open orders and fills;
+  - node status (heights, commitments, snapshots, serving replica);
+  - bot rate control, and kill/restart for any process.
+- Bots: market makers and takers around a moving mid, at a configurable rate. Orders are per-order HPKE envelopes; order channels in the devnet come later.
+
+**Gates**
+
+- **Up.** One command starts the network; an order placed through the gateway finalizes, fills, and shows in the feed and the account's session.
+- **Agreement under load.** Bots at a sustained rate for several minutes: all TDs sign identical results at every height, and the gateway verifies every feed frame.
+- **Kill tests on real processes.** SIGKILL the sequencer, a notary, the serving TD, and the relay, one at a time and during load. Each time, blocks keep finalizing (or resume once the process restarts), every receipted order is finalized, restarted TDs recover from snapshots and catch up, and clients fail over.
+
+**Measurements**
+
+- On localhost under bot load: submit-to-receipt, submit-to-finality and submit-to-fill-visible latency (p50/p99).
+- CPU and memory per role.
+- Recovery time of each role after a kill.
 
 ## Chunk 9: TDX, attestation and KMS
 
