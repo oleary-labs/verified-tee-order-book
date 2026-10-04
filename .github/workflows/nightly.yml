@@ -1,0 +1,85 @@
+name: nightly
+
+# What doesn't need to run on every push: the macOS build (the golden
+# digests must match on Linux x86_64 and macOS arm64), longer fuzzing, and
+# the informational benchmarks. Skipped when nothing landed in the last day.
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          if [ "${{ github.event_name }}" = workflow_dispatch ] || [ -n "$(git log --since='25 hours ago' --oneline)" ]; then
+            echo run=true >> "$GITHUB_OUTPUT"
+          else
+            echo run=false >> "$GITHUB_OUTPUT"
+          fi
+
+  macos:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --release
+      - run: cargo test --release -p types -p adapter --features types/blake3
+      - run: cargo test -p detrand -p workload -p types -p adapter
+
+  fuzz:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [workload_log, trace, fault_plan, types_decode, state_apply, ingress_prevalidate, snapshot_restore, market_data]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=300
+        working-directory: fuzz
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+
+  benches:
+    # Informational: numbers in the log, nothing gated.
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -q -p harness -- recovery-bench --orders 100000,1000000 --threads 4
+      - run: cargo run --release -q -p harness -- feed-bench --subscribers 10,100
+      - run: cargo run --release -q -p harness -- session-bench --clients 1,8
+      - run: cargo run --release -q -p harness -- leakage
+      - run: cargo run --release -q -p harness -- ingress-bench --block 20000
+      - run: cargo run --release -q -p harness -- hash-spike

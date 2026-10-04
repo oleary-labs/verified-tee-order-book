@@ -4,7 +4,7 @@
 # the binary's hash, starts the KMS, distributes its public key, and
 # (re)starts every role under systemd.
 #
-#   ansible-playbook playbooks/deploy.yml                    # origin/main
+#   ansible-playbook playbooks/deploy.yml                    # newest CI-built commit on main
 #   ansible-playbook playbooks/deploy.yml -e commit=<sha>
 #   ansible-playbook playbooks/deploy.yml -e fresh=true      # wipe state (and KMS keys) first
 - name: Fetch the binary
@@ -13,11 +13,16 @@
   gather_facts: false
   vars_files: [../group_vars/all.yml]
   tasks:
-    - name: Resolve the commit
+    - name: Resolve the commit (default: the newest commit on main with a successful CI build)
       ansible.builtin.shell: |
-        git fetch -q origin main && git rev-parse {{ commit | default('origin/main') }}
+        {% if commit is defined %}
+        git rev-parse {{ commit }}
+        {% else %}
+        gh run list --workflow ci --branch main --status success --limit 1 --json headSha --jq '.[0].headSha'
+        {% endif %}
       register: sha
       changed_when: false
+      failed_when: sha.stdout == ''
 
     - name: Find CI's successful run for it
       ansible.builtin.shell: >

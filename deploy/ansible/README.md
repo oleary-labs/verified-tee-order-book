@@ -38,8 +38,10 @@ ansible-playbook playbooks/vms.yml -e action=start
 ansible-playbook playbooks/destroy.yml -e confirm=destroy
 ```
 
-Deploy a specific commit with `-e commit=<sha>`; it must have a successful
-CI run (the `linux-binary` job uploads the binary).
+By default a deploy uses the newest commit on main with a successful CI run
+(the `linux-binary` job uploads the binary; docs- and deploy-only commits
+don't trigger CI). Deploy a specific commit with `-e commit=<sha>`; it must
+have a successful CI run.
 
 ## Notes
 

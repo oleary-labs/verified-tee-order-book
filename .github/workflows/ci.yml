@@ -1,9 +1,19 @@
 name: ci
 
+# Every push and PR: tests on Linux and the deployable Linux binary.
+# macOS tests, fuzzing and informational benchmarks run nightly
+# (nightly.yml): macOS minutes bill at 10x on private repos.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**/*.md", "bench/results/**", "deploy/**", ".idea/**"]
   pull_request:
+    paths-ignore: ["**/*.md", "bench/results/**", "deploy/**", ".idea/**"]
+
+# A newer push supersedes a run still in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,13 +21,8 @@ env:
 
 jobs:
   test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux x86_64 and macOS arm64: the golden workload digests must match on both.
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: test (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -50,16 +55,6 @@ jobs:
           ./target/release/vtob diff "$T/r1.trace" "$T/debug.trace"
       # Simulation (chunk 6): more seeded runs with random faults than the default 300.
       - run: SIM_RUNS=2000 cargo test --release -p sim --test gates random_faults
-      # Recovery (chunk 7): snapshot and restore costs at 100k and 1M live orders. Informational.
-      - run: cargo run --release -q -p harness -- recovery-bench --orders 100000,1000000 --threads 4
-      # Feed and sessions (chunk 8): sizes, fan-out, session latency, leakage. Informational.
-      - run: cargo run --release -q -p harness -- feed-bench --subscribers 10,100
-      - run: cargo run --release -q -p harness -- session-bench --clients 1,8
-      - run: cargo run --release -q -p harness -- leakage
-      # Ingress (chunk 5): crypto primitive costs and pre-validation scaling. Informational.
-      - run: cargo run --release -q -p harness -- ingress-bench --block 20000
-      # Hash spike (chunk 1): SHA-256 vs BLAKE3 on this runner's CPU. Informational.
-      - run: cargo run --release -q -p harness -- hash-spike
 
   linux-binary:
     # A static Linux build of vtob-devnet for deployments (deploy/ansible
@@ -79,22 +74,6 @@ jobs:
           name: vtob-devnet-linux-x86_64
           path: target/x86_64-unknown-linux-musl/release/vtob-devnet
           retention-days: 30
-
-  fuzz:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [workload_log, trace, fault_plan, types_decode, state_apply, ingress_prevalidate, snapshot_restore, market_data]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
-      - run: cargo install cargo-fuzz --locked
-      - run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=120
-        working-directory: fuzz
 
   bench:
     # Compares the PR head against its base on the same runner.
