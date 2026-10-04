@@ -1,22 +1,46 @@
 //! Sessions (chunk 8): an authenticated account gets exactly its own
 //! balances, open orders and fills; everything else is refused.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use adapter::TEST_CHAIN;
 use adapter::inputs::TEST_BLINDING_KEY;
+use attest::{Measurement, MockQuoter};
+use crypto::sig::Keypair;
 use ingress::Pinned;
 use session::proto::{Request, Response, read_msg, write_msg};
 use session::view::{FILL_PAGE, NodeView};
-use session::{Client, ClientError, Identity, MockAttestor, Policy, Server, connect_unauthenticated};
+use session::{Client, ClientError, Identity, Policy, Server, connect_unauthenticated};
 use state::Effect;
 use td_node::testkit::{Chain, config, keys};
 use td_node::{Crypto, Replica};
 use types::tx::Tx;
 use workload::{Profile, WorkloadConfig, generate};
 
-const MEASUREMENT: [u8; 48] = [0x4d; 48];
+const MEASUREMENT: Measurement = Measurement {
+    mrtd: [0x4d; 48],
+    rtmr: [[0; 48]; 4],
+};
+
+fn quoter(seed: u8, measurement: Measurement) -> MockQuoter {
+    MockQuoter {
+        key: Keypair::from_seed([seed; 32]),
+        measurement,
+    }
+}
+
+fn policy_for(q: &MockQuoter, measurements: Vec<Measurement>) -> Policy {
+    Policy {
+        chain: TEST_CHAIN,
+        attestation: attest::Policy {
+            measurements,
+            tcb_statuses: vec![],
+            allow_debug: false,
+            mock_attestor: Some(q.key.public()),
+        },
+    }
+}
 const HELD_BACK: usize = 5;
 
 fn crypto() -> Crypto {
@@ -31,7 +55,7 @@ fn crypto() -> Crypto {
 struct Setup {
     view: Arc<NodeView<Crypto>>,
     chain: Chain,
-    attestor: MockAttestor,
+    attestor: MockQuoter,
     /// Fills per account, counted from block outputs.
     fills: BTreeMap<u32, usize>,
 }
@@ -74,20 +98,15 @@ fn setup() -> Setup {
     Setup {
         view,
         chain,
-        attestor: MockAttestor::new([0xa7; 32]),
+        attestor: quoter(0xa7, MEASUREMENT),
         fills,
     }
 }
 
 fn start(s: &Setup) -> (Server, Policy) {
-    let identity = Identity::generate(&s.attestor, MEASUREMENT, keys(0, TEST_BLINDING_KEY).output.public());
+    let identity = Identity::attested(&s.attestor, keys(0, TEST_BLINDING_KEY).output.public()).unwrap();
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, s.view.clone()).unwrap();
-    let policy = Policy {
-        chain: TEST_CHAIN,
-        attestor: s.attestor.public(),
-        measurements: BTreeSet::from([MEASUREMENT]),
-    };
-    (server, policy)
+    (server, policy_for(&s.attestor, vec![MEASUREMENT]))
 }
 
 fn connect(server: &Server, policy: &Policy, account: u32) -> Client {
@@ -207,28 +226,37 @@ fn clients_refuse_unattested_servers() {
     let (server, policy) = start(&s);
     let key = adapter::account_keypair(1);
     // Another attestor pinned.
-    let mut p = policy.clone();
-    p.attestor = MockAttestor::new([1; 32]).public();
+    let p = policy_for(&quoter(1, MEASUREMENT), vec![MEASUREMENT]);
     assert!(matches!(
         Client::connect(server.addr, &p, 1, &key).err(),
-        Some(ClientError::Attestation("quote signature"))
+        Some(ClientError::Attestation(attest::Refused::BadMockSignature))
     ));
     // A measurement that isn't approved.
-    let mut p = policy.clone();
-    p.measurements = BTreeSet::from([[0u8; 48]]);
+    let other = Measurement {
+        mrtd: [0; 48],
+        rtmr: [[0; 48]; 4],
+    };
+    let p = policy_for(&s.attestor, vec![other]);
     assert!(matches!(
         Client::connect(server.addr, &p, 1, &key).err(),
-        Some(ClientError::Attestation("measurement not approved"))
+        Some(ClientError::Attestation(attest::Refused::Measurement))
     ));
-    // A server presenting a genuine quote for some other TD's certificate
+    // Real-TDX policy: mock evidence is refused outright.
+    let mut p = policy.clone();
+    p.attestation.mock_attestor = None;
+    assert!(matches!(
+        Client::connect(server.addr, &p, 1, &key).err(),
+        Some(ClientError::Attestation(attest::Refused::MockNotAllowed))
+    ));
+    // A server presenting genuine evidence for some other TD's certificate
     // (a man in the middle replaying it).
-    let genuine = Identity::generate(&s.attestor, MEASUREMENT, [7; 32]);
-    let mut forged = Identity::generate(&s.attestor, MEASUREMENT, [7; 32]);
+    let genuine = Identity::attested(&s.attestor, [7; 32]).unwrap();
+    let mut forged = Identity::attested(&s.attestor, [7; 32]).unwrap();
     forged.hello = genuine.hello.clone();
     let mitm = Server::start("127.0.0.1:0", TEST_CHAIN, forged, s.view.clone()).unwrap();
     assert!(matches!(
         Client::connect(mitm.addr, &policy, 1, &key).err(),
-        Some(ClientError::Attestation("quote not bound to this connection"))
+        Some(ClientError::Attestation(attest::Refused::ReportData))
     ));
 }
 

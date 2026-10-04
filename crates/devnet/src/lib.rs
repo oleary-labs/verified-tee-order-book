@@ -17,6 +17,7 @@
 pub mod config;
 pub mod gateway;
 pub mod http;
+pub mod kms_role;
 pub mod net;
 pub mod notary_role;
 pub mod relay_role;
@@ -27,6 +28,14 @@ pub mod td_role;
 use config::{Devnet, Node};
 
 /// Runs one role until killed. Exits if the launcher that started it dies.
+/// Writes the local devnet's attestation policy (mock evidence only) into
+/// the data directory, for the KMS and clients.
+pub fn write_local_policy(d: &Devnet) -> std::io::Result<()> {
+    std::fs::create_dir_all(&d.data_dir)?;
+    let json = serde_json::to_vec_pretty(&d.local_policy()).map_err(std::io::Error::other)?;
+    std::fs::write(d.policy_path(), json)
+}
+
 pub fn run_node(d: &Devnet, n: Node) -> std::io::Result<()> {
     let parent = std::os::unix::process::parent_id();
     std::thread::spawn(move || {
@@ -42,6 +51,7 @@ pub fn run_node(d: &Devnet, n: Node) -> std::io::Result<()> {
         Node::Notary(i) => notary_role::run(d, i),
         Node::Td(j) => td_role::run(d, j),
         Node::Relay => relay_role::run(d),
+        Node::Kms => kms_role::run(d),
         Node::Client(_) => Err(std::io::Error::other("clients aren't a role")),
     }
 }

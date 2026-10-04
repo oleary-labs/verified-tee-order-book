@@ -32,6 +32,7 @@ td-node = { path = "crates/td-node" }
 feed = { path = "crates/feed" }
 session = { path = "crates/session" }
 devnet = { path = "crates/devnet" }
+attest = { path = "crates/attest" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

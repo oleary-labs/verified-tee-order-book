@@ -30,6 +30,7 @@ sim.workspace = true
 td-node.workspace = true
 feed.workspace = true
 session.workspace = true
+attest.workspace = true
 detrand.workspace = true
 hdrhistogram.workspace = true
 clap.workspace = true

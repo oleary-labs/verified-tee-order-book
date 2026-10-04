@@ -3,29 +3,21 @@
 use std::io::{self, Read, Write};
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use types::hash::Hash32;
 use types::order::OrderId;
 use types::{AccountId, AssetId, Height, MarketId, PublicKey, Signature};
 
 /// Largest message either side accepts.
 pub const MAX_MESSAGE: usize = 16 << 20;
 
-/// A mock TDX quote: the attestor signs the TD's measurement and report
-/// data. Chunk 9 replaces it with a real quote checked by `dcap-qvl`.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
-pub struct MockQuote {
-    pub measurement: [u8; 48],
-    /// `H(tls certificate || output key)`: binds this TLS session's key and
-    /// the replica's commitment-signing key to the measurement.
-    pub report_data: Hash32,
-    pub sig: Signature,
-}
-
-/// The first message on every session, from the server.
+/// The first message on every session, from the server: the TD's boot
+/// evidence and everything its report data binds, except the certificate,
+/// which the client takes from the TLS connection itself.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
-    pub quote: MockQuote,
+    pub evidence: attest::Evidence,
     pub output_key: PublicKey,
+    pub wrap_key: [u8; 32],
+    pub nonce: [u8; 32],
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]

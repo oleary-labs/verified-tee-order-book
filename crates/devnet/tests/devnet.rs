@@ -69,6 +69,7 @@ fn devnet_trades_agrees_and_survives_kills() {
         ..Devnet::default()
     };
     let _ = std::fs::remove_dir_all(&d.data_dir);
+    devnet::write_local_policy(&d).unwrap();
     let sup = Arc::new(Supervisor::new(d.clone(), env!("CARGO_BIN_EXE_vtob-devnet").into()));
     sup.start_all().unwrap();
     let gw = Gateway::start(d.clone(), 300).unwrap();

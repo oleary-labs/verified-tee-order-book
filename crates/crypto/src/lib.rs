@@ -15,3 +15,4 @@ pub mod client;
 pub mod envelope;
 pub mod rng;
 pub mod sig;
+pub mod wrap;

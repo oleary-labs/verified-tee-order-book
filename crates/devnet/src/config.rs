@@ -6,7 +6,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use borsh::{BorshDeserialize, BorshSerialize};
-use crypto::envelope::EpochSecret;
 use crypto::sig::Keypair;
 use state::Input;
 use types::account::RegisterAccount;
@@ -21,6 +20,8 @@ pub enum Node {
     Notary(u16),
     Td(u16),
     Relay,
+    /// Key management: attests TDs and releases keys to them.
+    Kms,
     /// A client connection (gateway, bots); never dialed.
     Client(u64),
 }
@@ -32,6 +33,7 @@ impl std::fmt::Display for Node {
             Node::Notary(i) => write!(f, "notary-{i}"),
             Node::Td(j) => write!(f, "td-{j}"),
             Node::Relay => write!(f, "relay"),
+            Node::Kms => write!(f, "kms"),
             Node::Client(c) => write!(f, "client-{c}"),
         }
     }
@@ -44,6 +46,7 @@ impl std::str::FromStr for Node {
         match s {
             "sequencer" => Ok(Node::Sequencer),
             "relay" => Ok(Node::Relay),
+            "kms" => Ok(Node::Kms),
             _ if s.starts_with("notary-") => Ok(Node::Notary(num("notary-")?)),
             _ if s.starts_with("td-") => Ok(Node::Td(num("td-")?)),
             _ => Err(format!("unknown node {s}")),
@@ -114,6 +117,7 @@ impl Devnet {
                     Node::Notary(i) => 1 + i,
                     Node::Td(j) => 20 + j,
                     Node::Relay => 30,
+                    Node::Kms => 32,
                     Node::Client(_) => return None,
                 },
         )
@@ -180,7 +184,7 @@ impl Devnet {
     }
 
     pub fn nodes(&self) -> Vec<Node> {
-        let mut v = vec![Node::Sequencer];
+        let mut v = vec![Node::Kms, Node::Sequencer];
         v.extend((0..self.notaries).map(Node::Notary));
         v.extend((0..self.tds).map(Node::Td));
         v.push(Node::Relay);
@@ -199,29 +203,61 @@ impl Devnet {
         Keypair::from_seed(seed_bytes(self.seed, b"account", a as u64))
     }
 
-    /// Mock KMS: the epoch key every TD gets.
-    pub fn epoch_secret(&self) -> EpochSecret {
-        EpochSecret::derive(1, &seed_bytes(self.seed, b"epoch", 1))
+    /// The local stand-in for TDX: TDs on machines without TDX quote with
+    /// this, and the local devnet's policy accepts it.
+    pub fn mock_quoter(&self) -> attest::MockQuoter {
+        let h = seed_bytes(self.seed, b"mock-measurement", 0);
+        let mut mrtd = [0u8; 48];
+        mrtd[..32].copy_from_slice(&h);
+        attest::MockQuoter {
+            key: Keypair::from_seed(seed_bytes(self.seed, b"mock-attestor", 0)),
+            measurement: attest::Measurement {
+                mrtd,
+                rtmr: [[0; 48]; 4],
+            },
+        }
     }
 
-    pub fn blinding_key(&self) -> [u8; 32] {
-        seed_bytes(self.seed, b"blinding", 0)
+    /// The local devnet's attestation policy: mock evidence only.
+    pub fn local_policy(&self) -> attest::Policy {
+        let q = self.mock_quoter();
+        attest::Policy {
+            measurements: vec![q.measurement],
+            tcb_statuses: vec![],
+            allow_debug: false,
+            mock_attestor: Some(q.key.public()),
+        }
     }
 
-    pub fn snapshot_key(&self) -> [u8; 32] {
-        seed_bytes(self.seed, b"snapshot", 0)
+    /// The attestation policy: `policy.json` in the data directory, written
+    /// by the launcher locally and by Ansible on GCP.
+    pub fn policy_path(&self) -> PathBuf {
+        self.data_dir.join("policy.json")
     }
 
-    /// The mock attestor TDs' quotes are signed by.
-    pub fn attestor(&self) -> session::MockAttestor {
-        session::MockAttestor::new(seed_bytes(self.seed, b"attestor", 0))
+    /// The KMS's public keys, published by the KMS at first start.
+    pub fn kms_public_path(&self) -> PathBuf {
+        self.data_dir.join("kms-public.json")
     }
 
-    pub fn measurement(&self) -> [u8; 48] {
-        let h = seed_bytes(self.seed, b"measurement", 0);
-        let mut m = [0u8; 48];
-        m[..32].copy_from_slice(&h);
-        m
+    pub fn load_policy(&self) -> std::io::Result<attest::Policy> {
+        attest::Policy::load(&self.policy_path())
+    }
+
+    /// Waits for the KMS's public key file, then reads the signing key.
+    pub fn kms_public(&self) -> std::io::Result<PublicKey> {
+        let path = self.kms_public_path();
+        for _ in 0..600 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let v: serde_json::Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
+                let hex = v["signing"]
+                    .as_str()
+                    .ok_or_else(|| std::io::Error::other("kms-public.json: no signing key"))?;
+                return attest::unhex(hex).map_err(std::io::Error::other);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(std::io::Error::other(format!("{} never appeared", path.display())))
     }
 
     pub fn notary_infos(&self) -> Vec<NotaryInfo> {

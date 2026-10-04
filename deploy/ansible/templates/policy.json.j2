@@ -1,0 +1,8 @@
+{# Every TD VM's MRTD and RTMR0-2 as read after its reboot, with RTMR3
+   after one extension with the deployed binary. #}
+{% set ms = [] %}
+{% for h in groups['vtob'] if hostvars[h].tdx | bool %}
+{% set r = hostvars[h].regs.stdout_lines %}
+{% set _ = ms.append({'mrtd': r[0], 'rtmr': [r[1], r[2], r[3], expected_rtmr3]}) %}
+{% endfor %}
+{{ {'measurements': ms | unique | list, 'tcb_statuses': tcb_statuses, 'allow_debug': false, 'mock_attestor': none} | to_nice_json }}

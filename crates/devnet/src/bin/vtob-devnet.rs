@@ -110,6 +110,7 @@ fn up(d: Devnet, fresh: bool, bots: u64, duration: Option<u64>) -> std::io::Resu
         let _ = std::fs::remove_dir_all(&d.data_dir);
     }
     std::fs::create_dir_all(&d.data_dir)?;
+    devnet::write_local_policy(&d)?;
     let sup = Arc::new(Supervisor::new(d.clone(), std::env::current_exe()?));
     sup.start_all()?;
     let gw = Gateway::start(d.clone(), bots)?;

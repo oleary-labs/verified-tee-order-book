@@ -4,12 +4,11 @@
 //! orders and fills, only ever for the account that authenticated.
 //!
 //! 1. **TLS 1.3** with a key the TD generates at boot.
-//! 2. **Attestation.** The server's first message is a quote whose report
-//!    data is `H(certificate || output key)`. The client checks the quote
-//!    against a pinned attestor and a set of approved measurements, and that
-//!    it names the certificate this connection actually used. Here the quote
-//!    is a mock signed by a test attestor; chunk 9 swaps in a real TDX quote,
-//!    and the binding stays the same.
+//! 2. **Attestation.** The server's first message carries the TD's boot
+//!    evidence (a TDX quote with Intel collateral, or a mock locally). Its
+//!    report data binds the TD's output key and this TLS certificate, so the
+//!    client checks the evidence against its attestation policy and that it
+//!    names the certificate this connection actually used.
 //! 3. **Account authentication.** The client signs the session's exported
 //!    keying material with the account key, so the proof only works on this
 //!    connection: it can't be replayed or relayed.
@@ -18,7 +17,6 @@
 pub mod proto;
 pub mod view;
 
-use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -30,10 +28,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, ServerConfig, ServerConnection, StreamOwned};
-use types::hash::{Domain, Hash32, hash_parts};
+use types::hash::Domain;
 use types::{AccountId, ChainId, PublicKey};
 
-use crate::proto::{Hello, MockQuote, Request, Response, read_msg, write_msg};
+use crate::proto::{Hello, Request, Response, read_msg, write_msg};
 use crate::view::QuerySource;
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-vtob-session-auth";
@@ -41,11 +39,6 @@ const SERVER_NAME: &str = "td.vtob.invalid";
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// `H(certificate || output key)`: what a quote's report data must be.
-pub fn report_data(cert: &[u8], output_key: &PublicKey) -> Hash32 {
-    hash_parts(Domain::Attestation, &[cert, output_key])
 }
 
 /// The message an account signs to authenticate a session.
@@ -58,49 +51,33 @@ pub fn auth_message(chain: &ChainId, account: AccountId, exporter: &[u8; 32]) ->
     m
 }
 
-fn quote_message(measurement: &[u8; 48], report_data: &Hash32) -> Vec<u8> {
-    let mut m = Domain::Attestation.tag().to_vec();
-    m.extend_from_slice(b"/mock-quote");
-    m.extend_from_slice(measurement);
-    m.extend_from_slice(report_data);
-    m
-}
-
-/// Stands in for the TDX quoting enclave and Intel's collateral: signs
-/// `(measurement, report data)`. Test-only.
-pub struct MockAttestor {
-    key: Keypair,
-}
-
-impl MockAttestor {
-    pub fn new(seed: [u8; 32]) -> Self {
-        MockAttestor {
-            key: Keypair::from_seed(seed),
-        }
-    }
-
-    pub fn public(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    pub fn quote(&self, measurement: [u8; 48], report_data: Hash32) -> MockQuote {
-        MockQuote {
-            measurement,
-            report_data,
-            sig: self.key.sign(&quote_message(&measurement, &report_data)),
-        }
-    }
-}
-
-/// What a client trusts: the attestor and the approved measurements.
+/// What a client trusts: the chain, and the attestation policy (approved
+/// measurements, TCB statuses, and for local devnets a mock attestor).
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub chain: ChainId,
-    pub attestor: PublicKey,
-    pub measurements: BTreeSet<[u8; 48]>,
+    pub attestation: attest::Policy,
 }
 
-/// The TD's TLS identity, generated at boot.
+/// A TLS key and self-signed certificate, generated inside the TD at boot.
+pub struct TlsKey {
+    pub cert: CertificateDer<'static>,
+    key: PrivatePkcs8KeyDer<'static>,
+}
+
+impl TlsKey {
+    pub fn generate() -> Self {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 key");
+        let params = rcgen::CertificateParams::new(vec![SERVER_NAME.to_string()]).expect("params");
+        let cert = params.self_signed(&kp).expect("self-signed certificate");
+        TlsKey {
+            cert: cert.der().clone(),
+            key: PrivatePkcs8KeyDer::from(kp.serialize_der()),
+        }
+    }
+}
+
+/// The TD's TLS identity: its key, and the hello with its boot evidence.
 pub struct Identity {
     pub cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
@@ -108,19 +85,30 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// A fresh Ed25519 TLS key and self-signed certificate, with a quote
-    /// binding them to the replica's output key and measurement.
-    pub fn generate(attestor: &MockAttestor, measurement: [u8; 48], output_key: PublicKey) -> Self {
-        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 key");
-        let params = rcgen::CertificateParams::new(vec![SERVER_NAME.to_string()]).expect("params");
-        let cert = params.self_signed(&kp).expect("self-signed certificate");
-        let cert = cert.der().clone();
-        let quote = attestor.quote(measurement, report_data(&cert, &output_key));
+    pub fn new(tls: TlsKey, hello: Hello) -> Self {
         Identity {
-            key: PrivatePkcs8KeyDer::from(kp.serialize_der()),
-            cert,
-            hello: Hello { quote, output_key },
+            cert: tls.cert,
+            key: tls.key,
+            hello,
         }
+    }
+
+    /// A fresh TLS key, with evidence from `quoter` binding it and
+    /// `output_key`; for tests and tools (a TD reuses its boot evidence).
+    pub fn attested(quoter: &dyn attest::Quoter, output_key: PublicKey) -> io::Result<Self> {
+        let tls = TlsKey::generate();
+        let (wrap_key, nonce) = ([0u8; 32], [0u8; 32]);
+        let rd = attest::td_report_data(&output_key, &tls.cert, &wrap_key, &nonce);
+        let evidence = quoter.evidence(rd)?;
+        Ok(Identity::new(
+            tls,
+            Hello {
+                evidence,
+                output_key,
+                wrap_key,
+                nonce,
+            },
+        ))
     }
 }
 
@@ -261,9 +249,10 @@ impl ServerCertVerifier for DeferToQuote {
 #[derive(Debug)]
 pub enum ClientError {
     Io(io::Error),
-    /// The quote doesn't verify, names an unapproved measurement, or isn't
-    /// bound to this connection's certificate.
-    Attestation(&'static str),
+    /// The evidence doesn't verify, names an unapproved measurement, or
+    /// isn't bound to this connection's certificate.
+    Attestation(attest::Refused),
+    NoCertificate,
     Denied(String),
 }
 
@@ -305,18 +294,13 @@ impl Client {
             .conn
             .peer_certificates()
             .and_then(|c| c.first())
-            .ok_or(ClientError::Attestation("no certificate"))?
+            .ok_or(ClientError::NoCertificate)?
             .to_vec();
-        let q = &hello.quote;
-        if !crypto::sig::verify(&policy.attestor, &quote_message(&q.measurement, &q.report_data), &q.sig) {
-            return Err(ClientError::Attestation("quote signature"));
-        }
-        if !policy.measurements.contains(&q.measurement) {
-            return Err(ClientError::Attestation("measurement not approved"));
-        }
-        if q.report_data != report_data(&cert, &hello.output_key) {
-            return Err(ClientError::Attestation("quote not bound to this connection"));
-        }
+        let rd = attest::td_report_data(&hello.output_key, &cert, &hello.wrap_key, &hello.nonce);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        attest::verify(&hello.evidence, &policy.attestation, &rd, now).map_err(ClientError::Attestation)?;
         let exporter = tls
             .conn
             .export_keying_material([0u8; 32], EXPORTER_LABEL, None)

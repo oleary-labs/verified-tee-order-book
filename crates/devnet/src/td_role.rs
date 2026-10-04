@@ -8,10 +8,12 @@ use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crypto::envelope::EpochSecret;
 use faults::Injector;
 use ingress::Pinned;
+use session::proto::Hello;
 use session::view::NodeView;
-use session::{Identity, Server};
+use session::{Identity, Server, TlsKey};
 use td_node::divergence::{Checker, agreement};
 use td_node::store::{FileStore, SnapshotStore};
 use td_node::{Crypto, Halt, Keys, Replica, StepError};
@@ -21,7 +23,7 @@ use types::block::FinalizedBlock;
 use types::hash::Hash32;
 
 use crate::config::{Devnet, Node, random32};
-use crate::net::{Event, Msg, Net, NodeStatus, next_event};
+use crate::net::{Event, KeyRequest, Msg, Net, NodeStatus, RELEASE_INFO, ReleasedKeys, next_event};
 
 const RETRY: Duration = Duration::from_millis(250);
 
@@ -30,7 +32,8 @@ struct Td {
     j: u16,
     net: Net,
     view: Arc<NodeView<Crypto>>,
-    output_key: [u8; 32],
+    registration: attest::Registration,
+    kms_public: [u8; 32],
     snapshots: FileStore,
     checker: Checker,
     blocks: BTreeMap<Height, FinalizedBlock>,
@@ -41,6 +44,8 @@ struct Td {
     last_agreement: Option<Hash32>,
     started: Instant,
     subscribed: BTreeSet<u16>,
+    /// Boot phases and their durations, reported once the TD first serves.
+    boot_timings: Option<Vec<(&'static str, u128)>>,
 }
 
 impl Td {
@@ -114,10 +119,11 @@ impl Td {
             self.last_progress = Instant::now();
             let sc = applied.commitment;
             self.last_agreement = Some(agreement(&sc.commitment));
-            self.observe(self.j, self.output_key, &sc);
+            let reg = self.registration;
+            self.observe(self.j, &reg, &sc);
             let msg = Msg::Commitment {
                 replica: self.j,
-                key: self.output_key,
+                registration: Box::new(reg),
                 sc,
             };
             for k in 0..self.d.tds {
@@ -138,10 +144,16 @@ impl Td {
         }
     }
 
-    fn observe(&mut self, from: u16, key: [u8; 32], sc: &types::commitment::SignedCommitment) {
-        // Devnet: a replica's key is taken from its first commitment after
-        // each boot; chunk 9 registers keys through attestation instead.
-        self.checker.set_key(from, key);
+    fn observe(&mut self, from: u16, reg: &attest::Registration, sc: &types::commitment::SignedCommitment) {
+        // Only output keys the KMS registered after attesting their TD.
+        if !reg.verify(&self.kms_public) {
+            eprintln!(
+                "td-{}: commitment from td-{from} with an unregistered key; ignored",
+                self.j
+            );
+            return;
+        }
+        self.checker.set_key(from, reg.output_key);
         if let Ok(Some(d)) = self.checker.observe(from, sc) {
             let height = d.height;
             eprintln!("td-{}: DIVERGENCE at height {height}: {:?}", self.j, d.results);
@@ -153,6 +165,16 @@ impl Td {
     }
 
     fn tick(&mut self) {
+        if self.boot_timings.is_some() && self.view.height() >= self.latest_seen && self.latest_seen > 0 {
+            let t = self.boot_timings.take().expect("checked");
+            let parts: Vec<String> = t.iter().map(|(k, ms)| format!("{k} {ms} ms")).collect();
+            eprintln!(
+                "td-{}: serving {} ms after start ({}; then catch-up)",
+                self.j,
+                self.started.elapsed().as_millis(),
+                parts.join(", ")
+            );
+        }
         if self.subscribed.len() < self.d.notaries as usize {
             self.subscribe();
         }
@@ -190,7 +212,11 @@ impl Td {
                     self.view.saw_certified(st.height);
                 }
             }
-            Msg::Commitment { replica, key, sc } => self.observe(replica, key, &sc),
+            Msg::Commitment {
+                replica,
+                registration,
+                sc,
+            } => self.observe(replica, &registration, &sc),
             Msg::Status => {
                 let latest = self.latest_seen;
                 let (height, halted, serving) = self.view.with_replica(|r| {
@@ -216,52 +242,168 @@ impl Td {
     }
 }
 
+/// What a TD boot obtained from the KMS.
+struct Booted {
+    output: crypto::sig::Keypair,
+    tls: TlsKey,
+    hello: Hello,
+    registration: attest::Registration,
+    keys: ReleasedKeys,
+}
+
+/// Attests to the KMS and receives the keys. Retries until it succeeds: a
+/// refusal means the policy doesn't (yet) approve this TD.
+fn boot(
+    d: &Devnet,
+    j: u16,
+    net: &Net,
+    rx: &std::sync::mpsc::Receiver<Event>,
+    timings: &mut Vec<(&'static str, u128)>,
+) -> io::Result<Booted> {
+    let t = Instant::now();
+    let quoter: Box<dyn attest::Quoter> = if attest::TsmQuoter::available() {
+        let tsm = attest::TsmQuoter::intel();
+        let h = attest::measure_binary(&tsm)?;
+        eprintln!("td-{j}: TDX guest; binary {} measured into RTMR3", attest::hex(&h[..8]));
+        Box::new(tsm)
+    } else {
+        eprintln!("td-{j}: no TDX; using the devnet's mock quoter");
+        Box::new(d.mock_quoter())
+    };
+    timings.push(("measure", t.elapsed().as_millis()));
+    let output = crypto::sig::Keypair::from_seed(random32());
+    let tls = TlsKey::generate();
+    let wrap = crypto::wrap::WrapKey::from_seed(&random32());
+    loop {
+        let t = Instant::now();
+        net.send(Node::Kms, &Msg::KmsChallenge);
+        let nonce = match wait_for(rx, Duration::from_secs(2), |m| match m {
+            Msg::KmsNonce(n) => Some(*n),
+            _ => None,
+        }) {
+            Some(n) => n,
+            None => continue,
+        };
+        timings.push(("nonce", t.elapsed().as_millis()));
+        let t = Instant::now();
+        let rd = attest::td_report_data(&output.public(), &tls.cert, &wrap.public(), &nonce);
+        let evidence = match quoter.evidence(rd) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("td-{j}: quoting failed: {e}; retrying");
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        timings.push(("quote and collateral", t.elapsed().as_millis()));
+        let t = Instant::now();
+        let req = KeyRequest {
+            evidence: evidence.clone(),
+            output_key: output.public(),
+            tls_cert: tls.cert.to_vec(),
+            wrap_key: wrap.public(),
+            nonce,
+        };
+        net.send(Node::Kms, &Msg::KmsRequest(Box::new(req)));
+        let answer = wait_for(rx, Duration::from_secs(10), |m| match m {
+            Msg::KmsRelease(r) => Some(Ok((**r).clone())),
+            Msg::KmsRefused(why) => Some(Err(why.clone())),
+            _ => None,
+        });
+        match answer {
+            Some(Ok(rel)) => {
+                let pt = wrap
+                    .open(RELEASE_INFO, &nonce, &rel.enc, &rel.sealed)
+                    .map_err(|_| io::Error::other("KMS release didn't open"))?;
+                let keys: ReleasedKeys = borsh::from_slice(&pt)?;
+                timings.push(("kms verify and release", t.elapsed().as_millis()));
+                let hello = Hello {
+                    evidence,
+                    output_key: output.public(),
+                    wrap_key: wrap.public(),
+                    nonce,
+                };
+                return Ok(Booted {
+                    output,
+                    tls,
+                    hello,
+                    registration: rel.registration,
+                    keys,
+                });
+            }
+            Some(Err(why)) => {
+                eprintln!("td-{j}: KMS refused: {why}; retrying in 10 s");
+                std::thread::sleep(Duration::from_secs(10));
+            }
+            None => eprintln!("td-{j}: no answer from the KMS; retrying"),
+        }
+    }
+}
+
+/// Waits for a message matching `f`, dropping others (nothing else matters
+/// before boot completes).
+fn wait_for<T>(rx: &std::sync::mpsc::Receiver<Event>, timeout: Duration, f: impl Fn(&Msg) -> Option<T>) -> Option<T> {
+    let end = Instant::now() + timeout;
+    while let Some(ev) = next_event(rx, Some(end)) {
+        if let Event::Msg(_, m) = ev
+            && let Some(v) = f(&m)
+        {
+            return Some(v);
+        }
+        if Instant::now() >= end {
+            break;
+        }
+    }
+    None
+}
+
 pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let started = Instant::now();
     let me = Node::Td(j);
     let dir = d.dir(me);
     std::fs::create_dir_all(&dir)?;
     let snapshots = FileStore::open(&dir.join("snapshots"), Arc::new(Injector::disabled()))?;
-    // A fresh output key every boot, as a TD would generate inside TDX.
-    let output = crypto::sig::Keypair::from_seed(random32());
-    let output_key = output.public();
+    let kms_public = d.kms_public()?;
+    let mut addrs = BTreeMap::new();
+    for n in d.nodes() {
+        if matches!(n, Node::Notary(_) | Node::Td(_) | Node::Relay | Node::Kms) && n != me {
+            addrs.insert(n, d.addr(n).expect("addr"));
+        }
+    }
+    let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
+    let mut timings = Vec::new();
+    let b = boot(d, j, &net, &rx, &mut timings)?;
     let keys = Keys {
-        output,
-        blinding: d.blinding_key(),
-        snapshot: d.snapshot_key(),
-        measurement: d.measurement(),
+        output: b.output,
+        blinding: b.keys.blinding,
+        snapshot: b.keys.snapshot,
+        measurement: attest::measurement_digest(&b.registration.measurement),
     };
     let crypto = Crypto {
         chain: d.chain(),
-        epochs: BTreeMap::from([(1, d.epoch_secret())]),
+        epochs: BTreeMap::from([(b.keys.epoch, EpochSecret::derive(b.keys.epoch, &b.keys.epoch_ikm))]),
         pinned: Pinned::default(),
         threads: 4,
     };
     let t = Instant::now();
     let (replica, skipped) = Replica::recover(d.td_config(), keys, crypto, &snapshots, || d.genesis());
+    timings.push(("restore", t.elapsed().as_millis()));
     eprintln!(
-        "td-{j}: restored at height {} in {} ms ({} snapshots skipped)",
+        "td-{j}: restored at height {} ({} snapshots skipped)",
         replica.height(),
-        t.elapsed().as_millis(),
         skipped.len()
     );
     let latest_seen = replica.height();
     let view = Arc::new(NodeView::new(replica, 10_000));
-    let identity = Identity::generate(&d.attestor(), d.measurement(), output_key);
+    let identity = Identity::new(b.tls, b.hello);
     let _server = Server::start(&d.session_listen(j).to_string(), d.chain(), identity, view.clone())?;
-    let mut addrs = BTreeMap::new();
-    for n in d.nodes() {
-        if matches!(n, Node::Notary(_) | Node::Td(_) | Node::Relay) && n != me {
-            addrs.insert(n, d.addr(n).expect("addr"));
-        }
-    }
-    let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
     let mut td = Td {
         d: d.clone(),
         j,
         net,
         view,
-        output_key,
+        registration: b.registration,
+        kms_public,
         snapshots,
         checker: Checker::new(d.chain(), BTreeMap::new()),
         blocks: BTreeMap::new(),
@@ -272,6 +414,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
         last_agreement: None,
         started,
         subscribed: BTreeSet::new(),
+        boot_timings: Some(timings),
     };
     td.subscribe();
     // Learn the latest decided height before serving anyone.

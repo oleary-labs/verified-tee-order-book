@@ -1,10 +1,12 @@
 # Deploys a commit: downloads CI's static Linux build of vtob-devnet for it,
-# writes the hosts file from the inventory, and (re)starts every role under
-# systemd.
+# writes the hosts file, reboots the TD VMs (RTMR3 measures the binary once
+# per boot), builds the attestation policy from the TD VMs' measurements and
+# the binary's hash, starts the KMS, distributes its public key, and
+# (re)starts every role under systemd.
 #
 #   ansible-playbook playbooks/deploy.yml                    # origin/main
 #   ansible-playbook playbooks/deploy.yml -e commit=<sha>
-#   ansible-playbook playbooks/deploy.yml -e fresh=true      # wipe state first
+#   ansible-playbook playbooks/deploy.yml -e fresh=true      # wipe state (and KMS keys) first
 - name: Fetch the binary
   hosts: localhost
   connection: local
@@ -33,19 +35,33 @@
       register: dl
       changed_when: "'cached' not in dl.stdout"
 
-    - name: Remember it for the next play
+    - name: The binary's hash, and RTMR3 after measuring it into a fresh register
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, sys
+            h = hashlib.sha384(open(sys.argv[1], 'rb').read()).digest()
+            print(h.hex(), hashlib.sha384(bytes(48) + h).hexdigest())
+          - "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/vtob-devnet"
+      register: hashes
+      changed_when: false
+
+    - name: Remember them
       ansible.builtin.set_fact:
         binary: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/vtob-devnet"
         deployed_sha: "{{ sha.stdout }}"
+        binary_hash: "{{ hashes.stdout.split()[0] }}"
+        expected_rtmr3: "{{ hashes.stdout.split()[1] }}"
 
-- name: Install and start
+- name: Install
   hosts: vtob
   become: true
   gather_facts: false
   vars_files: [../group_vars/all.yml]
   vars:
     binary: "{{ hostvars['localhost'].binary }}"
-    units: "{{ vtob_roles | map('regex_replace', '^(.*)$', 'vtob-\\1') | list }}"
   tasks:
     - name: Wait for SSH through IAP
       ansible.builtin.wait_for_connection:
@@ -96,14 +112,104 @@
         mode: "0644"
       when: "'gateway' in vtob_roles"
 
-    - name: Start
+    - name: Enable units, except TDs (they must not start, and extend RTMR3, before their measurements are read)
       ansible.builtin.systemd_service:
-        name: "{{ item }}"
+        name: vtob-{{ item }}
+        enabled: "{{ not item.startswith('td-') }}"
+        daemon_reload: true
+      loop: "{{ vtob_roles }}"
+
+- name: Reboot TD VMs and read their measurements
+  hosts: vtob
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Reboot (RTMR3 is extended once per boot; a new binary needs a fresh register)
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      when: tdx | bool
+
+    - name: Read MRTD and RTMR0-2
+      ansible.builtin.shell: |
+        M=/sys/class/misc/tdx_guest/measurements
+        for r in mrtd rtmr0 rtmr1 rtmr2 rtmr3; do xxd -p -c 48 $M/$r:sha384; done
+      register: regs
+      changed_when: false
+      when: tdx | bool
+
+    - name: Check RTMR3 is fresh
+      ansible.builtin.assert:
+        that: regs.stdout_lines[4] == '0' * 96
+        fail_msg: "RTMR3 isn't zero after reboot; something extended it first"
+      when: tdx | bool
+
+- name: Write the attestation policy
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Policy from each TD VM's boot measurements and the binary's RTMR3
+      ansible.builtin.template:
+        src: ../templates/policy.json.j2
+        dest: "{{ playbook_dir }}/../artifacts/{{ deployed_sha }}/policy.json"
+        mode: "0644"
+
+- name: Start the KMS and distribute its public key
+  hosts: vtob
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    artifacts: "{{ playbook_dir }}/../artifacts/{{ hostvars['localhost'].deployed_sha }}"
+  tasks:
+    - name: Policy (the KMS and clients read it)
+      ansible.builtin.copy:
+        src: "{{ artifacts }}/policy.json"
+        dest: /var/lib/vtob/policy.json
+        owner: "{{ vtob_user }}"
+        mode: "0644"
+
+    - name: Start the KMS
+      ansible.builtin.systemd_service:
+        name: vtob-kms
+        state: restarted
+      when: "'kms' in vtob_roles"
+
+    - name: Wait for its public key
+      ansible.builtin.wait_for:
+        path: /var/lib/vtob/kms-public.json
+        timeout: 60
+      when: "'kms' in vtob_roles"
+
+    - name: Fetch it
+      ansible.builtin.fetch:
+        src: /var/lib/vtob/kms-public.json
+        dest: "{{ artifacts }}/kms-public.json"
+        flat: true
+      when: "'kms' in vtob_roles"
+
+    - name: Distribute it
+      ansible.builtin.copy:
+        src: "{{ artifacts }}/kms-public.json"
+        dest: /var/lib/vtob/kms-public.json
+        owner: "{{ vtob_user }}"
+        mode: "0644"
+      when: "'kms' not in vtob_roles"
+
+- name: Start everything else
+  hosts: vtob
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Start (and enable the TDs now)
+      ansible.builtin.systemd_service:
+        name: vtob-{{ item }}
         state: restarted
         enabled: true
-        daemon_reload: true
-      loop: "{{ units }}"
+      loop: "{{ vtob_roles | reject('equalto', 'kms') | list }}"
 
     - name: Deployed
       ansible.builtin.debug:
-        msg: "{{ inventory_hostname }}: {{ units | join(', ') }} at {{ hostvars['localhost'].deployed_sha[:7] }}"
+        msg: "{{ inventory_hostname }}: {{ vtob_roles | join(', ') }} at {{ hostvars['localhost'].deployed_sha[:7] }}"

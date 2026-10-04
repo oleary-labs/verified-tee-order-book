@@ -101,6 +101,7 @@ pub struct Gateway {
     humans: Mutex<BTreeMap<AccountId, Account>>,
     rng: Mutex<TestRng>,
     epoch: EpochPublic,
+    policy: Policy,
     next_tag: AtomicU64,
 }
 
@@ -141,6 +142,29 @@ impl Gateway {
             addrs.insert(n, d.addr(n).expect("addr"));
         }
         let (net, rx) = Net::start(Node::Client(1), None, addrs)?;
+        let policy = Policy {
+            chain: d.chain(),
+            attestation: d.load_policy()?,
+        };
+        // The epoch key orders are encrypted to, signed by the KMS.
+        let kms = d.kms_public()?;
+        let epoch = loop {
+            net.send(Node::Kms, &Msg::KmsEpoch);
+            let end = Instant::now() + Duration::from_secs(1);
+            let mut got = None;
+            while let Some(ev) = next_event(&rx, Some(end)) {
+                if let Event::Msg(_, m) = ev
+                    && let Msg::KmsEpochPublic { epoch, pk, sig } = *m
+                    && crypto::sig::verify(&kms, &crate::net::epoch_message(epoch, &pk), &sig)
+                {
+                    got = Some(EpochPublic { epoch, pk });
+                    break;
+                }
+            }
+            if let Some(e) = got {
+                break e;
+            }
+        };
         let humans = (0..HUMANS)
             .map(|a| {
                 let mut acc = Account::new(a, d.account_key(a));
@@ -149,7 +173,8 @@ impl Gateway {
             })
             .collect();
         let gw = Arc::new(Gateway {
-            epoch: d.epoch_secret().public(),
+            epoch,
+            policy,
             verifier: Mutex::new(Verifier::new(d.chain(), BTreeMap::new())),
             d,
             net,
@@ -182,11 +207,7 @@ impl Gateway {
     }
 
     pub fn policy(&self) -> Policy {
-        Policy {
-            chain: self.d.chain(),
-            attestor: self.d.attestor().public(),
-            measurements: std::collections::BTreeSet::from([self.d.measurement()]),
-        }
+        self.policy.clone()
     }
 
     /// Submits a transaction; `tag` tracks it to receipt and finality.

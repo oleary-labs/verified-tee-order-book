@@ -86,11 +86,11 @@ pub enum Msg {
     FetchBlock(Height),
     Status,
     NodeStatus(NodeStatus),
-    /// TD to TD: a signed commitment, with the signer's current output key
-    /// (the devnet's stand-in for key registration through attestation).
+    /// TD to TD: a signed commitment, with the KMS's registration of the
+    /// signer's output key.
     Commitment {
         replica: u16,
-        key: [u8; 32],
+        registration: Box<attest::Registration>,
         sc: SignedCommitment,
     },
     /// TD to relay, relay to subscriber.
@@ -100,6 +100,55 @@ pub enum Msg {
         from: Height,
         to: Height,
     },
+    /// TD to KMS: ask for a fresh nonce to bind into a quote.
+    KmsChallenge,
+    KmsNonce([u8; 32]),
+    KmsRequest(Box<KeyRequest>),
+    KmsRelease(Box<KeyRelease>),
+    KmsRefused(String),
+    /// Anyone to KMS: the current epoch's public key, signed.
+    KmsEpoch,
+    KmsEpochPublic {
+        epoch: u16,
+        pk: [u8; 32],
+        sig: Signature,
+    },
+}
+
+/// A TD asking for keys: its evidence and everything the evidence binds.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
+pub struct KeyRequest {
+    pub evidence: attest::Evidence,
+    pub output_key: [u8; 32],
+    pub tls_cert: Vec<u8>,
+    pub wrap_key: [u8; 32],
+    pub nonce: [u8; 32],
+}
+
+/// Keys wrapped to the TD's one-time key, and its registration.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
+pub struct KeyRelease {
+    pub enc: [u8; 32],
+    pub sealed: Vec<u8>,
+    pub registration: attest::Registration,
+}
+
+/// What a KMS releases to an attested TD.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
+pub struct ReleasedKeys {
+    pub epoch: u16,
+    pub epoch_ikm: [u8; 32],
+    pub snapshot: [u8; 32],
+    pub blinding: [u8; 32],
+}
+
+pub const RELEASE_INFO: &[u8] = b"vtob/v1/kms-release";
+
+pub fn epoch_message(epoch: u16, pk: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"vtob/v1/epoch-public".to_vec();
+    m.extend_from_slice(&epoch.to_le_bytes());
+    m.extend_from_slice(pk);
+    m
 }
 
 pub enum Event {

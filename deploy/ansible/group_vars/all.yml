@@ -14,6 +14,8 @@ base_port: 27000
 ui_port: 27050
 bots_rate: 200
 snapshot_every: 150
+# TCB statuses the KMS and clients accept from Intel's collateral.
+tcb_statuses: [UpToDate, SWHardeningNeeded]
 
 vtob_user: vtob
 
@@ -28,4 +30,4 @@ vms:
   - { name: notary-2, zone: us-central1-c, machine: e2-standard-2, roles: [notary-2] }
   - { name: notary-3, zone: us-central1-f, machine: e2-standard-2, roles: [notary-3] }
   - { name: seq-0, zone: us-central1-a, machine: e2-standard-2, roles: [sequencer] }
-  - { name: edge-0, zone: us-central1-b, machine: e2-standard-2, roles: [relay, gateway] }
+  - { name: edge-0, zone: us-central1-b, machine: e2-standard-2, roles: [kms, relay, gateway] }

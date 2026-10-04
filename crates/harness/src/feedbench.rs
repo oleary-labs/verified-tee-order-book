@@ -484,7 +484,7 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
     use adapter::inputs::TEST_BLINDING_KEY;
     use session::proto::{Request, Response};
     use session::view::NodeView;
-    use session::{Client, Identity, MockAttestor, Policy, Server};
+    use session::{Client, Identity, Policy, Server};
     use td_node::testkit::{Chain, config, keys};
     use td_node::{Crypto, Replica};
 
@@ -520,14 +520,23 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
             ((), Some(a))
         });
     }
-    let attestor = MockAttestor::new([0xa7; 32]);
-    let measurement = [0x4d; 48];
-    let identity = Identity::generate(&attestor, measurement, keys(0, TEST_BLINDING_KEY).output.public());
+    let attestor = attest::MockQuoter {
+        key: crypto::sig::Keypair::from_seed([0xa7; 32]),
+        measurement: attest::Measurement {
+            mrtd: [0x4d; 48],
+            rtmr: [[0; 48]; 4],
+        },
+    };
+    let identity = Identity::attested(&attestor, keys(0, TEST_BLINDING_KEY).output.public())?;
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, view.clone())?;
     let policy = Policy {
         chain: TEST_CHAIN,
-        attestor: attestor.public(),
-        measurements: BTreeSet::from([measurement]),
+        attestation: attest::Policy {
+            measurements: vec![attestor.measurement],
+            tcb_statuses: vec![],
+            allow_debug: false,
+            mock_attestor: Some(attestor.key.public()),
+        },
     };
     println!(
         "\n== sessions: {} accounts, {} resting orders, TLS 1.3 + mock attestation over loopback",
