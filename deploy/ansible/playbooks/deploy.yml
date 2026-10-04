@@ -1,0 +1,109 @@
+# Deploys a commit: downloads CI's static Linux build of vtob-devnet for it,
+# writes the hosts file from the inventory, and (re)starts every role under
+# systemd.
+#
+#   ansible-playbook playbooks/deploy.yml                    # origin/main
+#   ansible-playbook playbooks/deploy.yml -e commit=<sha>
+#   ansible-playbook playbooks/deploy.yml -e fresh=true      # wipe state first
+- name: Fetch the binary
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Resolve the commit
+      ansible.builtin.shell: |
+        git fetch -q origin main && git rev-parse {{ commit | default('origin/main') }}
+      register: sha
+      changed_when: false
+
+    - name: Find CI's successful run for it
+      ansible.builtin.shell: >
+        gh run list --workflow ci --commit {{ sha.stdout }} --status success --limit 1
+        --json databaseId --jq '.[0].databaseId'
+      register: run
+      changed_when: false
+      failed_when: run.stdout == ''
+
+    - name: Download the binary
+      ansible.builtin.shell: |
+        d={{ playbook_dir }}/../artifacts/{{ sha.stdout }}
+        [ -x $d/vtob-devnet ] && echo cached && exit 0
+        mkdir -p $d && gh run download {{ run.stdout }} -n vtob-devnet-linux-x86_64 -D $d && chmod +x $d/vtob-devnet
+      register: dl
+      changed_when: "'cached' not in dl.stdout"
+
+    - name: Remember it for the next play
+      ansible.builtin.set_fact:
+        binary: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/vtob-devnet"
+        deployed_sha: "{{ sha.stdout }}"
+
+- name: Install and start
+  hosts: vtob
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    binary: "{{ hostvars['localhost'].binary }}"
+    units: "{{ vtob_roles | map('regex_replace', '^(.*)$', 'vtob-\\1') | list }}"
+  tasks:
+    - name: Wait for SSH through IAP
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Stop everything before replacing it
+      ansible.builtin.shell: systemctl stop 'vtob-*' || true
+      changed_when: false
+
+    - name: Wipe state (fresh deploys only)
+      ansible.builtin.file:
+        path: /var/lib/vtob
+        state: absent
+      when: fresh | default(false) | bool
+
+    - name: Directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ vtob_user }}"
+        mode: "0755"
+      loop: [/opt/vtob, /var/lib/vtob]
+
+    - name: Binary
+      ansible.builtin.copy:
+        src: "{{ binary }}"
+        dest: /opt/vtob/vtob-devnet
+        mode: "0755"
+
+    - name: Hosts file
+      ansible.builtin.template:
+        src: ../templates/hosts.json.j2
+        dest: /opt/vtob/hosts.json
+        mode: "0644"
+
+    - name: Role units
+      ansible.builtin.template:
+        src: ../templates/vtob-node.service.j2
+        dest: /etc/systemd/system/vtob-{{ item }}.service
+        mode: "0644"
+      loop: "{{ vtob_roles | reject('equalto', 'gateway') | list }}"
+      loop_control: { loop_var: role }
+
+    - name: Gateway unit
+      ansible.builtin.template:
+        src: ../templates/vtob-gateway.service.j2
+        dest: /etc/systemd/system/vtob-gateway.service
+        mode: "0644"
+      when: "'gateway' in vtob_roles"
+
+    - name: Start
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+        enabled: true
+        daemon_reload: true
+      loop: "{{ units }}"
+
+    - name: Deployed
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ units | join(', ') }} at {{ hostvars['localhost'].deployed_sha[:7] }}"

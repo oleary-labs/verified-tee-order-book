@@ -547,7 +547,7 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
             addrs.insert(n, d.addr(n).expect("addr"));
         }
     }
-    let (net, rx) = Net::start(me, d.addr(me), addrs)?;
+    let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
     let (batch_log, batches) = RecordLog::open(&dir.join("store.log"))?;
     let (block_log, blocks) = RecordLog::open(&dir.join("blocks.log"))?;
     let prod = Producer::recover(

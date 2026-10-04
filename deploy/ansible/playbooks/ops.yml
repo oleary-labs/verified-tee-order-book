@@ -1,0 +1,57 @@
+# Day-to-day operations on deployed roles.
+#
+#   ansible-playbook playbooks/ops.yml -e action=status
+#   ansible-playbook playbooks/ops.yml -e action=kill -e role=td-0     # SIGKILL; systemd restarts it
+#   ansible-playbook playbooks/ops.yml -e action=stop  [-e role=...]
+#   ansible-playbook playbooks/ops.yml -e action=start [-e role=...]
+#   ansible-playbook playbooks/ops.yml -e action=logs  -e role=notary-2
+- name: Operate vtob roles
+  hosts: vtob
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    targets: "{{ [role] if role is defined else vtob_roles }}"
+  tasks:
+    - name: Skip hosts that don't run the role
+      ansible.builtin.meta: end_host
+      when: role is defined and role not in vtob_roles
+
+    - name: Status
+      ansible.builtin.shell: |
+        for r in {{ targets | join(' ') }}; do
+          printf '%-10s %-8s since %s\n' $r "$(systemctl is-active vtob-$r)" \
+            "$(systemctl show vtob-$r -p ActiveEnterTimestamp --value)"
+        done
+      register: st
+      changed_when: false
+      when: action == 'status'
+
+    - name: Show status
+      ansible.builtin.debug: { msg: "{{ st.stdout_lines }}" }
+      when: action == 'status'
+
+    - name: SIGKILL (systemd restarts it after a second)
+      ansible.builtin.command: systemctl kill -s KILL vtob-{{ item }}
+      loop: "{{ targets }}"
+      when: action == 'kill'
+
+    - name: Stop or start
+      ansible.builtin.systemd_service:
+        name: vtob-{{ item }}
+        state: "{{ 'stopped' if action == 'stop' else 'started' }}"
+      loop: "{{ targets }}"
+      when: action in ['stop', 'start']
+
+    - name: Logs
+      ansible.builtin.command: journalctl -u vtob-{{ item }} -n {{ lines | default(40) }} --no-pager
+      loop: "{{ targets }}"
+      register: logs
+      changed_when: false
+      when: action == 'logs'
+
+    - name: Show logs
+      ansible.builtin.debug: { msg: "{{ item.stdout_lines }}" }
+      loop: "{{ logs.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      when: action == 'logs'

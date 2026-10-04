@@ -28,17 +28,25 @@ struct Common {
     /// TDs snapshot every this many blocks.
     #[arg(long, default_value_t = 150)]
     snapshot_every: u64,
+    /// A JSON file mapping each node to the address of its host, for
+    /// deployments across machines. Without it, everything is localhost.
+    #[arg(long)]
+    hosts: Option<PathBuf>,
 }
 
 impl Common {
-    fn devnet(&self) -> Devnet {
-        Devnet {
+    fn devnet(&self) -> std::io::Result<Devnet> {
+        let mut d = Devnet {
             seed: self.seed,
             base_port: self.base_port,
             data_dir: self.data.clone(),
             snapshot_every: self.snapshot_every,
             ..Devnet::default()
+        };
+        if let Some(h) = &self.hosts {
+            d.load_hosts(h).map_err(std::io::Error::other)?;
         }
+        Ok(d)
     }
 }
 
@@ -58,24 +66,35 @@ enum Cmd {
         #[arg(long)]
         duration: Option<u64>,
     },
-    /// Run one role (the launcher starts these).
+    /// Run one role (the launcher starts these; systemd does on GCP).
     Node {
         #[command(flatten)]
         common: Common,
         #[arg(long)]
         role: Node,
     },
+    /// Run only the gateway, bots and UI, against nodes started elsewhere.
+    Gateway {
+        #[command(flatten)]
+        common: Common,
+        #[arg(long, default_value_t = 200)]
+        bots: u64,
+        /// Where the UI listens.
+        #[arg(long, default_value = "127.0.0.1:27050")]
+        ui: std::net::SocketAddr,
+    },
 }
 
 fn main() -> ExitCode {
     let r = match Cli::parse().cmd {
-        Cmd::Node { common, role } => devnet::run_node(&common.devnet(), role),
+        Cmd::Node { common, role } => common.devnet().and_then(|d| devnet::run_node(&d, role)),
         Cmd::Up {
             common,
             fresh,
             bots,
             duration,
-        } => up(common.devnet(), fresh, bots, duration),
+        } => common.devnet().and_then(|d| up(d, fresh, bots, duration)),
+        Cmd::Gateway { common, bots, ui } => common.devnet().and_then(|d| gateway(d, bots, ui)),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -94,7 +113,7 @@ fn up(d: Devnet, fresh: bool, bots: u64, duration: Option<u64>) -> std::io::Resu
     let sup = Arc::new(Supervisor::new(d.clone(), std::env::current_exe()?));
     sup.start_all()?;
     let gw = Gateway::start(d.clone(), bots)?;
-    devnet::http::serve(d.gateway_addr(), gw.clone(), sup.clone())?;
+    devnet::http::serve(d.gateway_addr(), gw.clone(), Some(sup.clone()))?;
     println!(
         "devnet up: UI at http://{}  (logs and data in {})",
         d.gateway_addr(),
@@ -103,7 +122,7 @@ fn up(d: Devnet, fresh: bool, bots: u64, duration: Option<u64>) -> std::io::Resu
     match duration {
         Some(secs) => {
             std::thread::sleep(Duration::from_secs(secs));
-            let snap = devnet::http::snapshot(&gw, &sup);
+            let snap = devnet::http::snapshot(&gw, Some(&sup));
             println!("{}", serde_json::to_string_pretty(&snap["stats"]).unwrap_or_default());
             println!("{}", serde_json::to_string_pretty(&snap["nodes"]).unwrap_or_default());
             sup.stop_all();
@@ -112,5 +131,14 @@ fn up(d: Devnet, fresh: bool, bots: u64, duration: Option<u64>) -> std::io::Resu
         None => loop {
             std::thread::sleep(Duration::from_secs(3600));
         },
+    }
+}
+
+fn gateway(d: Devnet, bots: u64, ui: std::net::SocketAddr) -> std::io::Result<()> {
+    let gw = Gateway::start(d, bots)?;
+    devnet::http::serve(ui, gw, None)?;
+    println!("gateway up: UI at http://{ui}");
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
     }
 }

@@ -1,0 +1,31 @@
+# The GCP deployment: one project, one region, zones a/b/c/f.
+gcp_project: oleary-labs-vtob
+gcp_region: us-central1
+network: vtob-net
+subnet: vtob-us-central1
+subnet_range: 10.10.0.0/24
+image_family: ubuntu-2404-lts-amd64
+image_project: ubuntu-os-cloud
+disk_size_gb: 20
+
+# The devnet's port layout (crates/devnet/src/config.rs): roles at
+# base_port + 0..31, TD sessions at +40.., the UI at +50.
+base_port: 27000
+ui_port: 27050
+bots_rate: 200
+snapshot_every: 150
+
+vtob_user: vtob
+
+# Every VM, its zone and the roles it runs. TDs need TDX; nothing else does.
+# One notary per zone, so losing a zone loses one notary (3 of 4 still finalize).
+vms:
+  - { name: td-0, zone: us-central1-a, machine: c3-standard-4, tdx: true, roles: [td-0] }
+  - { name: td-1, zone: us-central1-b, machine: c3-standard-4, tdx: true, roles: [td-1] }
+  - { name: td-2, zone: us-central1-c, machine: c3-standard-4, tdx: true, roles: [td-2] }
+  - { name: notary-0, zone: us-central1-a, machine: e2-standard-2, roles: [notary-0] }
+  - { name: notary-1, zone: us-central1-b, machine: e2-standard-2, roles: [notary-1] }
+  - { name: notary-2, zone: us-central1-c, machine: e2-standard-2, roles: [notary-2] }
+  - { name: notary-3, zone: us-central1-f, machine: e2-standard-2, roles: [notary-3] }
+  - { name: seq-0, zone: us-central1-a, machine: e2-standard-2, roles: [sequencer] }
+  - { name: edge-0, zone: us-central1-b, machine: e2-standard-2, roles: [relay, gateway] }

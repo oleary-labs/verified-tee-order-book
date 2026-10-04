@@ -1,0 +1,107 @@
+# Creates the network, firewall, NAT and VMs (idempotent), then writes the
+# inventory. Uses the gcloud CLI throughout: the google.cloud collection
+# can't create TDX VMs, and gcloud reuses your existing login.
+#
+#   ansible-playbook playbooks/provision.yml
+- name: Provision vtob on GCP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    gc: "gcloud --project {{ gcp_project }} --quiet"
+  tasks:
+    - name: Directory for the deploy SSH key
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../.ssh"
+        state: directory
+        mode: "0700"
+
+    - name: SSH key for the vtob user (VMs accept only this key, only via IAP)
+      ansible.builtin.command: ssh-keygen -t ed25519 -N "" -C vtob -f {{ playbook_dir }}/../.ssh/vtob
+      args:
+        creates: "{{ playbook_dir }}/../.ssh/vtob"
+
+    - name: Network
+      ansible.builtin.shell: |
+        {{ gc }} compute networks describe {{ network }} >/dev/null 2>&1 && echo exists ||
+        {{ gc }} compute networks create {{ network }} --subnet-mode custom
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: Subnet (private Google access on, for later use of Google APIs)
+      ansible.builtin.shell: |
+        {{ gc }} compute networks subnets describe {{ subnet }} --region {{ gcp_region }} >/dev/null 2>&1 && echo exists ||
+        {{ gc }} compute networks subnets create {{ subnet }} --network {{ network }} --region {{ gcp_region }} \
+          --range {{ subnet_range }} --enable-private-ip-google-access
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: "Firewall: devnet traffic between vtob VMs only"
+      ansible.builtin.shell: |
+        {{ gc }} compute firewall-rules describe vtob-allow-internal >/dev/null 2>&1 && echo exists ||
+        {{ gc }} compute firewall-rules create vtob-allow-internal --network {{ network }} \
+          --allow tcp:{{ base_port }}-{{ base_port + 60 }} --source-ranges {{ subnet_range }} --target-tags vtob
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: "Firewall: SSH and the UI only through IAP (no public IPs)"
+      ansible.builtin.shell: |
+        {{ gc }} compute firewall-rules describe vtob-allow-iap >/dev/null 2>&1 && echo exists ||
+        {{ gc }} compute firewall-rules create vtob-allow-iap --network {{ network }} \
+          --allow tcp:22,tcp:{{ ui_port }} --source-ranges 35.235.240.0/20 --target-tags vtob
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: Cloud Router and NAT (outbound only; TDs fetch Intel collateral in chunk 9)
+      ansible.builtin.shell: |
+        {{ gc }} compute routers describe vtob-router --region {{ gcp_region }} >/dev/null 2>&1 ||
+          {{ gc }} compute routers create vtob-router --network {{ network }} --region {{ gcp_region }}
+        {{ gc }} compute routers nats describe vtob-nat --router vtob-router --region {{ gcp_region }} >/dev/null 2>&1 && echo exists ||
+          {{ gc }} compute routers nats create vtob-nat --router vtob-router --region {{ gcp_region }} \
+            --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: VMs (in parallel)
+      ansible.builtin.shell: |
+        {{ gc }} compute instances describe {{ item.name }} --zone {{ item.zone }} >/dev/null 2>&1 && echo exists ||
+        {{ gc }} compute instances create {{ item.name }} --zone {{ item.zone }} --machine-type {{ item.machine }} \
+          {% if item.tdx | default(false) %}--confidential-compute-type TDX {% endif %}--maintenance-policy TERMINATE \
+          --image-family {{ image_family }} --image-project {{ image_project }} \
+          --boot-disk-size {{ disk_size_gb }}GB --boot-disk-type pd-balanced \
+          --network-interface subnet={{ subnet }},no-address \
+          --tags vtob --labels app=vtob,vm={{ item.name }} \
+          --metadata enable-oslogin=FALSE,ssh-keys="{{ vtob_user }}:{{ lookup('file', playbook_dir ~ '/../.ssh/vtob.pub') }}"
+      loop: "{{ vms }}"
+      loop_control: { label: "{{ item.name }} ({{ item.zone }}, {{ item.machine }}{{ ', TDX' if item.tdx | default(false) else '' }})" }
+      async: 600
+      poll: 0
+      register: creates
+      changed_when: false
+
+    - name: Wait for VM creation
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      loop: "{{ creates.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+      register: done
+      until: done.finished
+      retries: 120
+      delay: 5
+      changed_when: "'exists' not in done.stdout"
+
+    - name: Read VM addresses
+      ansible.builtin.command: >
+        {{ gc }} compute instances list --filter labels.app=vtob
+        --format json(name,zone.basename(),networkInterfaces[0].networkIP,status)
+      register: listed
+      changed_when: false
+
+    - name: Write the inventory
+      ansible.builtin.template:
+        src: ../templates/inventory.yml.j2
+        dest: "{{ playbook_dir }}/../inventory/hosts.yml"
+        mode: "0644"
+      vars:
+        instances: "{{ listed.stdout | from_json }}"

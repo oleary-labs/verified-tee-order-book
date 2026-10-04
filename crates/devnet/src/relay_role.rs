@@ -15,7 +15,7 @@ use crate::net::{Event, Msg, Net, NodeStatus, next_event};
 
 pub fn run(d: &Devnet) -> io::Result<()> {
     let started = Instant::now();
-    let (net, rx) = Net::start(Node::Relay, d.addr(Node::Relay), BTreeMap::new())?;
+    let (net, rx) = Net::start(Node::Relay, d.listen_addr(Node::Relay), BTreeMap::new())?;
     let mut relay = Relay::new(1_000);
     let mut subscribers: BTreeSet<Node> = BTreeSet::new();
     loop {

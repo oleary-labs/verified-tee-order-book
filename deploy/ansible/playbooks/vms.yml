@@ -1,0 +1,28 @@
+# Stops or starts the VMs. Stopped VMs cost only their disks.
+#
+#   ansible-playbook playbooks/vms.yml -e action=stop
+#   ansible-playbook playbooks/vms.yml -e action=start
+- name: Stop or start the VMs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: "{{ action }}"
+      ansible.builtin.command: >
+        gcloud --project {{ gcp_project }} --quiet compute instances {{ action }} {{ item.name }} --zone {{ item.zone }}
+      loop: "{{ vms }}"
+      loop_control: { label: "{{ item.name }}" }
+      async: 600
+      poll: 0
+      register: jobs
+      when: action in ['stop', 'start']
+
+    - name: Wait
+      ansible.builtin.async_status: { jid: "{{ item.ansible_job_id }}" }
+      loop: "{{ jobs.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+      register: done
+      until: done.finished
+      retries: 120
+      delay: 5

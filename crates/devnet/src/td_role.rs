@@ -248,14 +248,14 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let latest_seen = replica.height();
     let view = Arc::new(NodeView::new(replica, 10_000));
     let identity = Identity::generate(&d.attestor(), d.measurement(), output_key);
-    let _server = Server::start(&d.session_addr(j).to_string(), d.chain(), identity, view.clone())?;
+    let _server = Server::start(&d.session_listen(j).to_string(), d.chain(), identity, view.clone())?;
     let mut addrs = BTreeMap::new();
     for n in d.nodes() {
         if matches!(n, Node::Notary(_) | Node::Td(_) | Node::Relay) && n != me {
             addrs.insert(n, d.addr(n).expect("addr"));
         }
     }
-    let (net, rx) = Net::start(me, d.addr(me), addrs)?;
+    let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
     let mut td = Td {
         d: d.clone(),
         j,

@@ -1,0 +1,44 @@
+# Deletes everything provision.yml created. Irreversible: state on the VMs
+# (notary logs, TD snapshots) is lost.
+#
+#   ansible-playbook playbooks/destroy.yml -e confirm=destroy
+- name: Destroy vtob on GCP
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    gc: "gcloud --project {{ gcp_project }} --quiet"
+  tasks:
+    - name: Refuse without confirmation
+      ansible.builtin.fail:
+        msg: "pass -e confirm=destroy"
+      when: confirm | default('') != 'destroy'
+
+    - name: VMs
+      ansible.builtin.shell: |
+        {{ gc }} compute instances describe {{ item.name }} --zone {{ item.zone }} >/dev/null 2>&1 || exit 0
+        {{ gc }} compute instances delete {{ item.name }} --zone {{ item.zone }}
+      loop: "{{ vms }}"
+      loop_control: { label: "{{ item.name }}" }
+      async: 600
+      poll: 0
+      register: jobs
+
+    - name: Wait for VMs
+      ansible.builtin.async_status: { jid: "{{ item.ansible_job_id }}" }
+      loop: "{{ jobs.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+      register: done
+      until: done.finished
+      retries: 120
+      delay: 5
+
+    - name: Network pieces
+      ansible.builtin.shell: |
+        {{ gc }} compute routers nats delete vtob-nat --router vtob-router --region {{ gcp_region }} 2>/dev/null
+        {{ gc }} compute routers delete vtob-router --region {{ gcp_region }} 2>/dev/null
+        {{ gc }} compute firewall-rules delete vtob-allow-internal vtob-allow-iap 2>/dev/null
+        {{ gc }} compute networks subnets delete {{ subnet }} --region {{ gcp_region }} 2>/dev/null
+        {{ gc }} compute networks delete {{ network }} 2>/dev/null
+        true

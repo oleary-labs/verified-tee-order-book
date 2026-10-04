@@ -183,7 +183,7 @@ function render(s) {
       else info = "batch seq";
       info += ` · up ${n.uptime_s}s`;
     } else info = n.alive ? "starting…" : "down";
-    const btn = n.alive ? `<button onclick="node('kill','${n.name}')">kill</button> <button onclick="node('restart','${n.name}')">restart</button>` : `<button onclick="node('start','${n.name}')">start</button>`;
+    const btn = !s.controls ? "" : n.alive ? `<button onclick="node('kill','${n.name}')">kill</button> <button onclick="node('restart','${n.name}')">restart</button>` : `<button onclick="node('start','${n.name}')">start</button>`;
     return `<tr><td><span class="dot" style="background:${color}"></span>${n.name}</td><td>${n.height ?? "–"}</td><td class="dim" style="text-align:left">${info}</td><td>${btn}</td></tr>`;
   }).join("");
 }

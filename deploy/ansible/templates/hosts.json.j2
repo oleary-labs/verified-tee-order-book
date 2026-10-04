@@ -1,0 +1,5 @@
+{
+{% set ns = namespace(rows=[]) %}
+{% for h in groups['vtob'] %}{% for r in hostvars[h].vtob_roles if r != 'gateway' %}{% set ns.rows = ns.rows + ['  "' ~ r ~ '": "' ~ hostvars[h].internal_ip ~ '"'] %}{% endfor %}{% endfor %}
+{{ ns.rows | join(',\n') }}
+}

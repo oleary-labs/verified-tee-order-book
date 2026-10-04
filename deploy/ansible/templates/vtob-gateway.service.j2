@@ -1,0 +1,16 @@
+[Unit]
+Description=vtob gateway, bots and UI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ vtob_user }}
+# The UI listens on all interfaces, but the firewall only admits IAP:
+# reach it with ui-tunnel.sh.
+ExecStart=/opt/vtob/vtob-devnet gateway --hosts /opt/vtob/hosts.json --data /var/lib/vtob --base-port {{ base_port }} --bots {{ bots_rate }} --ui 0.0.0.0:{{ ui_port }}
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

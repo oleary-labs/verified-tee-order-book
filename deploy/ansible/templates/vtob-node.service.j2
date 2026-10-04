@@ -1,0 +1,15 @@
+[Unit]
+Description=vtob {{ role }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ vtob_user }}
+ExecStart=/opt/vtob/vtob-devnet node --role {{ role }} --hosts /opt/vtob/hosts.json --data /var/lib/vtob --base-port {{ base_port }} --snapshot-every {{ snapshot_every }}
+# systemd is the supervisor here: a killed role comes straight back.
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

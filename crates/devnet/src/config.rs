@@ -2,7 +2,7 @@
 //! same seed and base port, so no configuration file is needed.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -69,6 +69,9 @@ pub struct Devnet {
     pub propose_timeout_ms: u64,
     /// TDs snapshot every this many blocks.
     pub snapshot_every: u64,
+    /// Where each node runs. Empty means everything on localhost; otherwise
+    /// every process listens on all interfaces and dials peers here.
+    pub hosts: BTreeMap<Node, IpAddr>,
 }
 
 impl Default for Devnet {
@@ -84,6 +87,7 @@ impl Default for Devnet {
             block_ms: 200,
             propose_timeout_ms: 400,
             snapshot_every: 150,
+            hosts: BTreeMap::new(),
         }
     }
 }
@@ -100,20 +104,69 @@ impl Devnet {
         seed_bytes(self.seed, b"chain", 0)
     }
 
+    fn port(&self, n: Node) -> Option<u16> {
+        Some(
+            self.base_port
+                + match n {
+                    Node::Sequencer => 0,
+                    Node::Notary(i) => 1 + i,
+                    Node::Td(j) => 20 + j,
+                    Node::Relay => 30,
+                    Node::Client(_) => return None,
+                },
+        )
+    }
+
+    fn host(&self, n: Node) -> IpAddr {
+        self.hosts.get(&n).copied().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+    }
+
+    /// Where peers reach `n`.
     pub fn addr(&self, n: Node) -> Option<SocketAddr> {
-        let off = match n {
-            Node::Sequencer => 0,
-            Node::Notary(i) => 1 + i,
-            Node::Td(j) => 20 + j,
-            Node::Relay => 30,
-            Node::Client(_) => return None,
+        Some(SocketAddr::new(self.host(n), self.port(n)?))
+    }
+
+    /// Where `n` listens: localhost for a local devnet, every interface when
+    /// nodes run on separate hosts.
+    pub fn listen_addr(&self, n: Node) -> Option<SocketAddr> {
+        let ip = if self.hosts.is_empty() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         };
-        Some(SocketAddr::from(([127, 0, 0, 1], self.base_port + off)))
+        Some(SocketAddr::new(ip, self.port(n)?))
     }
 
     /// Where TD `j` serves client sessions.
     pub fn session_addr(&self, j: u16) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 1], self.base_port + 40 + j))
+        SocketAddr::new(self.host(Node::Td(j)), self.base_port + 40 + j)
+    }
+
+    /// Where TD `j` listens for sessions.
+    pub fn session_listen(&self, j: u16) -> SocketAddr {
+        let mut a = self.listen_addr(Node::Td(j)).expect("td addr");
+        a.set_port(self.base_port + 40 + j);
+        a
+    }
+
+    /// Reads a hosts file: `{"sequencer": "10.10.0.2", "notary-0": ..., "td-0": ...}`.
+    pub fn load_hosts(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let map: BTreeMap<String, String> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        for (k, v) in map {
+            let node: Node = k.parse()?;
+            let ip: IpAddr = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            self.hosts.insert(node, ip);
+        }
+        let notaries = self.hosts.keys().filter(|n| matches!(n, Node::Notary(_))).count() as u16;
+        let tds = self.hosts.keys().filter(|n| matches!(n, Node::Td(_))).count() as u16;
+        if notaries > 0 {
+            self.notaries = notaries;
+        }
+        if tds > 0 {
+            self.tds = tds;
+        }
+        Ok(())
     }
 
     pub fn gateway_addr(&self) -> SocketAddr {

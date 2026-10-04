@@ -48,7 +48,7 @@ pub fn run(d: &Devnet) -> io::Result<()> {
     let addrs: BTreeMap<Node, std::net::SocketAddr> = (0..d.notaries)
         .map(|i| (Node::Notary(i), d.addr(Node::Notary(i)).expect("notary addr")))
         .collect();
-    let (net, rx) = Net::start(Node::Sequencer, d.addr(Node::Sequencer), addrs)?;
+    let (net, rx) = Net::start(Node::Sequencer, d.listen_addr(Node::Sequencer), addrs)?;
     // A crash may have come between logging a batch and pushing it.
     for b in recent.iter().rev().take(5).rev() {
         for i in 0..d.notaries {

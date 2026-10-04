@@ -15,13 +15,15 @@ use crate::supervisor::Supervisor;
 
 const PAGE: &str = include_str!("../ui/index.html");
 
-pub fn serve(addr: SocketAddr, gw: Arc<Gateway>, sup: Arc<Supervisor>) -> io::Result<()> {
+/// `sup` is the process supervisor when the gateway runs inside the local
+/// launcher; elsewhere (systemd on GCP) the UI's node controls are off.
+pub fn serve(addr: SocketAddr, gw: Arc<Gateway>, sup: Option<Arc<Supervisor>>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     std::thread::spawn(move || {
         for s in listener.incoming().flatten() {
             let (gw, sup) = (gw.clone(), sup.clone());
             std::thread::spawn(move || {
-                let _ = handle(s, &gw, &sup);
+                let _ = handle(s, &gw, sup.as_deref());
             });
         }
     });
@@ -37,7 +39,7 @@ fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> io::Res
     s.write_all(body)
 }
 
-fn handle(mut s: TcpStream, gw: &Gateway, sup: &Supervisor) -> io::Result<()> {
+fn handle(mut s: TcpStream, gw: &Gateway, sup: Option<&Supervisor>) -> io::Result<()> {
     let mut r = BufReader::new(s.try_clone()?);
     let mut line = String::new();
     r.read_line(&mut line)?;
@@ -76,7 +78,7 @@ fn num(v: &Value, k: &str) -> Result<u64, String> {
     v.get(k).and_then(Value::as_u64).ok_or(format!("missing {k}"))
 }
 
-fn action(name: &str, v: &Value, gw: &Gateway, sup: &Supervisor) -> Result<Value, String> {
+fn action(name: &str, v: &Value, gw: &Gateway, sup: Option<&Supervisor>) -> Result<Value, String> {
     match name {
         "order" => {
             let account = num(v, "account")? as u32;
@@ -120,6 +122,7 @@ fn action(name: &str, v: &Value, gw: &Gateway, sup: &Supervisor) -> Result<Value
             Ok(json!({ "ok": true }))
         }
         "kill" | "restart" | "start" => {
+            let sup = sup.ok_or("node controls are only available in a local devnet")?;
             let n: Node = v.get("node").and_then(Value::as_str).ok_or("missing node")?.parse()?;
             let r = match name {
                 "kill" => sup.kill(n),
@@ -138,7 +141,7 @@ fn hex8(h: &[u8; 32]) -> String {
 }
 
 /// The gateway's view as one JSON object.
-pub fn snapshot(gw: &Gateway, sup: &Supervisor) -> Value {
+pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
     let s = gw.lock();
     let d = &gw.d;
     let markets: Vec<Value> = (0..d.markets)
@@ -178,7 +181,8 @@ pub fn snapshot(gw: &Gateway, sup: &Supervisor) -> Value {
                 .nodes
                 .get(&n)
                 .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(2));
-            let alive = sup.alive(n);
+            // Without a supervisor, a node is alive if it answers.
+            let alive = sup.map_or(st.is_some(), |s| s.alive(n));
             match st {
                 Some((st, _)) => json!({
                     "name": n.to_string(), "alive": alive, "responding": true, "pid": st.pid,
@@ -186,13 +190,14 @@ pub fn snapshot(gw: &Gateway, sup: &Supervisor) -> Value {
                     "snapshot": st.snapshot, "agreement": st.agreement.as_ref().map(hex8),
                     "items": st.items, "uptime_s": st.uptime_ms / 1000,
                 }),
-                None => json!({ "name": n.to_string(), "alive": alive, "responding": false, "pid": sup.pid(n) }),
+                None => json!({ "name": n.to_string(), "alive": alive, "responding": false, "pid": sup.and_then(|s| s.pid(n)) }),
             }
         })
         .collect();
     let a = &s.account;
     let st = &s.stats;
     json!({
+        "controls": sup.is_some(),
         "now_ms": now_ns() / 1_000_000,
         "feed_height": s.client.height(),
         "finalized_height": s.finalized_height,
@@ -237,7 +242,7 @@ pub fn snapshot(gw: &Gateway, sup: &Supervisor) -> Value {
     })
 }
 
-fn events(mut s: TcpStream, gw: &Gateway, sup: &Supervisor) -> io::Result<()> {
+fn events(mut s: TcpStream, gw: &Gateway, sup: Option<&Supervisor>) -> io::Result<()> {
     write!(
         s,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n"
