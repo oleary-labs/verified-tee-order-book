@@ -67,7 +67,7 @@
       ansible.builtin.shell: |
         {{ gc }} compute instances describe {{ item.name }} --zone {{ item.zone }} >/dev/null 2>&1 && echo exists ||
         {{ gc }} compute instances create {{ item.name }} --zone {{ item.zone }} --machine-type {{ item.machine }} \
-          {% if item.tdx | default(false) %}--confidential-compute-type TDX {% endif %}--maintenance-policy TERMINATE \
+          {% if item.tdx | default(false) %}--confidential-compute-type TDX --maintenance-policy TERMINATE {% endif %}\
           --image-family {{ image_family }} --image-project {{ image_project }} \
           --boot-disk-size {{ disk_size_gb }}GB --boot-disk-type pd-balanced \
           --network-interface subnet={{ subnet }},no-address \

@@ -84,7 +84,7 @@
     - name: Role units
       ansible.builtin.template:
         src: ../templates/vtob-node.service.j2
-        dest: /etc/systemd/system/vtob-{{ item }}.service
+        dest: /etc/systemd/system/vtob-{{ role }}.service
         mode: "0644"
       loop: "{{ vtob_roles | reject('equalto', 'gateway') | list }}"
       loop_control: { loop_var: role }
