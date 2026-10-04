@@ -75,6 +75,10 @@
       ansible.builtin.meta: end_play
       when: not hostvars['localhost'].build_on_builder | bool
 
+    - name: Wait for SSH through IAP
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
     - name: Build tools
       ansible.builtin.apt:
         name: [build-essential, cmake, pkg-config, clang]
@@ -87,6 +91,13 @@
         curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {{ rust_toolchain }}
       args:
         creates: "{{ home }}/.cargo/bin/cargo"
+
+    - name: Build directory
+      ansible.builtin.file:
+        path: "{{ home }}/build"
+        state: directory
+        owner: "{{ vtob_user }}"
+        mode: "0755"
 
     - name: Copy the source archive
       ansible.builtin.copy:
