@@ -55,27 +55,9 @@ flowchart LR
 
 ## Trust and threat model
 
-The system is correct if a TD runs approved code on genuine TDX hardware and more than two-thirds of notary voting power is honest. Encryption provides privacy only; authenticity always comes from signatures.
+The system is correct if a TD runs approved code on genuine TDX hardware and more than two-thirds of notary voting power is honest. Encryption provides privacy only; authenticity always comes from signatures. Ordering and data availability rest on the notaries and do not depend on TDX; order privacy and output integrity rest on TDX, the guest image and the KMS.
 
-| Party | Trusted for | Can still do | Mitigation |
-| --- | --- | --- | --- |
-| Client | Signing its own orders | Spam, replay its own orders | Nonces inside the signed payload; rate limits at batch producers |
-| Sequencer | Low-latency ingress, arrival order | See arrival metadata (IP, timing); delay, censor or reorder before batching; go offline | Receipts and hash-chained batches make censorship and reordering provable; direct submission to any notary; forced inclusion; optionally attested FIFO code in a TD |
-| Notaries | Liveness; ordering and data availability with >2/3 honest | Censor their own endpoints, order by metadata, withhold data, halt if >1/3 offline | Fixed-size ciphertexts; votes require holding referenced data; forced inclusion of available batches; any notary's endpoint works |
-| Single proposer | Nothing beyond its round | Choose which available batches to include, within the inclusion rule | Rotation; deterministic order within the block; forced inclusion after k blocks |
-| Host / cloud (GCP) | Nothing | Drop or delay I/O, read disk and network, restart TDs | TLS terminated in the TD, encrypted log and snapshots, attestation on every restart |
-| TD code | Correct matching | Bugs are replicated to every replica | Deterministic tests, replay equivalence, review before measurement approval |
-| Intel (TDX, DCAP) | Hardware isolation, quote signing | TCB revocations invalidate quotes | Policy on TCB status; operational plan for TCB recovery |
-| Attestors / KMS | Code approval, key release | Release keys to the wrong measurement if compromised | Threshold key release; measurements pinned in policy |
-| Oracles | Price inputs (perps, later) | Push bad prices | Signed inputs via the sequenced log; multiple sources |
-
-The design goal is that no single party above can forge an order, reorder finalized input, read order contents, or make replicas diverge.
-
-> **Review (critical):** The table has no row for *a single compromised TD* (side channel, bad TCB, physical attack). Two things fail together today:
-> - Every replica holds the same epoch key, so breaking one TD exposes every order in that epoch.
-> - Settlement accepts a checkpoint signed by one TD output key, so breaking one TD lets an attacker forge checkpoints and drain funds.
->
-> Add the row, and either narrow the "no single party" claim or require k-of-n replica signatures on checkpoints (see Outputs).
+The parties table, the TDX threat model, the key inventory, a compromise matrix and the gaps between today's testnet and the production target are in the [trust assumptions doc](verified-tee-order-book-trust.md).
 
 ## Wire formats
 
@@ -831,40 +813,9 @@ Measured on loopback: 0.3 ms to connect, attest and authenticate; 15–60 µs pe
 
 ## Attestation and key management
 
-A TD proves what it is running before it gets any secret. Keys are released per epoch, by policy, and never to an unapproved measurement.
+A TD proves what it is running before it gets any secret. At boot it generates its output, TLS and one-time wrapping keys and quotes with REPORTDATA binding them to a KMS nonce. The KMS verifies the quote (dcap-qvl, Intel collateral, MRTD and RTMR0–3, DEBUG off, TCB status), seals the epoch, snapshot and blinding keys to the wrapping key, and signs a registration of the output key. Clients verify the same quote, bound to the TLS certificate, when they open a session.
 
-**Keys a TD holds**
-
-| Key | Generated | Purpose | Bound to quote? |
-| --- | --- | --- | --- |
-| Output signing key | Inside the TD at boot | Signs `BlockCommitment`s | Yes, its hash is in REPORTDATA |
-| TLS key | Inside the TD at boot | RA-TLS for client sessions | Yes, hashed with the output key |
-| Epoch decryption key | Released by the KMS after attestation | HPKE decryption of envelopes | No; released only to attested TDs |
-
-**Boot and key-release flow**
-
-1. The TD generates its output and TLS keys, then requests a quote with `REPORTDATA = SHA-512(output_pk || tls_pk || nonce)`, via configfs-tsm (`/sys/kernel/config/tsm/report`).
-2. The KMS verifies the quote with [dcap-qvl](https://docs.rs/crate/dcap-qvl/latest), then applies policy:
-    1. MRTD and RTMR0–3 match an approved measurement set.
-    2. The TD DEBUG attribute is off.
-    3. TCB status and advisories are within the allowed set.
-    4. REPORTDATA matches the presented keys.
-3. On success, the KMS releases the current epoch key, encrypted to the TD, and registers `output_pk` as a valid signer for that measurement.
-
-**PoC versus later**
-
-- PoC: a single KMS process with a static policy file.
-- Later: an attestor quorum with threshold key generation and release. Approving a new measurement is a quorum-signed policy update.
-
-**Platform notes (GCP)**
-
-- Use GCP confidential VMs with Intel TDX (C3 family); confirm zone availability before provisioning.
-- Measurements must be reproducible. Build the guest image deterministically and publish expected MRTD and RTMR values with each release.
-- Fetch collateral over verified TLS from a PCCS or Intel PCS, and treat collateral freshness as part of policy.
-
-> **Review:**
-> - The client SDK must verify TD quotes too (`dcap-qvl` in `client/`) for RA-TLS to mean anything. Reconnecting to another replica means re-attesting.
-> - The PoC KMS is a single point of trust for every epoch key. Moving to threshold release (Signet) narrows both the single-TD and forward-secrecy risks, so it's worth scheduling earlier than "later".
+The full flow, the measurements on GCP, TCB policy, the guest image, the KMS's trust and the roadmap from a single KMS to threshold release are in the [trust assumptions doc](verified-tee-order-book-trust.md#intel-tdx-in-depth).
 
 ## Replicas, replay and recovery
 
@@ -1025,14 +976,12 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
 - [x] Canonical encoding: borsh.
 - [ ] Protocol hash: SHA-256 (recommended: already in the TCB, EVM precompile, zkVM acceleration) unless settlement becomes a zkVM proof in a zkVM that favors BLAKE3. The spike found no meaningful performance difference.
-- [ ] TD guest image: build our own reproducible image, or start on dstack and replace it later?
 - [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.
-- [ ] TCB recovery playbook: what happens to live TDs when Intel downgrades a platform's TCB status.
+- Trust and attestation questions (guest image, TCB recovery, settlement threshold, cloud binding) are tracked in the [trust assumptions doc](verified-tee-order-book-trust.md#open-questions).
 - [ ] Where Signet fits: threshold key release for epoch keys as the first integration point.
 
 
 > **Review — suggested answers:**
 > - **Encoding:** borsh. It is specified and designed to be canonical; bincode's defaults vary by version. Either way, reject trailing or non-canonical bytes when decoding.
 > - **Client acks:** ack only at finality for the PoC. Pre-confirmations add a trust story you don't need yet.
-> - **Guest image:** start on dstack to reach M4 faster, but only if it still produces reproducible, publishable measurements.
 > - **Signet:** threshold epoch-key release is the right first integration point. Do it early (see Attestation).
