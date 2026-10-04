@@ -18,6 +18,9 @@ snapshot_every: 150
 tcb_statuses: [UpToDate, SWHardeningNeeded]
 
 vtob_user: vtob
+# Where deploys from develop are built (source=build), and with which toolchain.
+builder: edge-0
+rust_toolchain: "1.97.1"
 
 # Every VM, its zone and the roles it runs. TDs need TDX; nothing else does.
 # One notary per zone, so losing a zone loses one notary (3 of 4 still finalize).

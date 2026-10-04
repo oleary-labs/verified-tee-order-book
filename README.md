@@ -23,6 +23,10 @@ Chunks 0–7 are in place:
 
 TDX, attestation and the KMS (chunk 9) is next.
 
+## Branches and CI
+
+Day-to-day work happens on `develop`, which has no CI; it lands on `main` at milestones. CI runs on `main` only: Linux tests and a static Linux binary on each push, fuzzing and informational benchmarks weekly, and the macOS cross-check on demand. The testnet deploys from `develop` by default, building on a GCP VM (see `deploy/ansible`).
+
 ## Local devnet
 
 ```sh

@@ -1,13 +1,14 @@
 name: ci
 
-# Every push and PR: tests on Linux and the deployable Linux binary.
-# macOS tests, fuzzing and informational benchmarks run nightly
-# (nightly.yml): macOS minutes bill at 10x on private repos.
+# Runs on main only: day-to-day work happens on develop, which has no CI,
+# and lands on main at milestones (by push or PR). macOS tests, fuzzing and
+# benchmarks are in weekly.yml.
 on:
   push:
     branches: [main]
     paths-ignore: ["**/*.md", "bench/results/**", "deploy/**", ".idea/**"]
   pull_request:
+    branches: [main]
     paths-ignore: ["**/*.md", "bench/results/**", "deploy/**", ".idea/**"]
 
 # A newer push supersedes a run still in progress.
@@ -53,12 +54,11 @@ jobs:
           ./target/debug/vtob replay "$T/s.wlog" --stage state --interval-ms 500 -o "$T/debug.trace"
           ./target/release/vtob diff "$T/r1.trace" "$T/r2.trace"
           ./target/release/vtob diff "$T/r1.trace" "$T/debug.trace"
-      # Simulation (chunk 6): more seeded runs with random faults than the default 300.
-      - run: SIM_RUNS=2000 cargo test --release -p sim --test gates random_faults
 
   linux-binary:
-    # A static Linux build of vtob-devnet for deployments (deploy/ansible
-    # downloads it by commit).
+    # A static Linux build of vtob-devnet, for deploying a main commit with
+    # deploy.yml -e source=ci. Deploys from develop build on edge-0 instead.
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

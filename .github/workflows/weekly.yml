@@ -1,11 +1,12 @@
-name: nightly
+name: weekly
 
-# What doesn't need to run on every push: the macOS build (the golden
-# digests must match on Linux x86_64 and macOS arm64), longer fuzzing, and
-# the informational benchmarks. Skipped when nothing landed in the last day.
+# Fuzzing and the informational benchmarks, weekly on main (skipped if
+# nothing landed that week), or on demand. The macOS check (golden digests
+# must match on Linux x86_64 and macOS arm64) runs only on demand: macOS
+# minutes bill at 10x, and development already runs the suite on macOS.
 on:
   schedule:
-    - cron: "0 7 * * *"
+    - cron: "0 7 * * 1"
   workflow_dispatch:
 
 env:
@@ -23,15 +24,14 @@ jobs:
           fetch-depth: 0
       - id: check
         run: |
-          if [ "${{ github.event_name }}" = workflow_dispatch ] || [ -n "$(git log --since='25 hours ago' --oneline)" ]; then
+          if [ "${{ github.event_name }}" = workflow_dispatch ] || [ -n "$(git log --since='8 days ago' --oneline)" ]; then
             echo run=true >> "$GITHUB_OUTPUT"
           else
             echo run=false >> "$GITHUB_OUTPUT"
           fi
 
   macos:
-    needs: changed
-    if: needs.changed.outputs.run == 'true'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
