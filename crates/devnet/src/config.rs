@@ -52,8 +52,10 @@ impl std::str::FromStr for Node {
 }
 
 pub const MARKET_NAMES: [&str; 4] = ["BTC-USD", "ETH-USD", "SOL-USD", "ATOM-USD"];
-/// Mid prices in ticks at genesis.
-pub const START_MID: [u64; 4] = [60_000, 3_000, 150, 8];
+/// The bots' reference prices, in ticks. Every market's tick is one quote
+/// unit, so these are kept large enough that a tick is a few basis points
+/// or less (read SOL as 150.00 and ATOM as 8.000).
+pub const START_MID: [u64; 4] = [60_000, 3_000, 15_000, 8_000];
 
 #[derive(Clone, Debug)]
 pub struct Devnet {

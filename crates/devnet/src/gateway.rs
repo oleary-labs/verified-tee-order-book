@@ -25,7 +25,7 @@ use session::{Client, Policy};
 use types::batch::Receipt;
 use types::hash::Hash32;
 use types::market_data::MarketData;
-use types::order::{OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
+use types::order::{OrderBody, OrderKind, Side, SideKind, Stp};
 use types::tx::Tx;
 use types::{AccountId, Height, MarketId};
 
@@ -500,20 +500,23 @@ impl Gateway {
         }
     }
 
+    /// Trading bots, at `bots_rate` transactions per second in total.
+    ///
+    /// - Each market has a reference price: a mean-reverting random walk
+    ///   in log price, advanced by the clock (not per order), so it wanders
+    ///   around its starting level without running off.
+    /// - **Makers** (8 per market) each keep a ladder of six levels per side
+    ///   around the reference, 1 bp apart from 1.5 bps out. When the reference has moved away from
+    ///   their ladder, or the ladder is a few seconds old (some of it has
+    ///   filled), they cancel it with one CancelAll and rebuild it a level at
+    ///   a time. They never leave orphaned orders.
+    /// - **Takers** send IOC orders reaching 3 bps past the reference: the
+    ///   best one or two levels.
     fn bots_loop(self: Arc<Self>) {
+        const MAKERS_PER_MARKET: u32 = 8;
+        const LEVELS: usize = 6;
         let d = &self.d;
         let mut rng = TestRng::new(b"devnet bots");
-        let mut bots: Vec<Account> = (HUMANS..d.accounts)
-            .map(|a| {
-                let mut acc = Account::new(a, d.account_key(a));
-                acc.next_nonce = base_nonce();
-                acc
-            })
-            .collect();
-        let mut live: Vec<VecDeque<u64>> = vec![VecDeque::new(); bots.len()];
-        let mut mid: Vec<f64> = (0..d.markets)
-            .map(|m| START_MID[m as usize % START_MID.len()] as f64)
-            .collect();
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut rand = move || {
             x ^= x << 13;
@@ -521,80 +524,139 @@ impl Gateway {
             x ^= x << 17;
             x
         };
+        let markets = d.markets as usize;
+        let makers_total = (MAKERS_PER_MARKET as usize * markets).min((d.accounts - HUMANS) as usize / 2);
+        let per_market = (makers_total / markets).max(1);
+        let mut accounts: Vec<Account> = (HUMANS..d.accounts)
+            .map(|a| {
+                let mut acc = Account::new(a, d.account_key(a));
+                acc.next_nonce = base_nonce();
+                acc
+            })
+            .collect();
+        // Maker `k` quotes market `k % markets`; the rest are takers.
+        struct Ladder {
+            center: f64,
+            built_at: Instant,
+            /// Levels still to place: (bid?, distance index).
+            todo: Vec<(bool, usize)>,
+        }
+        let mut ladders: Vec<Option<Ladder>> = (0..per_market * markets).map(|_| None).collect();
+        let anchor: Vec<f64> = (0..markets)
+            .map(|m| (START_MID[m % START_MID.len()] as f64).ln())
+            .collect();
+        let mut log_ref = anchor.clone();
+        let mut last_tick = Instant::now();
+        // Box-Muller from the xorshift.
+        let normal = |r: &mut dyn FnMut() -> u64| {
+            let u1 = ((r() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+            let u2 = (r() >> 11) as f64 / (1u64 << 53) as f64;
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
         let start = Instant::now();
         let mut sent = 0u64;
+        let mut rate_was = 0u64;
         loop {
             let rate = self.lock().bots_rate;
             if rate == 0 {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
-            // Open loop: catch up to `rate` per second since the last change.
+            if rate != rate_was {
+                rate_was = rate;
+                sent = (start.elapsed().as_secs_f64() * rate as f64) as u64;
+            }
             let due = (start.elapsed().as_secs_f64() * rate as f64) as u64;
             if sent >= due {
-                std::thread::sleep(Duration::from_micros((1e6 / rate as f64).min(50_000.0) as u64));
-                if sent + rate * 2 < due {
-                    sent = due;
-                }
+                std::thread::sleep(Duration::from_micros((1e6 / rate as f64).min(20_000.0) as u64));
                 continue;
             }
             sent += 1;
-            let b = (rand() % bots.len() as u64) as usize;
-            let m = (rand() % d.markets as u64) as u16;
-            let mm = &mut mid[m as usize];
-            // A slow random walk, a basis point at a time.
-            let step = (*mm * 0.0001).max(1.0);
-            *mm = (*mm + if rand() % 2 == 0 { step } else { -step }).max(5.0);
-            let center = mm.round() as u64;
-            let roll = rand() % 100;
-            let body = if roll < 15 && !live[b].is_empty() {
-                let target = live[b].pop_front().expect("non-empty");
-                OrderBody::Cancel {
-                    target: OrderId::Nonce(target),
-                }
-            } else {
-                let bid = rand() % 2 == 0;
-                let taker = roll >= 85;
-                let spread = 1 + rand() % (center / 500).max(3);
-                let (price, kind) = if taker {
-                    let cross = (center / 1_000).max(2);
-                    (
-                        if bid {
-                            center + cross
-                        } else {
-                            center.saturating_sub(cross).max(1)
-                        },
-                        OrderKind::Ioc,
-                    )
-                } else {
-                    (
-                        if bid {
-                            center.saturating_sub(spread).max(1)
-                        } else {
-                            center + spread
-                        },
-                        OrderKind::Limit,
-                    )
-                };
-                let side = if bid { Side::Bid } else { Side::Ask };
-                OrderBody::Place {
-                    market: m,
-                    side_kind: SideKind::new(side, kind, Stp::CancelTaker),
-                    price_ticks: price,
-                    qty_lots: 1 + rand() % 25,
-                }
-            };
-            let acc = &mut bots[b];
-            let nonce = acc.next_nonce;
-            let tx = acc.order(&d.chain(), &self.epoch, u32::MAX, body, &mut rng);
-            if let OrderBody::Place { side_kind, .. } = body
-                && side_kind.kind() == OrderKind::Limit
-            {
-                live[b].push_back(nonce);
-                if live[b].len() > 40 {
-                    live[b].pop_front();
+            // Advance every reference price by the time elapsed:
+            // d(log p) = -0.02 (log p - anchor) dt + 0.0004 sqrt(dt) z.
+            let dt = last_tick.elapsed().as_secs_f64();
+            if dt > 0.01 {
+                last_tick = Instant::now();
+                for m in 0..markets {
+                    let z = normal(&mut rand);
+                    log_ref[m] += -0.02 * (log_ref[m] - anchor[m]) * dt + 0.0004 * dt.sqrt() * z;
                 }
             }
+            let maker_turn = rand() % 100 < 82;
+            let (acct, body) = if maker_turn {
+                let k = (rand() % ladders.len() as u64) as usize;
+                let m = (k % markets) as MarketId;
+                let reference = log_ref[m as usize].exp();
+                // Quotes start 1.5 bps from the reference, 1 bp apart.
+                let bp = (reference * 0.0001).max(1.0);
+                let stale = match &ladders[k] {
+                    None => true,
+                    Some(l) => (l.center - reference).abs() > 3.0 * bp || l.built_at.elapsed() > Duration::from_secs(4),
+                };
+                if stale {
+                    let had = ladders[k].is_some();
+                    let mut todo: Vec<(bool, usize)> = (0..LEVELS).flat_map(|i| [(true, i), (false, i)]).collect();
+                    todo.reverse();
+                    ladders[k] = Some(Ladder {
+                        center: reference,
+                        built_at: Instant::now(),
+                        todo,
+                    });
+                    if had {
+                        (k, OrderBody::CancelAll { market: m })
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let l = ladders[k].as_mut().expect("present");
+                    let Some((bid, i)) = l.todo.pop() else { continue };
+                    let off = bp * (1.5 + i as f64) + (rand() % 2) as f64;
+                    let price = if bid { l.center - off } else { l.center + off };
+                    // Bigger size further from the touch, as real books thicken.
+                    let qty = 1 + rand() % (5 + 5 * i as u64);
+                    (
+                        k,
+                        OrderBody::Place {
+                            market: m,
+                            side_kind: SideKind::new(
+                                if bid { Side::Bid } else { Side::Ask },
+                                OrderKind::PostOnly,
+                                Stp::CancelTaker,
+                            ),
+                            price_ticks: price.round().max(1.0) as u64,
+                            qty_lots: qty,
+                        },
+                    )
+                }
+            } else {
+                let takers = accounts.len() - ladders.len();
+                let k = ladders.len() + (rand() % takers.max(1) as u64) as usize;
+                let m = (rand() % markets as u64) as MarketId;
+                let reference = log_ref[m as usize].exp();
+                let reach = (reference * 0.0003).max(2.0);
+                let bid = rand() % 2 == 0;
+                let price = if bid {
+                    reference + reach
+                } else {
+                    (reference - reach).max(1.0)
+                };
+                (
+                    k,
+                    OrderBody::Place {
+                        market: m,
+                        side_kind: SideKind::new(
+                            if bid { Side::Bid } else { Side::Ask },
+                            OrderKind::Ioc,
+                            Stp::CancelTaker,
+                        ),
+                        price_ticks: price.round() as u64,
+                        qty_lots: 1 + rand() % 6,
+                    },
+                )
+            };
+            let last = accounts.len() - 1;
+            let acc = &mut accounts[acct.min(last)];
+            let tx = acc.order(&d.chain(), &self.epoch, u32::MAX, body, &mut rng);
             self.submit(tx);
         }
     }
