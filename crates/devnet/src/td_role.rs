@@ -26,6 +26,8 @@ use crate::config::{Devnet, Node, random32};
 use crate::net::{Event, KeyRequest, Msg, Net, NodeStatus, RELEASE_INFO, ReleasedKeys, next_event};
 
 const RETRY: Duration = Duration::from_millis(250);
+/// How many blocks ahead a catching-up TD fetches batches for.
+const FETCH_AHEAD: u64 = 64;
 
 struct Td {
     d: Devnet,
@@ -42,6 +44,8 @@ struct Td {
     /// next notary, so one that is down (or never answers) can't stall us.
     requested: BTreeMap<Hash32, (Instant, u64)>,
     latest_seen: Height,
+    /// When catch-up progress was last logged.
+    last_report: Instant,
     last_progress: Instant,
     last_agreement: Option<Hash32>,
     started: Instant,
@@ -55,8 +59,40 @@ impl Td {
         self.view.height()
     }
 
+    /// Which notary to ask: among those we're connected to (a notary that
+    /// is down isn't asked at all), spread by `k`.
     fn notary_for(&self, k: u64) -> Node {
-        Node::Notary(((self.j as u64 + k) % self.d.notaries as u64) as u16)
+        let live: Vec<u16> = self.subscribed.iter().copied().collect();
+        if live.is_empty() {
+            return Node::Notary(((self.j as u64 + k) % self.d.notaries as u64) as u16);
+        }
+        Node::Notary(live[((self.j as u64 + k) % live.len() as u64) as usize])
+    }
+
+    /// Asks for the batches of blocks `from..from + FETCH_AHEAD` we hold
+    /// but lack batches for, so catch-up isn't one round trip per block.
+    /// Each retry of a batch goes to the next notary.
+    fn fetch_ahead(&mut self, from: Height) {
+        let now = Instant::now();
+        let mut asks = Vec::new();
+        for (&h, fb) in self.blocks.range(from..from + FETCH_AHEAD) {
+            for (k, r) in fb.block.batches.iter().enumerate() {
+                if self.batches.contains_key(&r.id) {
+                    continue;
+                }
+                let tries = match self.requested.get(&r.id) {
+                    Some((t, _)) if now < *t + RETRY => continue,
+                    Some((_, n)) => n + 1,
+                    None => 0,
+                };
+                asks.push((r.id, k as u64 + h + tries, tries));
+            }
+        }
+        for (id, k, tries) in asks {
+            self.requested.insert(id, (now, tries));
+            let to = self.notary_for(k);
+            self.net.send(to, &Msg::FetchBatch(id));
+        }
     }
 
     fn subscribe(&mut self) {
@@ -81,25 +117,8 @@ impl Td {
                 }
                 Err(StepError::Halted(_)) => return,
             }
-            let missing: Vec<Hash32> = fb
-                .block
-                .batches
-                .iter()
-                .map(|r| r.id)
-                .filter(|id| !self.batches.contains_key(id))
-                .collect();
-            if !missing.is_empty() {
-                let now = Instant::now();
-                for (k, id) in missing.into_iter().enumerate() {
-                    let tries = match self.requested.get(&id) {
-                        Some((t, _)) if now < *t + RETRY => continue,
-                        Some((_, n)) => n + 1,
-                        None => 0,
-                    };
-                    self.requested.insert(id, (now, tries));
-                    let to = self.notary_for(k as u64 + h + tries);
-                    self.net.send(to, &Msg::FetchBatch(id));
-                }
+            if fb.block.batches.iter().any(|r| !self.batches.contains_key(&r.id)) {
+                self.fetch_ahead(h);
                 return;
             }
             let batches: Vec<Option<&Batch>> = fb.block.batches.iter().map(|r| self.batches.get(&r.id)).collect();
@@ -184,6 +203,31 @@ impl Td {
             self.subscribe();
         }
         let next = self.height() + 1;
+        // Behind: say how catch-up is going every few seconds.
+        if self.height() + 2 < self.latest_seen && self.last_report.elapsed() >= Duration::from_secs(5) {
+            self.last_report = Instant::now();
+            let waiting = self.blocks.get(&next).map(|fb| {
+                fb.block
+                    .batches
+                    .iter()
+                    .filter(|r| !self.batches.contains_key(&r.id))
+                    .count()
+            });
+            eprintln!(
+                "td-{}: catching up: at {} of {}, {} blocks and {} batches held, next block {}, {} batch requests open, subscribed to {:?}",
+                self.j,
+                self.height(),
+                self.latest_seen,
+                self.blocks.len(),
+                self.batches.len(),
+                match waiting {
+                    Some(n) => format!("waits for {n} batches"),
+                    None => "not received".into(),
+                },
+                self.requested.len(),
+                self.subscribed,
+            );
+        }
         let stalled = self.last_progress.elapsed() > RETRY;
         if stalled && !self.blocks.contains_key(&next) {
             let to = self.notary_for(next + self.last_progress.elapsed().as_millis() as u64 / 250);
@@ -427,6 +471,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
         batches: BTreeMap::new(),
         requested: BTreeMap::new(),
         latest_seen,
+        last_report: Instant::now(),
         last_progress: Instant::now(),
         last_agreement: None,
         started,
