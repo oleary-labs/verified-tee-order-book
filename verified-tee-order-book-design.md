@@ -916,11 +916,13 @@ verified-tee-order-book/
     lightclient/  # TD-side block, certificate, notary-set and batch verification
     sim/          # deterministic simulation of ingress, ordering, availability and TD replicas
     td-node/      # TD binary: stream in, apply, sign, snapshot, serve sessions
-    attest/       # configfs-tsm quote generation, REPORTDATA binding
-    kms/          # dcap-qvl verification, policy, epoch-key release
+    attest/       # configfs-tsm quotes, REPORTDATA binding, dcap-qvl verification and policy,
+                  # Google firmware endorsements, event-log replay
+    devnet/       # roles as processes, including the KMS (key release by policy) and the
+                  # image approval tool
     client/       # order signing + encryption SDK
     feed/         # market-data relay: fan-out, history, gap fill (untrusted)
-  image/          # reproducible TD guest image build + expected measurements
+  deploy/image/   # reproducible TD guest image (mkosi: UKI, dm-verity root, no way in)
   tests/          # replay equivalence, cross-replica, property tests
   fuzz/           # cargo-fuzz targets
   bench/results/  # recorded measurements, per chunk

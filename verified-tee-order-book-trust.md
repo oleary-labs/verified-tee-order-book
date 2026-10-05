@@ -143,7 +143,7 @@ Attestation proves what *booted*. Everything that runs afterwards with enough pr
 
 - **What it is:** Ubuntu 26.04 from a fixed package snapshot, built with mkosi, booted by Google's firmware directly as one 50 MB unified kernel image (UKI).
 - **What's measured:** the UKI carries the kernel, the initrd and the command line, and the command line carries the dm-verity root hash of a read-only erofs root that holds our binary. So RTMR1–2 cover every byte that runs. The runtime /var is a tmpfs, and nothing is overlaid on the root (no system or configuration extensions).
-- **No way in:** no sshd, getty, debug, emergency or rescue shell; root is locked; logs go to the serial console, which the host can read anyway and which carries nothing secret.
+- **No way in:** no sshd, getty, debug, emergency or rescue shell; root is locked; logs go to the serial console, which the host can read anyway and which carries nothing secret. As defence in depth, the kernel runs with `lockdown=confidentiality`, which blocks userspace access to kernel memory.
 - **Reproducible:** two independent builds produce identical bytes, so anyone can rebuild an image and compare its measurements.
 
 What remains:
@@ -152,7 +152,6 @@ What remains:
 | --- | --- | --- |
 | Untrusted inputs from the host | The TD reads its role, peers and the KMS key from GCE metadata, and mounts a data disk (ext4, made at first boot) for snapshots and its collateral cache. A malicious host can point it at the wrong KMS or peers, which only stops it working, or craft a filesystem, which exercises the kernel's ext4 parser | Pin the KMS identity in the image or policy; drop the filesystem for raw, authenticated snapshot storage |
 | Guest kernel hardening is Ubuntu's defaults | Exposure to attacks through untrusted host inputs (MMIO, port I/O, virtio, ACPI) and to Heckler-style injected interrupts [S3] | Track Intel's guest-hardening guidance [I3]; keep the kernel current; minimal drivers |
-| The kernel command line carries `lockdown=confidentiality` | Blocks userspace access to kernel memory; but a compromised root process in the TD still sees its own keys | Defence in depth only: the image has no way to get a root process |
 
 Several projects ship the same pattern: dstack, Confidential Containers' podvm images, and Google's Confidential Space (a hardened image with dm-verity and SSH disabled in production) [G8][G9]. Unlike dstack on GCP, which checks the vTPM's PCRs, we check the TDX registers, since the vTPM is likely provided by the host.
 
@@ -188,7 +187,9 @@ RTMR0 values and images enter it only through `vtob-devnet approve` (`deploy/ans
 
 What passes is recorded, with a note, in `deploy/ansible/approved.json`, which is committed as the record of what was approved and why. A first deploy of a new image therefore has the KMS refusing the TDs ("Image") until the operator runs the approval.
 
-**Checked against a real GCP quote** (`crates/attest/tests/fixtures`, captured Oct 3, 2026): TD attributes have only bit 28 set (`SEPT_VE_DISABLE`). DEBUG is off and the TD is not migratable. This matters, because the most severe finding of the 2025 Google–Intel review, CVE-2025-30513, lets a host flip a *migratable* TD into debug mode [S4]. The TDX module reports major version 1, SVN 15, which the fetched collateral rates `UpToDate`.
+**TD attributes, checked on real GCP quotes** (the test fixture, and all three TDs on the locked image): only bit 28 is set (`SEPT_VE_DISABLE`). DEBUG is off and the TD is not migratable. That matters, because the most severe finding of the 2025 Google–Intel review, CVE-2025-30513, lets a host flip a *migratable* TD into debug mode [S4]. The policy refuses DEBUG, but it doesn't yet refuse the migratable attribute itself; it should (see Status and roadmap).
+
+The TDX module reports major version 1, SVN 15 on every host, and Intel rates that module UpToDate on both collateral tracks. The OutOfDate rating of two hosts (below) comes from their CPU microcode level, not the TDX module.
 
 ### TCB status and recovery
 
@@ -332,6 +333,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 | Guest image | Done: reproducible UKI, dm-verity root, no way in; approved from the event log | Publish measurements per release; pin the KMS identity | Chunk 9 |
 | Firmware trust | Done: Google launch endorsements | — | Chunk 9 |
 | RTMR0 | Approved per value after an event-log check | Check each event (Secure Boot state, boot entries) | New |
+| TD attributes | DEBUG refused; on GCP, TDs are not migratable and have `SEPT_VE_DISABLE`, but only DEBUG is enforced | Refuse migratable TDs, and require `SEPT_VE_DISABLE` | New |
 | TCB policy | Done: early track, minimum evaluation, reviewed advisories, dated exception, a day's cache | PCCS or KMS-supplied collateral; recovery playbook | Chunk 9 |
 | Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
 | KMS | One process on an ordinary VM | KMS in a TD; then threshold release by an attestor quorum | Signet integration |
@@ -356,7 +358,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 - **TD (trust domain):** a TDX-protected VM.
 - **TDX module:** Intel-signed software that manages TDs on behalf of the hypervisor. Its version is reported as TEE TCB SVN.
 - **MRTD:** measurement of the TD's initial memory, which on GCP is Google's firmware.
-- **RTMR0–3:** runtime measurement registers, extended during boot (0–2) and by the guest (3).
+- **RTMR0–3:** runtime measurement registers, extended by the firmware and boot chain (0–2) and free for the guest (3; unused on our image, so zero).
 - **REPORTDATA:** 64 bytes the TD chooses and the quote signs; we put a hash of the TD's fresh keys and a nonce there.
 - **Quote:** the signed attestation report; verified with Intel collateral.
 - **Collateral:** Intel's TCB information, quoting-enclave identity and revocation lists, each valid for about 30 days.

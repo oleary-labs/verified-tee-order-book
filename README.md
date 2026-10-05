@@ -10,7 +10,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 
 ## Status
 
-Chunks 0–7 are in place:
+Chunks 0–9 are in place:
 - the test and measurement harness;
 - wire formats and canonical encoding;
 - the matching core;
@@ -20,13 +20,17 @@ Chunks 0–7 are in place:
 - ingress, ordering and data availability, with a deterministic simulator;
 - commitments, encrypted snapshots and replicas;
 - a verifiable market-data feed and attested per-account sessions;
-- a local devnet: every role as its own process, with bots and a web UI.
+- a local devnet: every role as its own process, with bots and a web UI;
+- TDX on GCP:
+    - real attestation and a KMS that releases keys only to approved TDs;
+    - a locked, reproducible TD image approved from its boot event log;
+    - Google firmware endorsements, and a TCB policy on Intel's latest evaluation.
 
-TDX, attestation and the KMS (chunk 9) is next.
+End-to-end performance and a soak on GCP (chunk 10) are next.
 
 ## Branches and CI
 
-Day-to-day work happens on `develop`, which has no CI; it lands on `main` at milestones. CI runs on `main` only: Linux tests and a static Linux binary on each push, fuzzing and informational benchmarks weekly, and the macOS cross-check on demand. The testnet deploys from `develop` by default, building on a GCP VM (see `deploy/ansible`).
+Day-to-day work happens on `develop`, which has no CI; it lands on `main` at milestones. CI runs on `main` only: Linux tests and a static Linux binary on each push, fuzzing and informational benchmarks weekly, and the macOS cross-check on demand. The testnet deploys from `develop` by default; the TD image and binary are built on GCP VMs (see `deploy/ansible`).
 
 ## Local devnet
 
@@ -45,7 +49,7 @@ Data and logs go to `target/devnet`. Pass `--duration 60` to run headless for a 
 
 It is a development network:
 - its consensus is not BFT-safe (Malachite comes later);
-- attestation is mocked;
+- attestation is mocked locally (on GCP, the TDs attest with real TDX quotes; see `deploy/ansible`);
 - the gateway holds the dev accounts' keys.
 
 ## Layout
@@ -70,13 +74,17 @@ It is a development network:
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
-| `crates/session` | Per-account sessions over TLS 1.3 with (mock) attestation: balances, open orders, fills |
-| `crates/devnet` | Local devnet: each role as a process over TCP, a launcher, a gateway with a web UI, and bots |
+| `crates/attest` | TDX attestation: configfs-tsm quotes, `dcap-qvl` verification against a policy, Google firmware endorsements, event-log replay, a mock for local runs |
+| `crates/session` | Per-account sessions over TLS 1.3, attested: balances, open orders, fills |
+| `crates/devnet` | Devnet roles as processes over TCP (local or on GCP), the KMS, a launcher, a gateway with a web UI, bots, and the image approval tool |
+| `deploy/image` | The locked TD guest image (mkosi): a UKI with a dm-verity root and no way in |
+| `deploy/ansible` | GCP deployment: provisioning, reproducible image builds, deploys, approvals, TDX overhead runs |
 | `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |
 | `crates/harness` | The `vtob` command-line tool |
 | `fuzz/` | `cargo-fuzz` targets (nightly) |
 | `scripts/bench-compare.py` | Benchmark regression check used by CI |
 | `scripts/determinism-lint.sh` | Fails on hash-order iteration, floats, clocks or randomness in consensus crates |
+| `scripts/tdx-overhead.sh` | The stage benchmarks, disk and network tests, run on TDX and non-TDX VMs |
 
 ## Build and test
 
