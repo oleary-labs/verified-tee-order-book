@@ -47,6 +47,7 @@
     # same bytes.
     src: /opt/vtob-src
     target: /opt/vtob-target
+    image_dir: /opt/vtob-image
   tasks:
     - name: Wait for SSH through IAP
       ansible.builtin.wait_for_connection:
@@ -54,7 +55,7 @@
 
     - name: Build tools
       ansible.builtin.apt:
-        name: [build-essential, cmake, pkg-config, clang, git, python3, ubuntu-keyring, apt, fdisk]
+        name: [build-essential, cmake, pkg-config, clang, git, python3, ubuntu-keyring, apt, fdisk, rsync]
         update_cache: true
         cache_valid_time: 86400
 
@@ -71,6 +72,11 @@
         dest: /opt/mkosi
         version: "{{ mkosi_version }}"
         depth: 1
+
+    - name: A clean source directory
+      ansible.builtin.file:
+        path: "{{ src }}"
+        state: absent
 
     - name: Source and target directories
       ansible.builtin.file:
@@ -90,7 +96,6 @@
       become_user: "{{ vtob_user }}"
       ansible.builtin.shell: |
         set -e
-        find {{ src }} -mindepth 1 -delete
         tar -xzf /opt/vtob-src.tar.gz -C {{ src }}
         cd {{ src }}
         export CARGO_TARGET_DIR={{ target }}
@@ -102,10 +107,13 @@
       register: binary
       changed_when: true
 
-    - name: Build the image (mkosi; a first build also makes the tools tree)
+    - name: Build the image (as root, in its own directory, where mkosi keeps its tools tree)
       ansible.builtin.shell: |
         set -e
-        cd {{ src }}/deploy/image
+        mkdir -p {{ image_dir }}
+        rsync -a --delete --exclude mkosi.tools --exclude mkosi.cache --exclude mkosi.output \
+          {{ src }}/deploy/image/ {{ image_dir }}/
+        cd {{ image_dir }}
         SOURCE_DATE_EPOCH=1790000000 ./build.sh {{ target }}/release/vtob-devnet /opt/mkosi/bin/mkosi > build.log 2>&1 || { tail -60 build.log; exit 1; }
         cat mkosi.output/SHA256SUMS
       async: 5400
@@ -119,7 +127,7 @@
 
     - name: Fetch the build's checksums, UKI and root hash
       ansible.builtin.fetch:
-        src: "{{ src }}/deploy/image/mkosi.output/{{ item }}"
+        src: "{{ image_dir }}/mkosi.output/{{ item }}"
         dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/image-{{ inventory_hostname }}/{{ item }}"
         flat: true
       loop: [SHA256SUMS, vtob-td.efi, vtob-td.roothash, gpt.bin]
@@ -192,7 +200,7 @@
 
     - name: Upload image.tar.gz to gs://{{ image_bucket }}/{{ name }}.tar.gz
       ansible.builtin.shell: |
-        curl -sSf -X POST -T /opt/vtob-src/deploy/image/mkosi.output/image.tar.gz \
+        curl -sSf -X POST -T /opt/vtob-image/mkosi.output/image.tar.gz \
           -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/gzip" \
           "https://storage.googleapis.com/upload/storage/v1/b/{{ image_bucket }}/o?uploadType=media&name={{ name }}.tar.gz" >/dev/null
       environment:
