@@ -27,6 +27,7 @@ attest.workspace = true
 borsh.workspace = true
 clap.workspace = true
 serde_json = "1"
+sha2.workspace = true
 
 [lints]
 workspace = true

@@ -262,9 +262,21 @@ fn boot(
 ) -> io::Result<Booted> {
     let t = Instant::now();
     let quoter: Box<dyn attest::Quoter> = if attest::TsmQuoter::available() {
-        let tsm = attest::TsmQuoter::intel();
-        let h = attest::measure_binary(&tsm)?;
-        eprintln!("td-{j}: TDX guest; binary {} measured into RTMR3", attest::hex(&h[..8]));
+        let tsm = attest::TsmQuoter::intel(Some(d.dir(Node::Td(j)).join("attest-cache")));
+        if d.measured_image {
+            // The image's boot chain measured us; RTMR3 must be untouched.
+            let m = attest::Quoter::measurement(&tsm)?;
+            eprintln!(
+                "td-{j}: TDX guest on the measured image: MRTD {}, RTMR1 {}, RTMR2 {}, RTMR3 {}",
+                attest::hex(&m.mrtd[..8]),
+                attest::hex(&m.rtmr[1][..8]),
+                attest::hex(&m.rtmr[2][..8]),
+                if m.rtmr[3] == [0; 48] { "zero" } else { "NOT ZERO" },
+            );
+        } else {
+            let h = attest::measure_binary(&tsm)?;
+            eprintln!("td-{j}: TDX guest; binary {} measured into RTMR3", attest::hex(&h[..8]));
+        }
         Box::new(tsm)
     } else {
         eprintln!("td-{j}: no TDX; using the devnet's mock quoter");

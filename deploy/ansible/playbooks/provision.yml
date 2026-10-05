@@ -63,6 +63,24 @@
       register: r
       changed_when: "'exists' not in r.stdout"
 
+    - name: Bucket for TD images
+      ansible.builtin.shell: |
+        gcloud storage buckets describe gs://{{ image_bucket }} --project {{ gcp_project }} >/dev/null 2>&1 && echo exists ||
+          gcloud storage buckets create gs://{{ image_bucket }} --project {{ gcp_project }} --location {{ gcp_region }} \
+            --uniform-bucket-level-access --public-access-prevention
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
+    - name: TD data disks (kept when a TD VM is recreated from a new image)
+      ansible.builtin.shell: |
+        {{ gc }} compute disks describe {{ item.name }}-data --zone {{ item.zone }} >/dev/null 2>&1 && echo exists ||
+          {{ gc }} compute disks create {{ item.name }}-data --zone {{ item.zone }} --size {{ td_data_disk_gb }}GB \
+            --type pd-balanced --labels app=vtob,vm={{ item.name }}
+      loop: "{{ vms | selectattr('tdx', 'defined') | selectattr('tdx') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: r
+      changed_when: "'exists' not in r.stdout"
+
     - name: VMs (in parallel)
       ansible.builtin.shell: |
         {{ gc }} compute instances describe {{ item.name }} --zone {{ item.zone }} >/dev/null 2>&1 && echo exists ||

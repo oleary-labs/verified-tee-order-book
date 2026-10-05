@@ -1,0 +1,4 @@
+mkosi.output/
+mkosi.cache/
+mkosi.tools/
+mkosi.extra/usr/bin/vtob-devnet

@@ -77,6 +77,9 @@ pub struct Devnet {
     /// Where each node runs. Empty means everything on localhost; otherwise
     /// every process listens on all interfaces and dials peers here.
     pub hosts: BTreeMap<Node, IpAddr>,
+    /// TDs run from the locked image (`deploy/image`): the image's boot
+    /// chain measures the binary, so RTMR3 stays zero.
+    pub measured_image: bool,
 }
 
 impl Default for Devnet {
@@ -93,6 +96,7 @@ impl Default for Devnet {
             propose_timeout_ms: 400,
             snapshot_every: 150,
             hosts: BTreeMap::new(),
+            measured_image: false,
         }
     }
 }
@@ -224,8 +228,8 @@ impl Devnet {
         attest::Policy {
             measurements: vec![q.measurement],
             tcb_statuses: vec![],
-            allow_debug: false,
             mock_attestor: Some(q.key.public()),
+            ..attest::Policy::default()
         }
     }
 

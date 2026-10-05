@@ -22,6 +22,14 @@ vtob_user: vtob
 builder: edge-0
 rust_toolchain: "1.97.1"
 
+# The locked TD image (deploy/image): built by playbooks/image.yml on two
+# VMs, which must produce identical bytes, with this mkosi release.
+image_builders: [edge-0, seq-0]
+mkosi_version: v27.1
+image_bucket: oleary-labs-vtob-images
+# TD data disks (snapshots, collateral cache), kept across image upgrades.
+td_data_disk_gb: 10
+
 # Every VM, its zone and the roles it runs. TDs need TDX; nothing else does.
 # One notary per zone, so losing a zone loses one notary (3 of 4 still finalize).
 vms:

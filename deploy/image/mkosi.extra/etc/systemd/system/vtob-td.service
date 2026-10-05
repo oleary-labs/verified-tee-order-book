@@ -1,0 +1,14 @@
+[Unit]
+Description=vtob TD replica
+Wants=network-online.target
+After=network-online.target var-lib-vtob.mount
+
+[Service]
+# Root: quoting through configfs-tsm needs it.
+ExecStart=/usr/bin/vtob-devnet node --from-metadata --measured-image --data /var/lib/vtob
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

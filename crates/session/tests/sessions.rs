@@ -36,8 +36,8 @@ fn policy_for(q: &MockQuoter, measurements: Vec<Measurement>) -> Policy {
         attestation: attest::Policy {
             measurements,
             tcb_statuses: vec![],
-            allow_debug: false,
             mock_attestor: Some(q.key.public()),
+            ..attest::Policy::default()
         },
     }
 }

@@ -534,8 +534,8 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
         attestation: attest::Policy {
             measurements: vec![attestor.measurement],
             tcb_statuses: vec![],
-            allow_debug: false,
             mock_attestor: Some(attestor.key.public()),
+            ..attest::Policy::default()
         },
     };
     println!(

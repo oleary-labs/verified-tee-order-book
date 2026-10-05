@@ -1,0 +1,5 @@
+# The data disk (the second NVMe namespace on C3): snapshots and the
+# collateral cache. Untrusted storage: snapshots are encrypted and checked
+# against signed commitments on restore. Formatted on first use. Without it,
+# /var is a tmpfs and the TD recovers from its peers' log instead.
+/dev/nvme0n2 /var/lib/vtob ext4 defaults,nofail,x-systemd.makefs,x-systemd.device-timeout=30s 0 2

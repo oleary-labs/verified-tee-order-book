@@ -2,25 +2,33 @@
 //!
 //! - [`Quoter`] produces [`Evidence`] binding 64 bytes of report data:
 //!   [`TsmQuoter`] asks the kernel's configfs-tsm interface for a real TDX
-//!   quote and staples Intel's collateral to it, so verifiers need no
-//!   network; [`MockQuoter`] signs a stand-in for local devnets.
-//! - [`measure_binary`] extends RTMR3 with this process's binary. On a stock
-//!   guest image nothing else measures our code, so the policy pins RTMR3 to
-//!   one extension with an approved binary. That is weaker than a measured
-//!   image (root could extend RTMR3 with an approved hash and run something
-//!   else); the reproducible image comes later in chunk 9.
+//!   quote and staples what a verifier needs to check it offline: Intel's
+//!   collateral (early track, cached), Google's endorsement of the
+//!   firmware, and the boot event log. [`MockQuoter`] signs a stand-in for
+//!   local devnets.
 //! - [`verify`] checks evidence with `dcap-qvl` (quote signature, PCK chain,
-//!   CRLs, TCB status) and then against a [`Policy`]: approved measurements,
-//!   no DEBUG, allowed TCB statuses, and the expected report data.
+//!   CRLs, collateral validity) and then against a [`Policy`]: TCB status,
+//!   advisories and evaluation number; approved firmware, firmware
+//!   configuration and image; no DEBUG; and the expected report data.
+//! - On the locked image (`deploy/image`), RTMR1–2 measure the unified
+//!   kernel image, which carries the dm-verity root hash of a read-only
+//!   root holding our binary, and RTMR3 stays zero. On a stock guest image,
+//!   [`measure_binary`] extends RTMR3 with the binary instead; that only
+//!   catches mistakes, since root on the guest can extend RTMR3 with an
+//!   approved hash and run something else.
 
 use std::io;
+use std::path::PathBuf;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use crypto::sig::Keypair;
 use dcap_qvl::QuoteCollateralV3;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha384, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use types::PublicKey;
+
+pub mod endorsement;
+pub mod eventlog;
 
 /// MRTD and RTMR0–3.
 #[derive(BorshSerialize, BorshDeserialize, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,8 +41,18 @@ pub struct Measurement {
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
-    /// A TDX quote and the collateral it verifies against (JSON).
-    Tdx { quote: Vec<u8>, collateral: Vec<u8> },
+    /// A TDX quote, with what verifying it needs. Everything but the quote
+    /// is signed by someone else or checked against the quote, so it can
+    /// travel through untrusted hands.
+    Tdx {
+        quote: Vec<u8>,
+        /// Intel's collateral (JSON).
+        collateral: Vec<u8>,
+        /// Google's launch endorsement of the firmware (MRTD), if fetched.
+        endorsement: Vec<u8>,
+        /// The CC event log (CCEL), if the guest exposes it.
+        event_log: Vec<u8>,
+    },
     /// A local stand-in, signed by a mock attestor.
     Mock { body: Box<MockBody>, sig: types::Signature },
 }
@@ -46,17 +64,79 @@ pub struct MockBody {
     pub debug: bool,
 }
 
-/// What a verifier accepts.
+/// Approved firmware: MRTD (Google's firmware) and RTMR0 (the
+/// configuration Google's host hands it).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Firmware {
+    /// Accept any MRTD that a valid Google launch endorsement lists.
+    #[serde(default)]
+    pub google_endorsed: bool,
+    /// MRTDs approved outright.
+    #[serde(default, with = "hex48vec")]
+    pub mrtds: Vec<[u8; 48]>,
+    /// Approved RTMR0 values.
+    #[serde(default, with = "hex48vec")]
+    pub rtmr0: Vec<[u8; 48]>,
+}
+
+/// An approved guest image: what its boot chain puts in RTMR1–2, and
+/// RTMR3 (zero on the locked image).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    #[serde(default)]
+    pub name: String,
+    #[serde(with = "hex48")]
+    pub rtmr1: [u8; 48],
+    #[serde(with = "hex48")]
+    pub rtmr2: [u8; 48],
+    #[serde(with = "hex48")]
+    pub rtmr3: [u8; 48],
+}
+
+/// What a verifier accepts.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
+    /// Exact approved register sets. Mock devnets use these.
+    #[serde(default)]
     pub measurements: Vec<Measurement>,
+    /// Firmware and images, approved independently: a TD passes if its
+    /// firmware and its image are each approved.
+    #[serde(default)]
+    pub firmware: Firmware,
+    #[serde(default)]
+    pub images: Vec<Image>,
     /// TCB statuses accepted from `dcap-qvl`, e.g. `UpToDate`.
     pub tcb_statuses: Vec<String>,
+    /// Advisory IDs we have reviewed and accept under those statuses. Any
+    /// other advisory refuses the quote.
+    #[serde(default)]
+    pub advisories: Vec<String>,
+    /// The oldest Intel TCB evaluation (TCB recovery) whose collateral is
+    /// acceptable. Raising it refuses collateral, and so platforms, that
+    /// predate a recovery.
+    #[serde(default)]
+    pub min_tcb_evaluation: u32,
+    /// A time-limited exception for platforms one TCB recovery behind (the
+    /// cloud hasn't patched yet): OutOfDate is accepted until a deadline,
+    /// and only with advisories reviewed for it.
+    #[serde(default)]
+    pub out_of_date: Option<Grace>,
     #[serde(default)]
     pub allow_debug: bool,
     /// Accept mock evidence signed by this key. Local devnets only.
     #[serde(default, with = "opt_hex32")]
     pub mock_attestor: Option<PublicKey>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Grace {
+    /// Unix seconds after which OutOfDate is refused again.
+    pub until: u64,
+    /// The advisories the platforms may be missing fixes for.
+    pub advisories: Vec<String>,
+    /// Why this exception exists, for the record.
+    #[serde(default)]
+    pub reason: String,
 }
 
 impl Policy {
@@ -71,6 +151,12 @@ pub struct Attested {
     pub measurement: Measurement,
     pub tcb_status: String,
     pub advisories: Vec<String>,
+    /// The TCB evaluation number of the collateral used.
+    pub tcb_evaluation: u32,
+    /// The platform family (from the PCK certificate), hex.
+    pub fmspc: String,
+    /// Google's SVN for the firmware, if it was accepted by endorsement.
+    pub firmware_svn: Option<u32>,
     pub mock: bool,
 }
 
@@ -83,6 +169,21 @@ pub enum Refused {
     BadMockSignature,
     Debug,
     TcbStatus(String),
+    /// An advisory outside the reviewed list.
+    Advisory(String),
+    /// Collateral from before the minimum TCB evaluation.
+    TcbEvaluation {
+        have: u32,
+        need: u32,
+    },
+    /// MRTD neither approved nor endorsed by Google (with the reason the
+    /// endorsement failed, if there was one).
+    Firmware(String),
+    /// RTMR0 not approved.
+    FirmwareConfig,
+    /// RTMR1–3 match no approved image.
+    Image,
+    /// No exact measurement set matches (policies without firmware/images).
     Measurement,
     ReportData,
 }
@@ -106,9 +207,51 @@ fn mock_message(b: &MockBody) -> Vec<u8> {
     m
 }
 
+/// Checks a measurement against the policy's approved sets, firmware and
+/// images. Returns Google's firmware SVN when the MRTD was accepted by
+/// endorsement.
+fn check_measurement(
+    m: &Measurement,
+    policy: &Policy,
+    endorsement: &[u8],
+    now_secs: u64,
+) -> Result<Option<u32>, Refused> {
+    if policy.measurements.contains(m) {
+        return Ok(None);
+    }
+    if policy.images.is_empty() {
+        return Err(Refused::Measurement);
+    }
+    let svn = if policy.firmware.mrtds.contains(&m.mrtd) {
+        None
+    } else if !policy.firmware.google_endorsed {
+        return Err(Refused::Firmware("MRTD not approved".into()));
+    } else if endorsement.is_empty() {
+        return Err(Refused::Firmware("MRTD not approved, and no endorsement".into()));
+    } else {
+        let e = endorsement::verify(endorsement, endorsement::GOOGLE_TCB_ROOT, now_secs)
+            .map_err(|e| Refused::Firmware(format!("endorsement: {e}")))?;
+        if !e.mrtds.contains(&m.mrtd) {
+            return Err(Refused::Firmware("endorsement doesn't list this MRTD".into()));
+        }
+        Some(e.svn)
+    };
+    if !policy.firmware.rtmr0.contains(&m.rtmr[0]) {
+        return Err(Refused::FirmwareConfig);
+    }
+    if !policy
+        .images
+        .iter()
+        .any(|i| i.rtmr1 == m.rtmr[1] && i.rtmr2 == m.rtmr[2] && i.rtmr3 == m.rtmr[3])
+    {
+        return Err(Refused::Image);
+    }
+    Ok(svn)
+}
+
 /// Verifies evidence against a policy and the report data it must bind.
 pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u64) -> Result<Attested, Refused> {
-    let (attested, rd, debug) = match e {
+    let (mut attested, rd, debug, endorsement) = match e {
         Evidence::Mock { body, sig } => {
             let key = policy.mock_attestor.ok_or(Refused::MockNotAllowed)?;
             if !crypto::sig::verify(&key, &mock_message(body), sig) {
@@ -118,46 +261,95 @@ pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u
                 measurement: body.measurement,
                 tcb_status: "Mock".into(),
                 advisories: vec![],
+                tcb_evaluation: 0,
+                fmspc: String::new(),
+                firmware_svn: None,
                 mock: true,
             };
-            (a, body.report_data, body.debug)
+            (a, body.report_data, body.debug, &[][..])
         }
-        Evidence::Tdx { quote, collateral } => {
+        Evidence::Tdx {
+            quote,
+            collateral,
+            endorsement,
+            ..
+        } => {
             let collateral: QuoteCollateralV3 =
                 serde_json::from_slice(collateral).map_err(|e| Refused::Malformed(format!("collateral: {e}")))?;
             // DEBUG TDs are let through here and refused by policy below,
-            // so the refusal names the reason.
-            let v = dcap_qvl::verify::QuoteVerifier::new_prod()
+            // so the refusal names the reason. Policy is ours: dcap-qvl
+            // only verifies and reports (its own `is_valid` accepts every
+            // status but Revoked).
+            let c = dcap_qvl::verify::QuoteVerifier::new_prod()
                 .allow_debug(true)
-                .verify(quote, &collateral, now_secs)
+                .verify_with_policy(
+                    quote,
+                    &collateral,
+                    now_secs,
+                    &dcap_qvl::QuotePolicy::claims_only(now_secs),
+                )
                 .map_err(|e| Refused::Quote(format!("{e:#}")))?;
-            let td = v.report.as_td10().ok_or(Refused::Malformed("not a TD report".into()))?;
+            let td = c.report.as_td10().ok_or(Refused::Malformed("not a TD report".into()))?;
             let a = Attested {
                 measurement: Measurement {
                     mrtd: td.mr_td,
                     rtmr: [td.rt_mr0, td.rt_mr1, td.rt_mr2, td.rt_mr3],
                 },
-                tcb_status: v.status.clone(),
-                advisories: v.advisory_ids.clone(),
+                tcb_status: c.tcb.status.to_string(),
+                advisories: c.tcb.advisory_ids.clone(),
+                tcb_evaluation: c.tcb.eval_data_number.min(c.qe.tcb_eval_data_number),
+                fmspc: hex(&c.platform.pck.fmspc),
+                firmware_svn: None,
                 mock: false,
             };
             // TDATTRIBUTES bit 0 is DEBUG.
-            (a, td.report_data, td.td_attributes[0] & 1 == 1)
+            (a, td.report_data, td.td_attributes[0] & 1 == 1, &endorsement[..])
         }
     };
     if debug && !policy.allow_debug {
         return Err(Refused::Debug);
     }
-    if !attested.mock && !policy.tcb_statuses.contains(&attested.tcb_status) {
-        return Err(Refused::TcbStatus(attested.tcb_status));
+    if !attested.mock {
+        let grace = policy
+            .out_of_date
+            .as_ref()
+            .filter(|g| attested.tcb_status == "OutOfDate" && now_secs < g.until);
+        let reviewed = match grace {
+            Some(g) => &g.advisories,
+            None if policy.tcb_statuses.contains(&attested.tcb_status) => &policy.advisories,
+            None => return Err(Refused::TcbStatus(attested.tcb_status)),
+        };
+        if let Some(a) = attested.advisories.iter().find(|a| !reviewed.contains(a)) {
+            return Err(Refused::Advisory(a.clone()));
+        }
+        if attested.tcb_evaluation < policy.min_tcb_evaluation {
+            return Err(Refused::TcbEvaluation {
+                have: attested.tcb_evaluation,
+                need: policy.min_tcb_evaluation,
+            });
+        }
     }
-    if !policy.measurements.contains(&attested.measurement) {
-        return Err(Refused::Measurement);
-    }
+    attested.firmware_svn = check_measurement(&attested.measurement, policy, endorsement, now_secs)?;
     if rd != *report_data {
         return Err(Refused::ReportData);
     }
     Ok(attested)
+}
+
+/// The registers evidence claims, without verifying anything: for logs and
+/// for operators approving a new image, never for decisions.
+pub fn claimed_measurement(e: &Evidence) -> Option<Measurement> {
+    match e {
+        Evidence::Mock { body, .. } => Some(body.measurement),
+        Evidence::Tdx { quote, .. } => {
+            let q = dcap_qvl::quote::Quote::parse(quote).ok()?;
+            let td = q.report.as_td10()?;
+            Some(Measurement {
+                mrtd: td.mr_td,
+                rtmr: [td.rt_mr0, td.rt_mr1, td.rt_mr2, td.rt_mr3],
+            })
+        }
+    }
 }
 
 /// A KMS's statement that `output_key` belongs to a TD it attested with
@@ -223,12 +415,24 @@ const MEASUREMENTS: &str = "/sys/class/misc/tdx_guest/measurements";
 /// Real TDX quotes from configfs-tsm, with collateral from a PCS or PCCS.
 pub struct TsmQuoter {
     pub pccs_url: String,
+    /// Which TCB evaluation to fetch. Early: Intel's latest recovery, the
+    /// day it's published. Standard (Intel's default) lags by up to a year,
+    /// so a platform missing a recovery's fixes still rates UpToDate.
+    pub evaluation: dcap_qvl::collateral::TcbEvaluationDataSet,
+    /// Where collateral and endorsements are cached. Intel asks production
+    /// systems not to fetch collateral for every quote; collateral is good
+    /// for 30 days, and we refetch after a day.
+    pub cache: Option<PathBuf>,
 }
 
+const COLLATERAL_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(86_400);
+
 impl TsmQuoter {
-    pub fn intel() -> Self {
+    pub fn intel(cache: Option<PathBuf>) -> Self {
         TsmQuoter {
             pccs_url: dcap_qvl::collateral::INTEL_PCS_URL.to_string(),
+            evaluation: dcap_qvl::collateral::TcbEvaluationDataSet::Early,
+            cache,
         }
     }
 
@@ -253,11 +457,66 @@ impl TsmQuoter {
         result
     }
 
-    pub fn collateral(&self, quote: &[u8]) -> io::Result<QuoteCollateralV3> {
+    fn cached(&self, name: &str, max_age: Option<std::time::Duration>) -> Option<Vec<u8>> {
+        let path = self.cache.as_ref()?.join(name);
+        if let Some(max) = max_age {
+            let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
+            if age > max {
+                return None;
+            }
+        }
+        std::fs::read(path).ok()
+    }
+
+    fn store(&self, name: &str, bytes: &[u8]) {
+        if let Some(dir) = &self.cache {
+            let _ = std::fs::create_dir_all(dir);
+            let tmp = dir.join(format!("{name}.tmp"));
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(tmp, dir.join(name));
+            }
+        }
+    }
+
+    /// Collateral for this platform (cached per PCK chain), as JSON.
+    pub fn collateral(&self, quote: &[u8]) -> io::Result<Vec<u8>> {
+        let chain = dcap_qvl::quote::Quote::parse(quote)
+            .and_then(|q| q.raw_cert_chain().map(|c| c.to_vec()))
+            .map_err(io::Error::other)?;
+        let name = format!("collateral-{}.json", &hex(&Sha256::digest(&chain))[..16]);
+        if let Some(c) = self.cached(&name, Some(COLLATERAL_MAX_AGE)) {
+            return Ok(c);
+        }
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        let client =
-            dcap_qvl::collateral::CollateralClient::with_default_http(&self.pccs_url).map_err(io::Error::other)?;
-        rt.block_on(client.fetch(quote)).map_err(io::Error::other)
+        let client = dcap_qvl::collateral::CollateralClient::with_default_http(&self.pccs_url)
+            .map_err(io::Error::other)?
+            .with_evaluation_data_set(self.evaluation);
+        let c = rt.block_on(client.fetch(quote)).map_err(io::Error::other)?;
+        let c = serde_json::to_vec(&c).map_err(io::Error::other)?;
+        self.store(&name, &c);
+        Ok(c)
+    }
+
+    /// Google's endorsement of the firmware with this MRTD (immutable, so
+    /// cached for good). Empty if Google publishes none.
+    pub fn endorsement(&self, mrtd: &[u8; 48]) -> io::Result<Vec<u8>> {
+        let name = format!("endorsement-{}.binarypb", hex(mrtd));
+        if let Some(e) = self.cached(&name, None) {
+            return Ok(e);
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let e = rt.block_on(async {
+            let r = reqwest::get(endorsement::url(mrtd)).await?;
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(Vec::new());
+            }
+            Ok::<_, reqwest::Error>(r.error_for_status()?.bytes().await?.to_vec())
+        });
+        let e = e.map_err(io::Error::other)?;
+        if !e.is_empty() {
+            self.store(&name, &e);
+        }
+        Ok(e)
     }
 }
 
@@ -271,8 +530,21 @@ fn read48(path: &str) -> io::Result<[u8; 48]> {
 impl Quoter for TsmQuoter {
     fn evidence(&self, report_data: [u8; 64]) -> io::Result<Evidence> {
         let quote = self.quote(report_data)?;
-        let collateral = serde_json::to_vec(&self.collateral(&quote)?).map_err(io::Error::other)?;
-        Ok(Evidence::Tdx { quote, collateral })
+        let collateral = self.collateral(&quote)?;
+        // A missing endorsement or event log isn't fatal here: the
+        // verifier's policy decides whether it can do without.
+        let mrtd = self.measurement()?.mrtd;
+        let endorsement = self.endorsement(&mrtd).unwrap_or_else(|e| {
+            eprintln!("attest: no firmware endorsement: {e}");
+            Vec::new()
+        });
+        let event_log = std::fs::read(eventlog::CCEL_PATH).unwrap_or_default();
+        Ok(Evidence::Tdx {
+            quote,
+            collateral,
+            endorsement,
+            event_log,
+        })
     }
 
     fn measurement(&self) -> io::Result<Measurement> {
@@ -376,6 +648,19 @@ mod hex48 {
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 48], D::Error> {
         super::unhex(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+mod hex48vec {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &[[u8; 48]], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|r| super::hex(r)))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 48]>, D::Error> {
+        Vec::<String>::deserialize(d)?
+            .iter()
+            .map(|s| super::unhex(s).map_err(serde::de::Error::custom))
+            .collect()
     }
 }
 

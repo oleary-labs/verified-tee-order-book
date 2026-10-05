@@ -18,6 +18,7 @@ pub mod config;
 pub mod gateway;
 pub mod http;
 pub mod kms_role;
+pub mod metadata;
 pub mod net;
 pub mod notary_role;
 pub mod relay_role;

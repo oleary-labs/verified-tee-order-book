@@ -70,8 +70,38 @@ enum Cmd {
     Node {
         #[command(flatten)]
         common: Common,
+        #[arg(long, required_unless_present = "from_metadata")]
+        role: Option<Node>,
+        /// Take the role, hosts and KMS key from GCE instance metadata (the
+        /// locked TD image, which has no other way in).
         #[arg(long)]
-        role: Node,
+        from_metadata: bool,
+        /// Running from the locked image: RTMR3 stays zero.
+        #[arg(long)]
+        measured_image: bool,
+    },
+    /// Inspect a TD's evidence as the KMS kept it (`evidence-td-N.bin`):
+    /// replay the boot event log against the quoted registers and list what
+    /// was measured. With `--uki`, also find that unified kernel image's
+    /// Authenticode digest among the boot applications.
+    Evidence {
+        file: PathBuf,
+        #[arg(long)]
+        uki: Option<PathBuf>,
+    },
+    /// What a built image's boot measures: the UKI's Authenticode digest,
+    /// its sections' digests, and the boot disk's GPT event digest. Writes
+    /// image.json for the deploy.
+    ImageMeasure {
+        #[arg(long)]
+        uki: PathBuf,
+        /// The first MiB of the boot disk.
+        #[arg(long)]
+        gpt: Option<PathBuf>,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
     /// Run only the gateway, bots and UI, against nodes started elsewhere.
     Gateway {
@@ -87,13 +117,20 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let r = match Cli::parse().cmd {
-        Cmd::Node { common, role } => common.devnet().and_then(|d| devnet::run_node(&d, role)),
+        Cmd::Node {
+            common,
+            role,
+            from_metadata,
+            measured_image,
+        } => node(common, role, from_metadata, measured_image),
         Cmd::Up {
             common,
             fresh,
             bots,
             duration,
         } => common.devnet().and_then(|d| up(d, fresh, bots, duration)),
+        Cmd::Evidence { file, uki } => evidence(&file, uki.as_deref()),
+        Cmd::ImageMeasure { uki, gpt, name, out } => image_measure(&uki, gpt.as_deref(), &name, out.as_deref()),
         Cmd::Gateway { common, bots, ui } => common.devnet().and_then(|d| gateway(d, bots, ui)),
     };
     match r {
@@ -101,6 +138,109 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn node(mut common: Common, role: Option<Node>, from_metadata: bool, measured_image: bool) -> std::io::Result<()> {
+    let role = if from_metadata {
+        let (role, base_port, snapshot_every) = devnet::metadata::configure(&common.data)?;
+        common.hosts = Some(common.data.join("hosts.json"));
+        common.base_port = base_port.unwrap_or(common.base_port);
+        common.snapshot_every = snapshot_every.unwrap_or(common.snapshot_every);
+        role.parse().map_err(std::io::Error::other)?
+    } else {
+        role.expect("clap requires --role")
+    };
+    let mut d = common.devnet()?;
+    d.measured_image = measured_image;
+    devnet::run_node(&d, role)
+}
+
+fn evidence(file: &std::path::Path, uki: Option<&std::path::Path>) -> std::io::Result<()> {
+    use attest::eventlog;
+    let e: attest::Evidence = borsh::from_slice(&std::fs::read(file)?)?;
+    let m = attest::claimed_measurement(&e).ok_or_else(|| std::io::Error::other("unreadable quote"))?;
+    println!("MRTD  {}", attest::hex(&m.mrtd));
+    for (i, r) in m.rtmr.iter().enumerate() {
+        println!("RTMR{i} {}", attest::hex(r));
+    }
+    let attest::Evidence::Tdx {
+        endorsement, event_log, ..
+    } = &e
+    else {
+        println!("mock evidence");
+        return Ok(());
+    };
+    match attest::endorsement::verify(
+        endorsement,
+        attest::endorsement::GOOGLE_TCB_ROOT,
+        devnet::kms_role::now_secs(),
+    ) {
+        Ok(en) => println!(
+            "firmware: endorsed by Google, svn {}, lists MRTD: {}",
+            en.svn,
+            en.mrtds.contains(&m.mrtd)
+        ),
+        Err(err) => println!("firmware: no valid endorsement ({err})"),
+    }
+    let events = eventlog::parse(event_log).map_err(std::io::Error::other)?;
+    let replayed = eventlog::replay(&events);
+    for (i, (r, q)) in replayed.iter().zip(&m.rtmr).take(3).enumerate() {
+        println!("RTMR{i} replay: {}", if r == q { "matches" } else { "DIFFERS" });
+    }
+    let uki_digest = uki
+        .map(|p| std::fs::read(p).and_then(|b| eventlog::authenticode_sha384(&b).map_err(std::io::Error::other)))
+        .transpose()?;
+    for ev in &events {
+        let mark = if Some(ev.digest) == uki_digest {
+            "  <= the UKI"
+        } else {
+            ""
+        };
+        println!(
+            "  RTMR{} {:<34} {}  {}{mark}",
+            ev.rtmr,
+            ev.kind_name(),
+            attest::hex(&ev.digest[..8]),
+            ev.describe()
+        );
+    }
+    if let Some(d) = uki_digest {
+        println!("UKI authenticode {}", attest::hex(&d));
+    }
+    Ok(())
+}
+
+fn image_measure(
+    uki: &std::path::Path,
+    gpt: Option<&std::path::Path>,
+    name: &str,
+    out: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    use attest::eventlog;
+    use sha2::{Digest, Sha384};
+    let pe = std::fs::read(uki)?;
+    let mut sections = serde_json::Map::new();
+    for (n, data) in eventlog::pe_sections(&pe).map_err(std::io::Error::other)? {
+        sections.insert(n, attest::hex(&Sha384::digest(&data)).into());
+    }
+    let mut v = serde_json::json!({
+        "name": name,
+        "uki_authenticode": attest::hex(&eventlog::authenticode_sha384(&pe).map_err(std::io::Error::other)?),
+        "uki_sha384": attest::hex(&Sha384::digest(&pe)),
+        "sections": sections,
+    });
+    if let Some(g) = gpt {
+        let data = eventlog::gpt_event_data(&std::fs::read(g)?).map_err(std::io::Error::other)?;
+        v["gpt_event"] = attest::hex(&Sha384::digest(&data)).into();
+    }
+    let text = serde_json::to_string_pretty(&v).map_err(std::io::Error::other)?;
+    match out {
+        Some(p) => std::fs::write(p, text + "\n"),
+        None => {
+            println!("{text}");
+            Ok(())
         }
     }
 }

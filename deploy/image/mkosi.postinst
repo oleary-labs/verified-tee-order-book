@@ -1,0 +1,13 @@
+#!/bin/sh
+# No way in: no getty on any console, no debug shell, root locked. There is
+# no sshd in the image at all.
+set -e
+for u in getty@.service serial-getty@.service console-getty.service autovt@.service \
+         debug-shell.service emergency.service rescue.service; do
+    systemctl --root="$BUILDROOT" mask "$u"
+done
+systemctl --root="$BUILDROOT" enable systemd-networkd.service systemd-resolved.service \
+    systemd-timesyncd.service vtob-td.service
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$BUILDROOT/etc/resolv.conf"
+# An empty machine-id: systemd makes a transient one at boot.
+: > "$BUILDROOT/etc/machine-id"

@@ -1,0 +1,217 @@
+# Builds the locked TD image (deploy/image) for a commit, twice: on the
+# builder and on a second VM, each from scratch (its own toolchain, mkosi
+# tools tree and package downloads). The two builds must be bit-identical:
+# the reproducibility gate. Then uploads the image to GCS, creates a GCE
+# image from it, and records what was built in artifacts/<commit>/image.json.
+#
+#   ansible-playbook playbooks/image.yml                 # HEAD of this checkout
+#   ansible-playbook playbooks/image.yml -e commit=<ref>
+- name: Resolve the commit
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Commit to build
+      ansible.builtin.command: git rev-parse {{ commit | default('HEAD') }}
+      register: sha
+      changed_when: false
+
+    - name: Artifacts directory
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}"
+        state: directory
+        mode: "0755"
+
+    - name: Source archive of the commit
+      ansible.builtin.command: >
+        git -C {{ playbook_dir }}/../../.. archive --format=tar.gz
+        -o {{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz {{ sha.stdout }}
+      args:
+        creates: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz"
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        image_sha: "{{ sha.stdout }}"
+        image_name: "vtob-td-{{ sha.stdout[:12] }}"
+
+- name: Build on both image builders
+  hosts: "{{ image_builders | join(',') }}"
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    sha: "{{ hostvars['localhost'].image_sha }}"
+    home: /home/{{ vtob_user }}
+    # Fixed paths, remapped out of the binary, so both builders produce the
+    # same bytes.
+    src: /opt/vtob-src
+    target: /opt/vtob-target
+  tasks:
+    - name: Wait for SSH through IAP
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Build tools
+      ansible.builtin.apt:
+        name: [build-essential, cmake, pkg-config, clang, git, python3, ubuntu-keyring, apt, fdisk]
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Rust toolchain
+      become_user: "{{ vtob_user }}"
+      ansible.builtin.shell: |
+        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {{ rust_toolchain }}
+      args:
+        creates: "{{ home }}/.cargo/bin/cargo"
+
+    - name: mkosi {{ mkosi_version }}
+      ansible.builtin.git:
+        repo: https://github.com/systemd/mkosi.git
+        dest: /opt/mkosi
+        version: "{{ mkosi_version }}"
+        depth: 1
+
+    - name: Source and target directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ vtob_user }}"
+        mode: "0755"
+      loop: ["{{ src }}", "{{ target }}"]
+
+    - name: Copy the source archive
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../artifacts/{{ sha }}/src.tar.gz"
+        dest: /opt/vtob-src.tar.gz
+        mode: "0644"
+
+    - name: Build the binary (reproducibly)
+      become_user: "{{ vtob_user }}"
+      ansible.builtin.shell: |
+        set -e
+        find {{ src }} -mindepth 1 -delete
+        tar -xzf /opt/vtob-src.tar.gz -C {{ src }}
+        cd {{ src }}
+        export CARGO_TARGET_DIR={{ target }}
+        export RUSTFLAGS="--remap-path-prefix={{ src }}=/vtob --remap-path-prefix={{ home }}/.cargo=/cargo --remap-path-prefix={{ home }}/.rustup=/rustup --remap-path-prefix={{ target }}=/target"
+        {{ home }}/.cargo/bin/cargo build --locked --release -p devnet --bin vtob-devnet
+        sha384sum {{ target }}/release/vtob-devnet
+      async: 3600
+      poll: 15
+      register: binary
+      changed_when: true
+
+    - name: Build the image (mkosi; a first build also makes the tools tree)
+      ansible.builtin.shell: |
+        set -e
+        cd {{ src }}/deploy/image
+        SOURCE_DATE_EPOCH=1790000000 ./build.sh {{ target }}/release/vtob-devnet /opt/mkosi/bin/mkosi > build.log 2>&1 || { tail -60 build.log; exit 1; }
+        cat mkosi.output/SHA256SUMS
+      async: 5400
+      poll: 30
+      register: built
+      changed_when: true
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: {{ binary.stdout_lines[-1] }} / {{ built.stdout_lines }}"
+
+    - name: Fetch the build's checksums, UKI and root hash
+      ansible.builtin.fetch:
+        src: "{{ src }}/deploy/image/mkosi.output/{{ item }}"
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/image-{{ inventory_hostname }}/{{ item }}"
+        flat: true
+      loop: [SHA256SUMS, vtob-td.efi, vtob-td.roothash, gpt.bin]
+
+    - name: Fetch the binary (non-TD roles run the same build)
+      ansible.builtin.fetch:
+        src: "{{ target }}/release/vtob-devnet"
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/vtob-devnet"
+        flat: true
+      when: inventory_hostname == image_builders[0]
+
+- name: Compare the builds
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    dir: "{{ playbook_dir }}/../artifacts/{{ image_sha }}"
+  tasks:
+    - name: Read both checksum files
+      ansible.builtin.slurp:
+        src: "{{ dir }}/image-{{ item }}/SHA256SUMS"
+      loop: "{{ image_builders }}"
+      register: sums
+
+    - name: The two builds are bit-identical (reproducibility gate)
+      ansible.builtin.assert:
+        that: (sums.results | map(attribute='content') | unique | list | length) == 1
+        fail_msg: "Builds differ: {{ sums.results | map(attribute='content') | map('b64decode') | list }}"
+
+    - name: Expected measurements of the image
+      ansible.builtin.command:
+        chdir: "{{ playbook_dir }}/../../.."
+        argv:
+          - cargo
+          - run
+          - -q
+          - --release
+          - -p
+          - devnet
+          - --bin
+          - vtob-devnet
+          - --
+          - image-measure
+          - --uki
+          - "{{ dir }}/image-{{ image_builders[0] }}/vtob-td.efi"
+          - --gpt
+          - "{{ dir }}/image-{{ image_builders[0] }}/gpt.bin"
+          - --name
+          - "{{ image_name }}"
+          - -o
+          - "{{ dir }}/image.json"
+      changed_when: true
+
+- name: Upload from the builder and create the GCE image
+  hosts: "{{ image_builders[0] }}"
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    name: "{{ hostvars['localhost'].image_name }}"
+  tasks:
+    - name: An access token for the upload (the VMs' own scopes are read-only)
+      ansible.builtin.command: gcloud auth print-access-token
+      delegate_to: localhost
+      become: false
+      register: token
+      changed_when: false
+      no_log: true
+
+    - name: Upload image.tar.gz to gs://{{ image_bucket }}/{{ name }}.tar.gz
+      ansible.builtin.shell: |
+        curl -sSf -X POST -T /opt/vtob-src/deploy/image/mkosi.output/image.tar.gz \
+          -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/gzip" \
+          "https://storage.googleapis.com/upload/storage/v1/b/{{ image_bucket }}/o?uploadType=media&name={{ name }}.tar.gz" >/dev/null
+      environment:
+        TOKEN: "{{ token.stdout }}"
+      no_log: true
+      changed_when: true
+
+    - name: Create the GCE image
+      ansible.builtin.shell: |
+        gc="gcloud --project {{ gcp_project }} --quiet"
+        $gc compute images describe {{ name }} >/dev/null 2>&1 && echo exists ||
+        $gc compute images create {{ name }} --source-uri gs://{{ image_bucket }}/{{ name }}.tar.gz \
+          --guest-os-features UEFI_COMPATIBLE,TDX_CAPABLE,GVNIC --storage-location {{ gcp_region }} \
+          --labels app=vtob,commit={{ hostvars['localhost'].image_sha[:12] }}
+      delegate_to: localhost
+      become: false
+      register: created
+      changed_when: "'exists' not in created.stdout"
+
+    - name: Built
+      ansible.builtin.debug:
+        msg: "Image {{ name }}: see artifacts/{{ hostvars['localhost'].image_sha }}/image.json"

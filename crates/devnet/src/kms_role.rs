@@ -63,6 +63,7 @@ fn load_or_create(path: &std::path::Path) -> io::Result<Secrets> {
 }
 
 pub struct Kms {
+    dir: std::path::PathBuf,
     policy: attest::Policy,
     secrets: Secrets,
     signing: Keypair,
@@ -77,6 +78,7 @@ impl Kms {
         std::fs::create_dir_all(dir)?;
         let secrets = load_or_create(&dir.join("kms-secrets.bin"))?;
         Ok(Kms {
+            dir: dir.to_path_buf(),
             signing: Keypair::from_seed(secrets.signing),
             policy,
             secrets,
@@ -101,6 +103,17 @@ impl Kms {
         let n = random32();
         self.nonces.insert(n, now);
         n
+    }
+
+    /// Keeps each TD's latest evidence (quote, collateral, endorsement,
+    /// event log): what an operator approving a new image or firmware
+    /// inspects, since the locked image has no SSH.
+    fn keep_evidence(&mut self, from: Node, e: &attest::Evidence) -> &mut Self {
+        let path = self.dir.join(format!("evidence-{from}.bin"));
+        if let Ok(b) = borsh::to_vec(e) {
+            let _ = std::fs::write(path, b);
+        }
+        self
     }
 
     /// Checks a request and, if it passes, releases keys to it.
@@ -170,7 +183,7 @@ pub fn run(d: &Devnet) -> io::Result<()> {
                 let n = kms.challenge();
                 net.send(from, &Msg::KmsNonce(n));
             }
-            Msg::KmsRequest(r) => match kms.request(&r, now_secs()) {
+            Msg::KmsRequest(r) => match kms.keep_evidence(from, &r.evidence).request(&r, now_secs()) {
                 Ok(rel) => {
                     kms.released += 1;
                     eprintln!(
@@ -183,6 +196,16 @@ pub fn run(d: &Devnet) -> io::Result<()> {
                 Err(why) => {
                     kms.refused += 1;
                     eprintln!("kms: refused {from}: {why}");
+                    if let Some(m) = attest::claimed_measurement(&r.evidence) {
+                        eprintln!(
+                            "kms: {from} claims MRTD {} RTMR0 {} RTMR1 {} RTMR2 {} RTMR3 {}",
+                            attest::hex(&m.mrtd),
+                            attest::hex(&m.rtmr[0]),
+                            attest::hex(&m.rtmr[1]),
+                            attest::hex(&m.rtmr[2]),
+                            attest::hex(&m.rtmr[3])
+                        );
+                    }
                     net.send(from, &Msg::KmsRefused(why));
                 }
             },
