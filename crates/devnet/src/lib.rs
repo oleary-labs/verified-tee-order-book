@@ -14,6 +14,7 @@
 //! [`gateway`] (feed verification, custodial dev accounts, bots) and the
 //! [`http`] UI.
 
+pub mod approve;
 pub mod config;
 pub mod gateway;
 pub mod http;

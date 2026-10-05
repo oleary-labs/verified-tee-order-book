@@ -1,0 +1,163 @@
+# TDX overhead (chunk 9): runs scripts/tdx-overhead.sh on a TDX VM and a
+# non-TDX VM of the same machine type and zone, with a third non-TDX VM as
+# the network peer, then deletes all three. Results land in
+# artifacts/<commit>/tdx-overhead/{tdx,plain}/.
+#
+#   ansible-playbook playbooks/bench.yml
+#   ansible-playbook playbooks/bench.yml -e keep=true     # leave the VMs up
+- name: Create the bench VMs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    gc: "gcloud --project {{ gcp_project }} --quiet"
+  tasks:
+    - name: Commit
+      ansible.builtin.command: git rev-parse {{ commit | default('HEAD') }}
+      register: sha
+      changed_when: false
+
+    - name: Source archive
+      ansible.builtin.command: >
+        git -C {{ playbook_dir }}/../../.. archive --format=tar.gz
+        -o {{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz {{ sha.stdout }}
+      args:
+        creates: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz"
+
+    - name: VMs (in parallel)
+      ansible.builtin.shell: |
+        {{ gc }} compute instances describe {{ item.name }} --zone {{ bench_zone }} >/dev/null 2>&1 && exit 0
+        {{ gc }} compute instances create {{ item.name }} --zone {{ bench_zone }} --machine-type {{ bench_machine }} \
+          {{ '--confidential-compute-type TDX --maintenance-policy TERMINATE' if item.tdx else '' }} \
+          --image-family {{ image_family }} --image-project {{ image_project }} \
+          --boot-disk-size 30GB --boot-disk-type pd-balanced \
+          --network-interface subnet={{ subnet }},no-address,nic-type=GVNIC \
+          --tags vtob --labels app=vtob-bench \
+          --metadata enable-oslogin=FALSE,ssh-keys="{{ vtob_user }}:{{ lookup('file', playbook_dir ~ '/../.ssh/vtob.pub') }}"
+      loop:
+        - { name: bench-tdx, tdx: true }
+        - { name: bench-plain, tdx: false }
+        - { name: bench-peer, tdx: false }
+      loop_control: { label: "{{ item.name }}" }
+      async: 600
+      poll: 0
+      register: jobs
+      changed_when: false
+
+    - name: Wait
+      ansible.builtin.async_status: { jid: "{{ item.ansible_job_id }}" }
+      loop: "{{ jobs.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+      register: done
+      until: done.finished
+      retries: 120
+      delay: 5
+      changed_when: false
+
+    - name: Addresses
+      ansible.builtin.command: >
+        {{ gc }} compute instances list --filter labels.app=vtob-bench
+        --format json(name,networkInterfaces[0].networkIP)
+      register: listed
+      changed_when: false
+
+    - name: Add them to the play
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: [bench]
+        internal_ip: "{{ item.networkInterfaces[0].networkIP }}"
+        ansible_user: "{{ vtob_user }}"
+        ansible_ssh_private_key_file: "{{ playbook_dir }}/../.ssh/vtob"
+        ansible_ssh_common_args: >-
+          -o ProxyCommand="gcloud compute start-iap-tunnel {{ item.name }} 22 --listen-on-stdin --project {{ gcp_project }} --zone {{ bench_zone }} --verbosity=warning"
+          -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+      loop: "{{ listed.stdout | from_json }}"
+      loop_control: { label: "{{ item.name }}" }
+
+    - name: Remember
+      ansible.builtin.set_fact:
+        bench_sha: "{{ sha.stdout }}"
+
+- name: Build and run
+  hosts: bench
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    sha: "{{ hostvars['localhost'].bench_sha }}"
+    home: /home/{{ vtob_user }}
+  tasks:
+    - name: Wait for SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Packages
+      ansible.builtin.apt:
+        name: [build-essential, cmake, pkg-config, clang, iperf3, bc]
+        update_cache: true
+
+    - name: Network peer
+      ansible.builtin.shell: nohup iperf3 -s -D
+      when: inventory_hostname == 'bench-peer'
+      changed_when: true
+
+    - name: Rust toolchain
+      become_user: "{{ vtob_user }}"
+      ansible.builtin.shell: |
+        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {{ rust_toolchain }}
+      args:
+        creates: "{{ home }}/.cargo/bin/cargo"
+      when: inventory_hostname != 'bench-peer'
+
+    - name: Source
+      ansible.builtin.unarchive:
+        src: "{{ playbook_dir }}/../artifacts/{{ sha }}/src.tar.gz"
+        dest: "{{ home }}"
+        owner: "{{ vtob_user }}"
+      when: inventory_hostname != 'bench-peer'
+
+    - name: Build the harness
+      become_user: "{{ vtob_user }}"
+      ansible.builtin.shell: cd {{ home }} && {{ home }}/.cargo/bin/cargo build -q --release -p harness --bin vtob
+      async: 3600
+      poll: 15
+      when: inventory_hostname != 'bench-peer'
+      changed_when: true
+
+    - name: Measure (an hour at most)
+      ansible.builtin.shell: >
+        {{ home }}/scripts/tdx-overhead.sh {{ home }}/target/release/vtob /tmp/overhead
+        {{ hostvars['bench-peer'].internal_ip }} > /tmp/overhead.log 2>&1; cat /tmp/overhead.log
+      async: 3600
+      poll: 30
+      register: ran
+      when: inventory_hostname != 'bench-peer'
+      changed_when: true
+
+    - name: Pack results
+      ansible.builtin.archive:
+        path: /tmp/overhead
+        dest: /tmp/overhead.tar.gz
+        mode: "0644"
+      when: inventory_hostname != 'bench-peer'
+
+    - name: Fetch
+      ansible.builtin.fetch:
+        src: /tmp/overhead.tar.gz
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/tdx-overhead/{{ 'tdx' if inventory_hostname == 'bench-tdx' else 'plain' }}.tar.gz"
+        flat: true
+      when: inventory_hostname != 'bench-peer'
+
+- name: Delete the bench VMs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Delete
+      ansible.builtin.shell: >
+        gcloud --project {{ gcp_project }} --quiet compute instances delete
+        bench-tdx bench-plain bench-peer --zone {{ bench_zone }}
+      when: not (keep | default(false) | bool)
+      changed_when: true

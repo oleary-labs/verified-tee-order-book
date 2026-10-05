@@ -251,7 +251,23 @@ fn check_measurement(
 
 /// Verifies evidence against a policy and the report data it must bind.
 pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u64) -> Result<Attested, Refused> {
-    let (mut attested, rd, debug, endorsement) = match e {
+    let (mut attested, rd) = appraise(e, policy, now_secs)?;
+    let endorsement = match e {
+        Evidence::Tdx { endorsement, .. } => &endorsement[..],
+        Evidence::Mock { .. } => &[],
+    };
+    attested.firmware_svn = check_measurement(&attested.measurement, policy, endorsement, now_secs)?;
+    if rd != *report_data {
+        return Err(Refused::ReportData);
+    }
+    Ok(attested)
+}
+
+/// Everything [`verify`] checks except the measurements and the report
+/// data: the quote, collateral and TCB rules, and DEBUG. Returns what was
+/// attested and the report data, for operators approving a new image.
+pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Attested, [u8; 64]), Refused> {
+    let (attested, rd, debug) = match e {
         Evidence::Mock { body, sig } => {
             let key = policy.mock_attestor.ok_or(Refused::MockNotAllowed)?;
             if !crypto::sig::verify(&key, &mock_message(body), sig) {
@@ -266,14 +282,9 @@ pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u
                 firmware_svn: None,
                 mock: true,
             };
-            (a, body.report_data, body.debug, &[][..])
+            (a, body.report_data, body.debug)
         }
-        Evidence::Tdx {
-            quote,
-            collateral,
-            endorsement,
-            ..
-        } => {
+        Evidence::Tdx { quote, collateral, .. } => {
             let collateral: QuoteCollateralV3 =
                 serde_json::from_slice(collateral).map_err(|e| Refused::Malformed(format!("collateral: {e}")))?;
             // DEBUG TDs are let through here and refused by policy below,
@@ -303,7 +314,7 @@ pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u
                 mock: false,
             };
             // TDATTRIBUTES bit 0 is DEBUG.
-            (a, td.report_data, td.td_attributes[0] & 1 == 1, &endorsement[..])
+            (a, td.report_data, td.td_attributes[0] & 1 == 1)
         }
     };
     if debug && !policy.allow_debug {
@@ -329,11 +340,7 @@ pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u
             });
         }
     }
-    attested.firmware_svn = check_measurement(&attested.measurement, policy, endorsement, now_secs)?;
-    if rd != *report_data {
-        return Err(Refused::ReportData);
-    }
-    Ok(attested)
+    Ok((attested, rd))
 }
 
 /// The registers evidence claims, without verifying anything: for logs and

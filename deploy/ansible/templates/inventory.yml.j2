@@ -10,10 +10,16 @@ all:
 {% set inst = instances | selectattr('name', 'equalto', vm.name) | first | default({}) %}
         {{ vm.name }}:
           zone: {{ vm.zone }}
-          internal_ip: {{ inst.networkInterfaces[0].networkIP if inst else 'unknown' }}
+          internal_ip: {{ vm.ip if vm.ip is defined else (inst.networkInterfaces[0].networkIP if inst else 'unknown') }}
           vtob_roles: {{ vm.roles | to_json }}
           tdx: {{ vm.tdx | default(false) | lower }}
           ansible_ssh_common_args: >-
             -o ProxyCommand="gcloud compute start-iap-tunnel {{ vm.name }} 22 --listen-on-stdin --project {{ gcp_project }} --zone {{ vm.zone }} --verbosity=warning"
             -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+{% endfor %}
+    # TD VMs run the locked image: no SSH. Plays that log in skip them.
+    tds:
+      hosts:
+{% for vm in vms if vm.tdx | default(false) %}
+        {{ vm.name }}:
 {% endfor %}

@@ -1,8 +1,19 @@
-{# Every TD VM's MRTD and RTMR0-2 as read after its reboot, with RTMR3
-   after one extension with the deployed binary. #}
-{% set ms = [] %}
-{% for h in groups['vtob'] if hostvars[h].tdx | bool %}
-{% set r = hostvars[h].regs.stdout_lines %}
-{% set _ = ms.append({'mrtd': r[0], 'rtmr': [r[1], r[2], r[3], expected_rtmr3]}) %}
-{% endfor %}
-{{ {'measurements': ms | unique | list, 'tcb_statuses': tcb_statuses, 'allow_debug': false, 'mock_attestor': none} | to_nice_json }}
+{# The attestation policy: Google-endorsed firmware, RTMR0 values and images
+   approved after checking TDs' event logs (approved.json, written by
+   `vtob-devnet approve`), and the TCB rules in group_vars. #}
+{% set approved = lookup('file', playbook_dir ~ '/../approved.json') | from_json %}
+{{ {
+  'measurements': [],
+  'firmware': {
+    'google_endorsed': true,
+    'mrtds': [],
+    'rtmr0': approved.firmware_rtmr0 | map(attribute='rtmr0') | list,
+  },
+  'images': approved.images | map('dict2items') | map('selectattr', 'key', 'in', ['name', 'rtmr1', 'rtmr2', 'rtmr3']) | map('items2dict') | list,
+  'tcb_statuses': tcb_statuses,
+  'advisories': tcb_advisories,
+  'min_tcb_evaluation': min_tcb_evaluation,
+  'out_of_date': tcb_out_of_date,
+  'allow_debug': false,
+  'mock_attestor': none,
+} | to_nice_json }}

@@ -103,6 +103,18 @@ enum Cmd {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Check TDs' evidence (as the KMS kept it) against an image's expected
+    /// measurements and the policy's TCB rules, and record the RTMR0 values
+    /// and image registers they establish in approved.json.
+    Approve {
+        evidence: Vec<PathBuf>,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        approved: PathBuf,
+    },
     /// Run only the gateway, bots and UI, against nodes started elsewhere.
     Gateway {
         #[command(flatten)]
@@ -129,6 +141,12 @@ fn main() -> ExitCode {
             bots,
             duration,
         } => common.devnet().and_then(|d| up(d, fresh, bots, duration)),
+        Cmd::Approve {
+            evidence,
+            image,
+            policy,
+            approved,
+        } => approve(&evidence, &image, &policy, &approved),
         Cmd::Evidence { file, uki } => evidence(&file, uki.as_deref()),
         Cmd::ImageMeasure { uki, gpt, name, out } => image_measure(&uki, gpt.as_deref(), &name, out.as_deref()),
         Cmd::Gateway { common, bots, ui } => common.devnet().and_then(|d| gateway(d, bots, ui)),
@@ -208,6 +226,58 @@ fn evidence(file: &std::path::Path, uki: Option<&std::path::Path>) -> std::io::R
     }
     if let Some(d) = uki_digest {
         println!("UKI authenticode {}", attest::hex(&d));
+    }
+    Ok(())
+}
+
+fn approve(
+    evidence: &[PathBuf],
+    image: &std::path::Path,
+    policy: &std::path::Path,
+    approved: &std::path::Path,
+) -> std::io::Result<()> {
+    let facts = devnet::approve::ImageFacts::load(image)?;
+    let policy = attest::Policy::load(policy)?;
+    let now = devnet::kms_role::now_secs();
+    let days = (now / 86_400) as i64;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let (y, m, d) = {
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        (yoe + era * 400 + i64::from(m <= 2), m, d)
+    };
+    let date = format!("{y:04}-{m:02}-{d:02}");
+    let mut failed = 0;
+    for f in evidence {
+        let who = f
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .trim_start_matches("evidence-")
+            .to_string();
+        let e: attest::Evidence = borsh::from_slice(&std::fs::read(f)?)?;
+        match devnet::approve::check(&e, &policy, &facts, now) {
+            Ok(a) => {
+                for line in &a.report {
+                    println!("{who}: {line}");
+                }
+                let changed = devnet::approve::record(approved, &facts, &a, &who, &date)?;
+                println!("{who}: approved{}", if changed { " (new)" } else { " (already)" });
+            }
+            Err(e) => {
+                println!("{who}: NOT approved: {e}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(std::io::Error::other(format!("{failed} TD(s) not approved")));
     }
     Ok(())
 }

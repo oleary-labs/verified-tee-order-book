@@ -14,12 +14,27 @@ base_port: 27000
 ui_port: 27050
 bots_rate: 200
 snapshot_every: 150
-# TCB statuses the KMS and clients accept from Intel's collateral.
+# What the KMS and clients accept from Intel's collateral (evaluated on the
+# early track): statuses, reviewed advisories, the oldest TCB evaluation.
 tcb_statuses: [UpToDate, SWHardeningNeeded]
+tcb_advisories: []
+min_tcb_evaluation: 22
+# GCP hadn't applied Intel's August 2026 TCB recovery (evaluation 22) to our
+# hosts by October: they rate OutOfDate, missing microcode fixes for
+# INTEL-SA-01439 (CVE-2026-20898, privileged local escalation, CVSS 8.5) and
+# INTEL-SA-01442 (CVE-2026-20713/20901, CVSS 4.5/4.0); INTEL-DOC-10003 marks a
+# non-security SVN change. Accepted for the testnet until the date below,
+# 90 days after the recovery; see the trust doc.
+tcb_out_of_date:
+  until: 1794182400   # 2026-11-09T00:00:00Z
+  advisories: [INTEL-DOC-10003, INTEL-SA-01439, INTEL-SA-01442]
+  reason: "Testnet: GCP hosts not yet patched to TCB-R 22 (2026-08-11); accepted for 90 days."
 
 vtob_user: vtob
 # Where deploys from develop are built (source=build), and with which toolchain.
 builder: edge-0
+# Where the KMS runs (it keeps TDs' evidence for approve.yml).
+kms_host: edge-0
 rust_toolchain: "1.97.1"
 
 # The locked TD image (deploy/image): built by playbooks/image.yml on two
@@ -27,15 +42,20 @@ rust_toolchain: "1.97.1"
 image_builders: [edge-0, seq-0]
 mkosi_version: v27.1
 image_bucket: oleary-labs-vtob-images
+# TDX overhead runs (bench.yml): temporary VMs, deleted afterwards.
+bench_zone: us-central1-a
+bench_machine: c3-standard-4
 # TD data disks (snapshots, collateral cache), kept across image upgrades.
 td_data_disk_gb: 10
 
 # Every VM, its zone and the roles it runs. TDs need TDX; nothing else does.
+# TD VMs are created by deploy.yml from the locked image (and recreated for
+# a new one), at fixed internal addresses.
 # One notary per zone, so losing a zone loses one notary (3 of 4 still finalize).
 vms:
-  - { name: td-0, zone: us-central1-a, machine: c3-standard-4, tdx: true, roles: [td-0] }
-  - { name: td-1, zone: us-central1-b, machine: c3-standard-4, tdx: true, roles: [td-1] }
-  - { name: td-2, zone: us-central1-c, machine: c3-standard-4, tdx: true, roles: [td-2] }
+  - { name: td-0, zone: us-central1-a, machine: c3-standard-4, tdx: true, ip: 10.10.0.2, roles: [td-0] }
+  - { name: td-1, zone: us-central1-b, machine: c3-standard-4, tdx: true, ip: 10.10.0.3, roles: [td-1] }
+  - { name: td-2, zone: us-central1-c, machine: c3-standard-4, tdx: true, ip: 10.10.0.4, roles: [td-2] }
   - { name: notary-0, zone: us-central1-a, machine: e2-standard-2, roles: [notary-0] }
   - { name: notary-1, zone: us-central1-b, machine: e2-standard-2, roles: [notary-1] }
   - { name: notary-2, zone: us-central1-c, machine: e2-standard-2, roles: [notary-2] }

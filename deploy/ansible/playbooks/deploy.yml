@@ -1,159 +1,66 @@
-# Deploys a commit. The binary comes from one of:
-#   source=build (default): built on the builder VM (edge-0) from a commit
-#     of this checkout, usually develop, which has no CI. The cargo target
-#     directory stays on the builder, so rebuilds are incremental.
-#   source=ci: CI's static build for a main commit.
-# Then: writes the hosts file, reboots the TD VMs (RTMR3 measures the
-# binary once per boot), builds the attestation policy from the TD VMs'
-# measurements and the binary's hash, starts the KMS, distributes its public
-# key, and (re)starts every role under systemd.
+# Deploys a commit. TDs run the locked image built by image.yml for the
+# same commit (vtob-td-<commit>); every other role runs that build's binary
+# under systemd.
 #
-#   ansible-playbook playbooks/deploy.yml                     # HEAD of this checkout, built on edge-0
+#   ansible-playbook playbooks/image.yml                    # first: build the image
+#   ansible-playbook playbooks/deploy.yml                   # HEAD of this checkout
 #   ansible-playbook playbooks/deploy.yml -e commit=<ref>
-#   ansible-playbook playbooks/deploy.yml -e source=ci        # newest CI-built commit on main
-#   ansible-playbook playbooks/deploy.yml -e fresh=true       # wipe state (and KMS keys) first
+#   ansible-playbook playbooks/deploy.yml -e fresh=true      # wipe state, KMS keys and TD data disks
+#
+# Steps: install the binary, hosts file and units on the non-TD VMs; write
+# the attestation policy (policy.json.j2: Google-endorsed firmware, RTMR0
+# values and images from approved.json, TCB rules from group_vars); start
+# the KMS; (re)create each TD VM from the image when its image differs,
+# with its role, the hosts file and the KMS key in metadata; start the
+# rest. A TD whose measurements aren't approved yet keeps asking the KMS;
+# approve.yml checks its evidence and approves it.
 - name: Resolve the commit
   hosts: localhost
   connection: local
   gather_facts: false
   vars_files: [../group_vars/all.yml]
-  vars:
-    src: "{{ source | default('build') }}"
   tasks:
     - name: Commit to deploy
-      ansible.builtin.shell: |
-        {% if src == 'ci' and commit is not defined %}
-        gh run list --workflow ci --branch main --status success --limit 1 --json headSha --jq '.[0].headSha'
-        {% else %}
-        git rev-parse {{ commit | default('HEAD') }}
-        {% endif %}
+      ansible.builtin.command: git rev-parse {{ commit | default('HEAD') }}
       register: sha
       changed_when: false
-      failed_when: sha.stdout == ''
 
-    - name: Artifacts directory
-      ansible.builtin.file:
-        path: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}"
-        state: directory
-        mode: "0755"
+    - name: The image build's binary must exist
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/vtob-devnet"
+      register: bin
 
-    - name: Download CI's binary (source=ci)
-      ansible.builtin.shell: |
-        d={{ playbook_dir }}/../artifacts/{{ sha.stdout }}
-        [ -x $d/vtob-devnet ] && echo cached && exit 0
-        run=$(gh run list --workflow ci --commit {{ sha.stdout }} --status success --limit 1 --json databaseId --jq '.[0].databaseId')
-        [ -n "$run" ] || { echo "no successful CI run for {{ sha.stdout }}"; exit 1; }
-        gh run download $run -n vtob-devnet-linux-x86_64 -D $d && chmod +x $d/vtob-devnet
-      register: dl
-      changed_when: "'cached' not in dl.stdout"
-      when: src == 'ci'
-
-    - name: Source archive of the commit (source=build)
-      ansible.builtin.command: >
-        git -C {{ playbook_dir }}/../../.. archive --format=tar.gz
-        -o {{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz {{ sha.stdout }}
-      args:
-        creates: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/src.tar.gz"
-      when: src == 'build'
+    - name: Refuse without it
+      ansible.builtin.fail:
+        msg: "No build for {{ sha.stdout[:12] }}: run playbooks/image.yml first."
+      when: not bin.stat.exists
 
     - name: Remember it
       ansible.builtin.set_fact:
         deployed_sha: "{{ sha.stdout }}"
+        artifacts: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}"
         binary: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/vtob-devnet"
-        build_on_builder: "{{ src == 'build' and not (playbook_dir ~ '/../artifacts/' ~ sha.stdout ~ '/vtob-devnet') is file }}"
+        deploy_image: "{{ td_image | default('vtob-td-' ~ sha.stdout[:12]) }}"
 
-- name: Build on the builder (source=build)
-  hosts: "{{ builder }}"
-  become: true
-  gather_facts: false
-  vars_files: [../group_vars/all.yml]
-  vars:
-    sha: "{{ hostvars['localhost'].deployed_sha }}"
-    home: /home/{{ vtob_user }}
-  tasks:
-    - name: Skip if not building
-      ansible.builtin.meta: end_play
-      when: not hostvars['localhost'].build_on_builder | bool
-
-    - name: Wait for SSH through IAP
-      ansible.builtin.wait_for_connection:
-        timeout: 300
-
-    - name: Build tools
-      ansible.builtin.apt:
-        name: [build-essential, cmake, pkg-config, clang]
-        update_cache: true
-        cache_valid_time: 86400
-
-    - name: Rust toolchain
-      become_user: "{{ vtob_user }}"
-      ansible.builtin.shell: |
-        curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain {{ rust_toolchain }}
-      args:
-        creates: "{{ home }}/.cargo/bin/cargo"
-
-    - name: Build directory
-      ansible.builtin.file:
-        path: "{{ home }}/build"
-        state: directory
-        owner: "{{ vtob_user }}"
-        mode: "0755"
-
-    - name: Copy the source archive
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../artifacts/{{ sha }}/src.tar.gz"
-        dest: "{{ home }}/build/src.tar.gz"
-        owner: "{{ vtob_user }}"
+    - name: Hosts file
+      ansible.builtin.template:
+        src: ../templates/hosts.json.j2
+        dest: "{{ artifacts }}/hosts.json"
         mode: "0644"
 
-    - name: Build (incremental, since the target directory is kept between deploys)
-      become_user: "{{ vtob_user }}"
-      ansible.builtin.shell: |
-        set -e
-        rm -rf {{ home }}/build/src && mkdir -p {{ home }}/build/src
-        tar -xzf {{ home }}/build/src.tar.gz -C {{ home }}/build/src
-        cd {{ home }}/build/src
-        CARGO_TARGET_DIR={{ home }}/build/target {{ home }}/.cargo/bin/cargo build --release -p devnet --bin vtob-devnet
-      async: 3600
-      poll: 15
-      changed_when: true
+    - name: Attestation policy
+      ansible.builtin.template:
+        src: ../templates/policy.json.j2
+        dest: "{{ artifacts }}/policy.json"
+        mode: "0644"
 
-    - name: Fetch the binary
-      ansible.builtin.fetch:
-        src: "{{ home }}/build/target/release/vtob-devnet"
-        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/vtob-devnet"
-        flat: true
-
-- name: Hash the binary
-  hosts: localhost
-  connection: local
-  gather_facts: false
-  tasks:
-    - name: The binary's hash, and RTMR3 after measuring it into a fresh register
-      ansible.builtin.command:
-        argv:
-          - python3
-          - -c
-          - |
-            import hashlib, sys
-            h = hashlib.sha384(open(sys.argv[1], 'rb').read()).digest()
-            print(h.hex(), hashlib.sha384(bytes(48) + h).hexdigest())
-          - "{{ binary }}"
-      register: hashes
-      changed_when: false
-
-    - name: Remember them
-      ansible.builtin.set_fact:
-        binary_hash: "{{ hashes.stdout.split()[0] }}"
-        expected_rtmr3: "{{ hashes.stdout.split()[1] }}"
-
-- name: Install
-  hosts: vtob
+- name: Install on the VMs we log in to
+  hosts: vtob:!tds
   become: true
   gather_facts: false
   vars_files: [../group_vars/all.yml]
   vars:
-    binary: "{{ hostvars['localhost'].binary }}"
+    artifacts: "{{ hostvars['localhost'].artifacts }}"
   tasks:
     - name: Wait for SSH through IAP
       ansible.builtin.wait_for_connection:
@@ -179,14 +86,21 @@
 
     - name: Binary
       ansible.builtin.copy:
-        src: "{{ binary }}"
+        src: "{{ artifacts }}/vtob-devnet"
         dest: /opt/vtob/vtob-devnet
         mode: "0755"
 
     - name: Hosts file
-      ansible.builtin.template:
-        src: ../templates/hosts.json.j2
+      ansible.builtin.copy:
+        src: "{{ artifacts }}/hosts.json"
         dest: /opt/vtob/hosts.json
+        mode: "0644"
+
+    - name: Policy (the KMS and the gateway's clients read it)
+      ansible.builtin.copy:
+        src: "{{ artifacts }}/policy.json"
+        dest: /var/lib/vtob/policy.json
+        owner: "{{ vtob_user }}"
         mode: "0644"
 
     - name: Role units
@@ -204,63 +118,12 @@
         mode: "0644"
       when: "'gateway' in vtob_roles"
 
-    - name: Enable units, except TDs (they must not start, and extend RTMR3, before their measurements are read)
+    - name: Enable units
       ansible.builtin.systemd_service:
         name: vtob-{{ item }}
-        enabled: "{{ not item.startswith('td-') }}"
+        enabled: true
         daemon_reload: true
       loop: "{{ vtob_roles }}"
-
-- name: Reboot TD VMs and read their measurements
-  hosts: vtob
-  become: true
-  gather_facts: false
-  tasks:
-    - name: Reboot (RTMR3 is extended once per boot; a new binary needs a fresh register)
-      ansible.builtin.reboot:
-        reboot_timeout: 600
-      when: tdx | bool
-
-    - name: Read MRTD and RTMR0-2
-      ansible.builtin.shell: |
-        M=/sys/class/misc/tdx_guest/measurements
-        for r in mrtd rtmr0 rtmr1 rtmr2 rtmr3; do xxd -p -c 48 $M/$r:sha384; done
-      register: regs
-      changed_when: false
-      when: tdx | bool
-
-    - name: Check RTMR3 is fresh
-      ansible.builtin.assert:
-        that: regs.stdout_lines[4] == '0' * 96
-        fail_msg: "RTMR3 isn't zero after reboot; something extended it first"
-      when: tdx | bool
-
-- name: Write the attestation policy
-  hosts: localhost
-  connection: local
-  gather_facts: false
-  vars_files: [../group_vars/all.yml]
-  tasks:
-    - name: Policy from each TD VM's boot measurements and the binary's RTMR3
-      ansible.builtin.template:
-        src: ../templates/policy.json.j2
-        dest: "{{ playbook_dir }}/../artifacts/{{ deployed_sha }}/policy.json"
-        mode: "0644"
-
-- name: Start the KMS and distribute its public key
-  hosts: vtob
-  become: true
-  gather_facts: false
-  vars_files: [../group_vars/all.yml]
-  vars:
-    artifacts: "{{ playbook_dir }}/../artifacts/{{ hostvars['localhost'].deployed_sha }}"
-  tasks:
-    - name: Policy (the KMS and clients read it)
-      ansible.builtin.copy:
-        src: "{{ artifacts }}/policy.json"
-        dest: /var/lib/vtob/policy.json
-        owner: "{{ vtob_user }}"
-        mode: "0644"
 
     - name: Start the KMS
       ansible.builtin.systemd_service:
@@ -289,17 +152,74 @@
         mode: "0644"
       when: "'kms' not in vtob_roles"
 
+- name: TD VMs from the locked image
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  vars:
+    gc: "gcloud --project {{ gcp_project }} --quiet"
+    fresh_deploy: "{{ fresh | default(false) | bool }}"
+  tasks:
+    - name: Recreate each TD VM whose image differs (in parallel)
+      ansible.builtin.shell: |
+        set -e
+        z="--zone {{ item.zone }}"
+        current=$({{ gc }} compute instances describe {{ item.name }} $z --format 'value(disks[0].source)' 2>/dev/null || true)
+        if [ -n "$current" ]; then
+          src=$({{ gc }} compute disks describe "$current" --format 'value(sourceImage.basename())' 2>/dev/null || true)
+          if [ "$src" = "{{ deploy_image }}" ] && [ "{{ fresh_deploy }}" != "True" ]; then
+            # Same image: new metadata, then a reset so the TD rereads it.
+            {{ gc }} compute instances add-metadata {{ item.name }} $z \
+              --metadata vtob-role={{ item.roles[0] }},vtob-base-port={{ base_port }},vtob-snapshot-every={{ snapshot_every }} \
+              --metadata-from-file vtob-hosts={{ artifacts }}/hosts.json,vtob-kms-public={{ artifacts }}/kms-public.json
+            {{ gc }} compute instances reset {{ item.name }} $z
+            echo reset; exit 0
+          fi
+          {{ gc }} compute instances delete {{ item.name }} $z --keep-disks data
+        fi
+        if [ "{{ fresh_deploy }}" = "True" ]; then
+          {{ gc }} compute disks delete {{ item.name }}-data $z 2>/dev/null || true
+        fi
+        {{ gc }} compute disks describe {{ item.name }}-data $z >/dev/null 2>&1 ||
+          {{ gc }} compute disks create {{ item.name }}-data $z --size {{ td_data_disk_gb }}GB --type pd-balanced \
+            --labels app=vtob,vm={{ item.name }}
+        {{ gc }} compute instances create {{ item.name }} $z --machine-type {{ item.machine }} \
+          --confidential-compute-type TDX --maintenance-policy TERMINATE \
+          --image {{ deploy_image }} --image-project {{ gcp_project }} --boot-disk-type pd-balanced \
+          --disk name={{ item.name }}-data,device-name=vtob-data,mode=rw,boot=no,auto-delete=no \
+          --network-interface subnet={{ subnet }},no-address,private-network-ip={{ item.ip }},nic-type=GVNIC \
+          --tags vtob --labels app=vtob,vm={{ item.name }},image={{ deploy_image }} \
+          --metadata vtob-role={{ item.roles[0] }},vtob-base-port={{ base_port }},vtob-snapshot-every={{ snapshot_every }} \
+          --metadata-from-file vtob-hosts={{ artifacts }}/hosts.json,vtob-kms-public={{ artifacts }}/kms-public.json
+        echo created
+      loop: "{{ vms | selectattr('tdx', 'defined') | selectattr('tdx') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      async: 900
+      poll: 0
+      register: jobs
+      changed_when: false
+
+    - name: Wait for them
+      ansible.builtin.async_status: { jid: "{{ item.ansible_job_id }}" }
+      loop: "{{ jobs.results }}"
+      loop_control: { label: "{{ item.item.name }}" }
+      register: done
+      until: done.finished
+      retries: 180
+      delay: 5
+      changed_when: true
+
 - name: Start everything else
-  hosts: vtob
+  hosts: vtob:!tds
   become: true
   gather_facts: false
   vars_files: [../group_vars/all.yml]
   tasks:
-    - name: Start (and enable the TDs now)
+    - name: Start
       ansible.builtin.systemd_service:
         name: vtob-{{ item }}
         state: restarted
-        enabled: true
       loop: "{{ vtob_roles | reject('equalto', 'kms') | list }}"
 
     - name: Deployed

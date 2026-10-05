@@ -1,0 +1,79 @@
+# Approves TDs the KMS refused because their firmware configuration
+# (RTMR0) or image (RTMR1-3) isn't in the policy yet. Fetches the evidence
+# the KMS kept for each TD, checks it with `vtob-devnet approve` (quote and
+# TCB rules, Google's firmware endorsement, event log replay, every RTMR1-2
+# event explained by the image built for this commit, RTMR0 firmware
+# configuration only), records what passes in approved.json (commit it:
+# it's the record of what was approved), and pushes the new policy.
+#
+#   ansible-playbook playbooks/approve.yml                  # the deployed commit (HEAD)
+#   ansible-playbook playbooks/approve.yml -e commit=<ref>
+- name: Fetch the TDs' evidence
+  hosts: "{{ kms_host }}"
+  become: true
+  gather_facts: false
+  vars_files: [../group_vars/all.yml]
+  tasks:
+    - name: Commit
+      ansible.builtin.command: git rev-parse {{ commit | default('HEAD') }}
+      delegate_to: localhost
+      become: false
+      register: sha
+      changed_when: false
+      run_once: true
+
+    - name: Find the evidence files
+      ansible.builtin.find:
+        paths: /var/lib/vtob/kms
+        patterns: "evidence-td-*.bin"
+      register: found
+
+    - name: Fetch them
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/evidence/"
+        flat: true
+      loop: "{{ found.files }}"
+      loop_control: { label: "{{ item.path | basename }}" }
+
+    - name: Check and record
+      ansible.builtin.command:
+        chdir: "{{ playbook_dir }}/../../.."
+        argv: "{{ ['cargo', 'run', '-q', '--release', '-p', 'devnet', '--bin', 'vtob-devnet', '--', 'approve',
+                  '--image', dir ~ '/image.json', '--policy', dir ~ '/policy.json',
+                  '--approved', playbook_dir ~ '/../approved.json']
+                 + (found.files | map(attribute='path') | map('basename') | map('regex_replace', '^', dir ~ '/evidence/') | list) }}"
+      vars:
+        dir: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}"
+      delegate_to: localhost
+      become: false
+      register: checked
+      failed_when: false
+      changed_when: "'(new)' in checked.stdout"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ checked.stdout_lines + checked.stderr_lines }}"
+
+    - name: Policy from approved.json
+      ansible.builtin.template:
+        src: ../templates/policy.json.j2
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/policy.json"
+        mode: "0644"
+      delegate_to: localhost
+      become: false
+
+    - name: Install it
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../artifacts/{{ sha.stdout }}/policy.json"
+        dest: /var/lib/vtob/policy.json
+        owner: "{{ vtob_user }}"
+        mode: "0644"
+      register: installed
+
+    - name: Restart the KMS and the gateway (TDs retry every 10 s)
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+      loop: [vtob-kms, vtob-gateway]
+      when: installed.changed
