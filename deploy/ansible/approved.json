@@ -1,4 +1,21 @@
 {
-  "firmware_rtmr0": [],
-  "images": []
+  "firmware_rtmr0": [
+    {
+      "rtmr0": "f7e03f37fe7f95934ad12a4b342d411aeede5f87bc859aff3833dbc914b95be00a0bb0176319a0743df70d44b96ba5ae",
+      "note": "MRTD f21e6b48743f… (Google svn 2): 3×0x0000000a, 1×0x8000000a, 1×0x8000000b, 4×EV_EFI_VARIABLE_BOOT, 5×EV_EFI_VARIABLE_DRIVER_CONFIG, 1×EV_SEPARATOR (first seen on td-2, 2026-10-05)"
+    },
+    {
+      "rtmr0": "7ccc8383a31967901f199d4e5bf0ead438492e6ce5f586253580ef024f08af0698e66492c5008856a7bed7078ea9b1ef",
+      "note": "MRTD c1ee9c16e3af… (Google svn 2): 3×0x0000000a, 1×0x8000000a, 1×0x8000000b, 4×EV_EFI_VARIABLE_BOOT, 5×EV_EFI_VARIABLE_DRIVER_CONFIG, 1×EV_SEPARATOR (first seen on td-1, 2026-10-05)"
+    }
+  ],
+  "images": [
+    {
+      "name": "vtob-td-fe67b457df2f",
+      "rtmr1": "e23b57ff1e34874cd18b1aaa5331bd6233831a31c898d5a33907240e5408767354d32776d8dcf31e2d715ca1e8fbb27c",
+      "rtmr2": "bffa430569447c0665cf52da0b72871cbd53e46182545d05a06191133a1ccdf0e484c2be92d276688654fee967611340",
+      "rtmr3": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "note": "UKI 640839f0d3db…, checked against td-2's event log, 2026-10-05"
+    }
+  ]
 }

@@ -6,7 +6,11 @@ set -e
 # configuration extensions.
 for u in getty@.service serial-getty@.service console-getty.service autovt@.service \
          debug-shell.service emergency.service rescue.service \
-         systemd-sysext.service systemd-sysext.socket systemd-confext.service systemd-confext.socket; do
+         systemd-sysext.service systemd-sysext.socket systemd-confext.service systemd-confext.socket \
+         systemd-pcrlock-firmware-code.service systemd-pcrlock-firmware-config.service \
+         systemd-pcrlock-machine-id.service systemd-pcrlock-make-policy.service \
+         systemd-pcrlock-secureboot-policy.service systemd-pcrlock-secureboot-authority.service \
+         systemd-pcrlock-file-system.service; do
     systemctl --root="$BUILDROOT" mask "$u"
 done
 systemctl --root="$BUILDROOT" enable systemd-networkd.service systemd-resolved.service \

@@ -38,7 +38,9 @@ struct Td {
     checker: Checker,
     blocks: BTreeMap<Height, FinalizedBlock>,
     batches: BTreeMap<Hash32, Batch>,
-    requested: BTreeMap<Hash32, Instant>,
+    /// Batches asked for: when, and how many times. Each retry asks the
+    /// next notary, so one that is down (or never answers) can't stall us.
+    requested: BTreeMap<Hash32, (Instant, u64)>,
     latest_seen: Height,
     last_progress: Instant,
     last_agreement: Option<Hash32>,
@@ -89,11 +91,14 @@ impl Td {
             if !missing.is_empty() {
                 let now = Instant::now();
                 for (k, id) in missing.into_iter().enumerate() {
-                    if self.requested.get(&id).is_none_or(|t| now >= *t + RETRY) {
-                        self.requested.insert(id, now);
-                        let to = self.notary_for(k as u64 + h);
-                        self.net.send(to, &Msg::FetchBatch(id));
-                    }
+                    let tries = match self.requested.get(&id) {
+                        Some((t, _)) if now < *t + RETRY => continue,
+                        Some((_, n)) => n + 1,
+                        None => 0,
+                    };
+                    self.requested.insert(id, (now, tries));
+                    let to = self.notary_for(k as u64 + h + tries);
+                    self.net.send(to, &Msg::FetchBatch(id));
                 }
                 return;
             }

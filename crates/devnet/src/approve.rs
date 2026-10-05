@@ -21,11 +21,11 @@
 //! If everything passes, the RTMR0 value and the image's RTMR1–3 go into
 //! `approved.json`, from which the deploy writes the policy.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
 use attest::eventlog::{self, Event};
+use sha2::{Digest, Sha384};
 
 fn err(s: impl Into<String>) -> io::Error {
     io::Error::other(s.into())
@@ -154,16 +154,42 @@ pub fn check(
     }
     report.push("RTMR1: firmware actions, the image's GPT, and the UKI".into());
 
-    // RTMR2: every measurement is one of the UKI's sections.
-    let known: BTreeSet<[u8; 48]> = image.sections.iter().map(|(_, d)| *d).collect();
+    // RTMR2: systemd-stub measures each UKI section it uses as two events:
+    // the section's name (SHA-384 of the name and a NUL), then its content.
+    // Every pair must name one of our UKI's sections and carry exactly its
+    // digest; anything else (a command line from the firmware, credentials
+    // or extensions from the ESP) is unexplained.
+    let rtmr2: Vec<&Event> = of(2).collect();
     let mut sections = Vec::new();
-    for ev in of(2) {
-        if !known.contains(&ev.digest) {
-            return Err(err(format!("unexplained in RTMR2: {}", unexplained(ev))));
+    for pair in rtmr2.chunks(2) {
+        let [name_ev, content] = pair else {
+            return Err(err(format!("unpaired in RTMR2: {}", unexplained(pair[0]))));
+        };
+        // The event's description is UTF-16 (systemd-stub's char16_t).
+        let units: Vec<u16> = name_ev
+            .data
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let name = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
+        let mut named = name.clone().into_bytes();
+        named.push(0);
+        let expected = image.sections.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+        let ok = name_ev.kind == eventlog::EV_IPL
+            && content.kind == eventlog::EV_IPL
+            && name_ev.digest == <[u8; 48]>::from(Sha384::digest(&named))
+            && Some(content.digest) == expected;
+        if !ok {
+            return Err(err(format!(
+                "unexplained in RTMR2: {} / {}",
+                unexplained(name_ev),
+                unexplained(content)
+            )));
         }
-        if let Some((n, _)) = image.sections.iter().find(|(_, d)| *d == ev.digest) {
-            sections.push(n.clone());
-        }
+        sections.push(name);
+    }
+    if !sections.iter().any(|s| s == ".linux") || !sections.iter().any(|s| s == ".cmdline") {
+        return Err(err("RTMR2 doesn't measure the UKI's kernel and command line"));
     }
     report.push(format!("RTMR2: UKI sections {}", sections.join(" ")));
 
