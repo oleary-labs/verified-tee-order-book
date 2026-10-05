@@ -140,6 +140,8 @@
         {{ hostvars['bench-peer'].internal_ip }} > /tmp/overhead.log 2>&1; cat /tmp/overhead.log
       async: 3600
       poll: 30
+      # One at a time: they share the network peer.
+      throttle: 1
       register: ran
       when: inventory_hostname != 'bench-peer'
       changed_when: true
