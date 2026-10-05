@@ -97,8 +97,17 @@
         name: [build-essential, cmake, pkg-config, clang, iperf3, bc]
         update_cache: true
 
-    - name: Network peer
-      ansible.builtin.shell: nohup iperf3 -s -D
+    - name: Script on the peer
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../../scripts/tdx-overhead.sh"
+        dest: /opt/tdx-overhead.sh
+        mode: "0755"
+      when: inventory_hostname == 'bench-peer'
+
+    - name: Network peer (iperf3 and a TCP echo server, on ports the firewall admits)
+      ansible.builtin.shell: |
+        iperf3 -s -p 27055 -D
+        setsid -f /opt/tdx-overhead.sh --echo < /dev/null > /dev/null 2>&1
       when: inventory_hostname == 'bench-peer'
       changed_when: true
 
@@ -125,9 +134,9 @@
       when: inventory_hostname != 'bench-peer'
       changed_when: true
 
-    - name: Measure (an hour at most)
+    - name: Measure (an hour at most; -e only=network for just the network tests)
       ansible.builtin.shell: >
-        {{ home }}/scripts/tdx-overhead.sh {{ home }}/target/release/vtob /tmp/overhead
+        ONLY={{ only | default('') }} {{ home }}/scripts/tdx-overhead.sh {{ home }}/target/release/vtob /tmp/overhead
         {{ hostvars['bench-peer'].internal_ip }} > /tmp/overhead.log 2>&1; cat /tmp/overhead.log
       async: 3600
       poll: 30
@@ -145,7 +154,7 @@
     - name: Fetch
       ansible.builtin.fetch:
         src: /tmp/overhead.tar.gz
-        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/tdx-overhead/{{ 'tdx' if inventory_hostname == 'bench-tdx' else 'plain' }}.tar.gz"
+        dest: "{{ playbook_dir }}/../artifacts/{{ sha }}/tdx-overhead/{{ 'tdx' if inventory_hostname == 'bench-tdx' else 'plain' }}{{ '-' ~ only if only is defined else '' }}.tar.gz"
         flat: true
       when: inventory_hostname != 'bench-peer'
 
