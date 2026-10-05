@@ -168,6 +168,9 @@ pub enum Refused {
     MockNotAllowed,
     BadMockSignature,
     Debug,
+    /// TD attributes outside what we accept: a migratable TD, or one
+    /// without `SEPT_VE_DISABLE`.
+    Attributes(String),
     TcbStatus(String),
     /// An advisory outside the reviewed list.
     Advisory(String),
@@ -263,11 +266,40 @@ pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u
     Ok(attested)
 }
 
+/// TD attributes (TDATTRIBUTES in the TD report; bit numbers as in Linux's
+/// `arch/x86/include/asm/shared/tdx.h`).
+pub mod td_attr {
+    /// The host can read and write the TD's memory and registers.
+    pub const DEBUG: u64 = 1 << 0;
+    /// The TDX module doesn't let the host inject #VE on pending pages;
+    /// Linux refuses to run as a TDX guest without it.
+    pub const SEPT_VE_DISABLE: u64 = 1 << 28;
+    /// The TD can be live-migrated. A migration-time race let a host turn a
+    /// migratable TD into a debug TD (CVE-2025-30513, INTEL-SA-01397), and a
+    /// migrated TD runs on a platform its quote never described.
+    pub const MIGRATABLE: u64 = 1 << 29;
+}
+
+/// Checks TD attributes against the policy: DEBUG only if the policy
+/// allows it; never migratable; `SEPT_VE_DISABLE` required.
+pub fn check_attributes(attrs: u64, policy: &Policy) -> Result<(), Refused> {
+    if attrs & td_attr::DEBUG != 0 && !policy.allow_debug {
+        return Err(Refused::Debug);
+    }
+    if attrs & td_attr::MIGRATABLE != 0 {
+        return Err(Refused::Attributes("MIGRATABLE".into()));
+    }
+    if attrs & td_attr::SEPT_VE_DISABLE == 0 {
+        return Err(Refused::Attributes("SEPT_VE_DISABLE not set".into()));
+    }
+    Ok(())
+}
+
 /// Everything [`verify`] checks except the measurements and the report
-/// data: the quote, collateral and TCB rules, and DEBUG. Returns what was
+/// data: the quote, collateral and TCB rules, and TD attributes. Returns what was
 /// attested and the report data, for operators approving a new image.
 pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Attested, [u8; 64]), Refused> {
-    let (attested, rd, debug) = match e {
+    let (attested, rd, attrs) = match e {
         Evidence::Mock { body, sig } => {
             let key = policy.mock_attestor.ok_or(Refused::MockNotAllowed)?;
             if !crypto::sig::verify(&key, &mock_message(body), sig) {
@@ -282,13 +314,15 @@ pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Atteste
                 firmware_svn: None,
                 mock: true,
             };
-            (a, body.report_data, body.debug)
+            // A mock TD is a well-formed one, apart from DEBUG if it says so.
+            let attrs = td_attr::SEPT_VE_DISABLE | if body.debug { td_attr::DEBUG } else { 0 };
+            (a, body.report_data, attrs)
         }
         Evidence::Tdx { quote, collateral, .. } => {
             let collateral: QuoteCollateralV3 =
                 serde_json::from_slice(collateral).map_err(|e| Refused::Malformed(format!("collateral: {e}")))?;
-            // DEBUG TDs are let through here and refused by policy below,
-            // so the refusal names the reason. Policy is ours: dcap-qvl
+            // DEBUG TDs are let through here and refused by
+            // `check_attributes` below, so the refusal names the reason. Policy is ours: dcap-qvl
             // only verifies and reports (its own `is_valid` accepts every
             // status but Revoked).
             let c = dcap_qvl::verify::QuoteVerifier::new_prod()
@@ -313,13 +347,10 @@ pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Atteste
                 firmware_svn: None,
                 mock: false,
             };
-            // TDATTRIBUTES bit 0 is DEBUG.
-            (a, td.report_data, td.td_attributes[0] & 1 == 1)
+            (a, td.report_data, u64::from_le_bytes(td.td_attributes))
         }
     };
-    if debug && !policy.allow_debug {
-        return Err(Refused::Debug);
-    }
+    check_attributes(attrs, policy)?;
     if !attested.mock {
         let grace = policy
             .out_of_date

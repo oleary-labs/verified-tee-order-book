@@ -106,7 +106,7 @@ A verifier accepts a quote when all of these hold:
 1. The quote's signature chains to Intel's root, and nothing on the chain is revoked (Intel CRLs).
 2. The platform's TCB level, the TDX module's version and the quoting enclave's identity map to an accepted status under current collateral.
 3. The firmware is approved (MRTD endorsed by Google, RTMR0 approved), and so is the image (RTMR1–3).
-4. The DEBUG attribute is off.
+4. The TD attributes are acceptable: DEBUG off, not migratable, `SEPT_VE_DISABLE` set.
 5. REPORTDATA equals the binding the verifier expects (below).
 
 Items 1 and 2 are Intel's; 3 to 5 are ours. Our verifier is [dcap-qvl](https://docs.rs/crate/dcap-qvl/latest) plus `attest::verify` (`crates/attest/src/lib.rs`).
@@ -175,7 +175,7 @@ The policy (`deploy/ansible/templates/policy.json.j2`) holds:
 - firmware: any Google-endorsed MRTD, and the approved RTMR0 values;
 - the approved images (RTMR1–3);
 - the TCB rules: statuses, reviewed advisories, the minimum TCB evaluation, and the dated OutOfDate exception;
-- `allow_debug: false`, and no mock attestor.
+- `allow_debug: false` (migratable TDs, and TDs without `SEPT_VE_DISABLE`, are refused regardless), and no mock attestor.
 
 RTMR0 values and images enter it only through `vtob-devnet approve` (`deploy/ansible/playbooks/approve.yml`). That tool fetches the evidence the KMS kept for each TD and checks it:
 
@@ -187,7 +187,7 @@ RTMR0 values and images enter it only through `vtob-devnet approve` (`deploy/ans
 
 What passes is recorded, with a note, in `deploy/ansible/approved.json`, which is committed as the record of what was approved and why. A first deploy of a new image therefore has the KMS refusing the TDs ("Image") until the operator runs the approval.
 
-**TD attributes, checked on real GCP quotes** (the test fixture, and all three TDs on the locked image): only bit 28 is set (`SEPT_VE_DISABLE`). DEBUG is off and the TD is not migratable. That matters, because the most severe finding of the 2025 Google–Intel review, CVE-2025-30513, lets a host flip a *migratable* TD into debug mode [S4]. The policy refuses DEBUG, but it doesn't yet refuse the migratable attribute itself; it should (see Status and roadmap).
+**TD attributes, checked on real GCP quotes** (the test fixture, and all three TDs on the locked image): only bit 28 is set (`SEPT_VE_DISABLE`). DEBUG is off and the TD is not migratable. That matters, because the most severe finding of the 2025 Google–Intel review, CVE-2025-30513, lets a host flip a *migratable* TD into debug mode [S4]. The policy now enforces all three: DEBUG is refused unless a (local-only) policy allows it, a migratable TD is always refused, and `SEPT_VE_DISABLE` is required (`attest::check_attributes`).
 
 The TDX module reports major version 1, SVN 15 on every host, and Intel rates that module UpToDate on both collateral tracks. The OutOfDate rating of two hosts (below) comes from their CPU microcode level, not the TDX module.
 
@@ -333,7 +333,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 | Guest image | Done: reproducible UKI, dm-verity root, no way in; approved from the event log | Publish measurements per release; pin the KMS identity | Chunk 9 |
 | Firmware trust | Done: Google launch endorsements | — | Chunk 9 |
 | RTMR0 | Approved per value after an event-log check | Check each event (Secure Boot state, boot entries) | New |
-| TD attributes | DEBUG refused; on GCP, TDs are not migratable and have `SEPT_VE_DISABLE`, but only DEBUG is enforced | Refuse migratable TDs, and require `SEPT_VE_DISABLE` | New |
+| TD attributes | Done: DEBUG and migratable TDs refused, `SEPT_VE_DISABLE` required | — | Chunk 9 |
 | TCB policy | Done: early track, minimum evaluation, reviewed advisories, dated exception, a day's cache | PCCS or KMS-supplied collateral; recovery playbook | Chunk 9 |
 | Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
 | KMS | One process on an ordinary VM | KMS in a TD; then threshold release by an attestor quorum | Signet integration |

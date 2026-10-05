@@ -349,3 +349,34 @@ fn tcb_evaluation_and_advisories() {
         Err(Refused::Advisory("INTEL-DOC-10003".into()))
     );
 }
+
+#[test]
+fn td_attributes() {
+    use attest::{check_attributes, td_attr};
+    // The fixture quote (and every GCP TD seen so far): SEPT_VE_DISABLE only.
+    let quote = include_bytes!("fixtures/gcp-td-quote.bin");
+    let attrs = u64::from_le_bytes(quote[48 + 120..48 + 128].try_into().unwrap());
+    assert_eq!(attrs, td_attr::SEPT_VE_DISABLE);
+    let p = policy();
+    assert_eq!(check_attributes(attrs, &p), Ok(()));
+    assert!(verify(&evidence(), &p, &RD, now()).is_ok());
+    // A migratable TD is refused, whatever else it has.
+    assert_eq!(
+        check_attributes(attrs | td_attr::MIGRATABLE, &p),
+        Err(Refused::Attributes("MIGRATABLE".into()))
+    );
+    // So is one the host can inject #VE into.
+    assert_eq!(
+        check_attributes(0, &p),
+        Err(Refused::Attributes("SEPT_VE_DISABLE not set".into()))
+    );
+    // DEBUG only if the policy allows it; even then, not migratable.
+    assert_eq!(check_attributes(attrs | td_attr::DEBUG, &p), Err(Refused::Debug));
+    let mut dbg = policy();
+    dbg.allow_debug = true;
+    assert_eq!(check_attributes(attrs | td_attr::DEBUG, &dbg), Ok(()));
+    assert_eq!(
+        check_attributes(attrs | td_attr::DEBUG | td_attr::MIGRATABLE, &dbg),
+        Err(Refused::Attributes("MIGRATABLE".into()))
+    );
+}

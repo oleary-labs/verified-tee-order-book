@@ -13,7 +13,7 @@ Oct 5, 2026. Recorded with the commit that adds this file.
     - approved firmware: an MRTD Google endorses or one listed outright, plus an approved RTMR0;
     - an approved image: RTMR1–3;
     - TCB rules: TCB statuses, reviewed advisories, a minimum TCB evaluation number, and a dated exception for platforms one recovery behind;
-    - no DEBUG;
+    - TD attributes: no DEBUG, not migratable, `SEPT_VE_DISABLE` set (added after the GCP runs; the deployed KMS predates it);
     - the expected report data.
   - Google endorsements are verified in Rust: the RSA-PSS chain to the pinned GCE-cc-tcb-root, and the signed list of MRTDs.
   - Helpers to parse and replay the event log, and to compute Authenticode and GPT-event digests.
@@ -39,7 +39,7 @@ Oct 5, 2026. Recorded with the commit that adds this file.
 | Gate | Result | Evidence |
 | --- | --- | --- |
 | Reproducibility | **Pass** | `image.yml` builds on edge-0 and seq-0, each from scratch (toolchain, tools tree, package downloads). For three commits the two builds were bit-identical: disk, UKI, verity root hash and GPT (table below). The running TDs' event logs show exactly the built UKI's Authenticode digest and GPT in RTMR1, and the UKI's own sections in RTMR2 (below). |
-| Negative policy tests | **Pass** | `crates/attest/tests/policy.rs`, on a real GCP quote, and the KMS unit test. Refused: a modified binary or image (RTMR1–3), firmware neither endorsed nor approved, another zone's endorsement, an unapproved RTMR0, a TCB status outside policy, an unreviewed advisory, collateral older than the minimum evaluation, an OutOfDate platform after its exception's deadline, DEBUG, a REPORTDATA mismatch, mock evidence under a real policy, a tampered quote or collateral, expired collateral, a reused or unknown nonce. Live: the KMS refused the TDs on a new image ("Image") until `approve.yml` approved it. |
+| Negative policy tests | **Pass** | `crates/attest/tests/policy.rs`, on a real GCP quote, and the KMS unit test. Refused: a modified binary or image (RTMR1–3), firmware neither endorsed nor approved, another zone's endorsement, an unapproved RTMR0, a TCB status outside policy, an unreviewed advisory, collateral older than the minimum evaluation, an OutOfDate platform after its exception's deadline, DEBUG, a migratable TD, a TD without `SEPT_VE_DISABLE`, a REPORTDATA mismatch, mock evidence under a real policy, a tampered quote or collateral, expired collateral, a reused or unknown nonce. Live: the KMS refused the TDs on a new image ("Image") until `approve.yml` approved it. |
 | Restart in TDX | **Pass** | Reset td-0's VM under load. It booted, attested, restored its snapshot from the data disk at height 600, caught up and served 11.6 s after the kernel started, with the same commitments (agreement digest) as td-1 and td-2. |
 | Clients | **Pass** | `crates/session/tests` refuse a TD whose quote fails policy. On GCP, the gateway's sessions verify real TDX quotes under the deployed policy, and it rejected feed frames from replicas it hadn't yet attested (46 at start-up, none after). |
 
