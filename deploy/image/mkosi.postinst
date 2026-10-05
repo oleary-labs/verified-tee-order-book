@@ -2,8 +2,11 @@
 # No way in: no getty on any console, no debug shell, root locked. There is
 # no sshd in the image at all.
 set -e
+# Nothing is overlaid onto the measured root either: no system or
+# configuration extensions.
 for u in getty@.service serial-getty@.service console-getty.service autovt@.service \
-         debug-shell.service emergency.service rescue.service; do
+         debug-shell.service emergency.service rescue.service \
+         systemd-sysext.service systemd-sysext.socket systemd-confext.service systemd-confext.socket; do
     systemctl --root="$BUILDROOT" mask "$u"
 done
 systemctl --root="$BUILDROOT" enable systemd-networkd.service systemd-resolved.service \
