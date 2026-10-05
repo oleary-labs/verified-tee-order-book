@@ -6,7 +6,7 @@ set -eu
 cd "$(dirname "$0")"
 bin=$1
 mkosi=${2:-mkosi}
-install -m 0755 "$bin" mkosi.extra/usr/bin/vtob-devnet
+install -D -m 0755 "$bin" mkosi.extra/usr/bin/vtob-devnet
 "$mkosi" -f build
 cd mkosi.output
 # GCE wants a raw disk named disk.raw in a tarball, a whole number of GiB

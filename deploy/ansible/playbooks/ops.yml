@@ -6,7 +6,7 @@
 #   ansible-playbook playbooks/ops.yml -e action=start [-e role=...]
 #   ansible-playbook playbooks/ops.yml -e action=logs  -e role=notary-2
 - name: Operate vtob roles
-  hosts: vtob
+  hosts: vtob:!tds
   become: true
   gather_facts: false
   vars_files: [../group_vars/all.yml]
