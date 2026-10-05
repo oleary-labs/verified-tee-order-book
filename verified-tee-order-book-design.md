@@ -813,7 +813,7 @@ Measured on loopback: 0.3 ms to connect, attest and authenticate; 15–60 µs pe
 
 ## Attestation and key management
 
-A TD proves what it is running before it gets any secret. At boot it generates its output, TLS and one-time wrapping keys and quotes with REPORTDATA binding them to a KMS nonce. The KMS verifies the quote (dcap-qvl, Intel collateral, MRTD and RTMR0–3, DEBUG off, TCB status), seals the epoch, snapshot and blinding keys to the wrapping key, and signs a registration of the output key. Clients verify the same quote, bound to the TLS certificate, when they open a session.
+A TD proves what it is running before it gets any secret. At boot it generates its output, TLS and one-time wrapping keys and quotes with REPORTDATA binding them to a KMS nonce. The KMS verifies the quote (dcap-qvl with Intel's latest TCB evaluation, Google's endorsement of the firmware, an approved firmware configuration and image, DEBUG off), seals the epoch, snapshot and blinding keys to the wrapping key, and signs a registration of the output key. Clients verify the same quote, bound to the TLS certificate, when they open a session. TDs run a locked, reproducible image (a unified kernel image with a dm-verity root, and no way in), whose measurements are approved only after a TD's boot event log checks out against the build.
 
 The full flow, the measurements on GCP, TCB policy, the guest image, the KMS's trust and the roadmap from a single KMS to threshold release are in the [trust assumptions doc](verified-tee-order-book-trust.md#intel-tdx-in-depth).
 

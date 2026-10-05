@@ -55,7 +55,14 @@ Starting points per role, at a target of 100k tx/s (95% channel orders). Replace
 
 TD memory is dominated by state: in chunk 7's benchmark, peak resident memory was about 1.7 GB at 1M live orders and 8.8 GB at 10M, including the snapshot worker's copy of the state and a restore.
 
-TD replicas run on GCP confidential VMs with Intel TDX (C3 family). Confirm zone availability before choosing regions. TDX VMs cannot be live-migrated, so host maintenance restarts them; see Restarts.
+TD replicas run on GCP confidential VMs with Intel TDX (C3 family). Confirm zone availability before choosing regions: in us-central1, zone f had no C3 capacity, and later no e2 capacity either. TDX VMs cannot be live-migrated, so host maintenance restarts them; see Restarts.
+
+**Measured on GCP (chunk 9, c3-standard-4):**
+- TDX costs under 5% throughput on every stage, and nothing on disk or network throughput.
+- It adds about 25 µs to each round trip: TCP to a peer VM p50 65 µs against 41 µs, and a single-client session query 2× slower.
+- The c3-standard-4 runs `apply` at 0.38–0.40M inputs/s and replays 5.5 blocks/s at 1M live orders (20k-input blocks), about half the Apple M4 figures used above.
+
+Size TD VMs from the GCP numbers.
 
 ## Latency budget
 
@@ -100,7 +107,17 @@ Procedures are in the design doc (Persistence, restarts and upgrades; Replicas, 
   3. asks notaries for the latest decided height;
   4. replays to the head, and rejoins as a verifier.
 
-  It serves no client until it is caught up. Measured under 100k inputs/s of new blocks (Apple M4):
+  It serves no client until it is caught up. On GCP (chunk 9, the locked TD image, a light devnet load), a VM reset took:
+
+  | Phase | Time |
+  | --- | --- |
+  | Boot (kernel, dm-verity initrd, userspace) | 8.1 s |
+  | Quote, with collateral cached on the data disk | 46 ms |
+  | Key release | 13 ms |
+  | Snapshot restore | 11 ms |
+  | Catch-up to serving | 3.5 s after the service started |
+
+  Measured under 100k inputs/s of new blocks (Apple M4):
 
   | Live orders | Restore | Caught up, snapshot 150 blocks (30 s) old |
   | --- | --- | --- |
@@ -112,6 +129,14 @@ Procedures are in the design doc (Persistence, restarts and upgrades; Replicas, 
 
 **Snapshot interval:** every 150 blocks (30 s) proposed. Shorter intervals shorten catch-up roughly in proportion and cost one snapshot write each. At 10M live orders, a snapshot write slowed `apply` by about half for the 2 s it took on a laptop; check this on production hardware before choosing an interval for very large books.
 
+**New TD image** (chunk 9). Release flow on the testnet:
+
+1. `image.yml` builds the image on two VMs and fails unless both builds are identical.
+2. `deploy.yml` recreates the TD VMs from it, keeping their data disks.
+3. The KMS refuses the new TDs ("Image") until `approve.yml` has checked their evidence against the build and recorded the image in `approved.json`.
+
+Commit `approved.json` after each approval. A TD restarted by maintenance onto a host with a firmware build we haven't seen needs the same approval for its RTMR0; its MRTD is accepted by Google's endorsement.
+
 **TBD:** KMS availability requirements, key rotation cadence, notary-set changes.
 
 ## Monitoring
@@ -120,7 +145,8 @@ Signals, with what chunk 7 adds marked as such. Thresholds are **TBD** until rea
 
 - **Sequencer:** batch cut lag, log fsync latency, admission rejections by reason, egress utilization.
 - **Notaries:** rounds that needed a propose timeout, batch fetches on miss, hot-window disk usage, decision latency.
-- **TD replicas:** pre-validation backlog, `apply` time per block, commit lag, height behind the head.
+- **TD replicas:** pre-validation backlog, `apply` time per block, commit lag, height behind the head. TDs on the locked image have no shell: their logs (boot timings, catch-up progress every 5 s while behind, KMS refusals) are on the serial console, read with `gcloud compute instances get-serial-port-output`.
+- **Attestation (chunk 9):** KMS refusals by reason (an unapproved image or RTMR0, a TCB status, an advisory), each TD's TCB status and evaluation number, and collateral age. **Alert before the dated OutOfDate exception expires** (November 9, 2026 on the testnet): after it, unpatched hosts' TDs get no keys at their next boot.
 - **Divergence (chunk 7): page immediately.** A replica halted with `Divergence { height }`, or any two replicas signed different results for one height. Every replica stops signing; nothing further is committed until an operator resolves it (see runbooks).
 - **Snapshots (chunk 7):** age of the newest snapshot, against the interval; write failures; snapshots skipped at restore and why (corruption or a failed decrypt points at storage or key problems).
 - **Restarts (chunk 7):** time from restart to caught up. Alert if it exceeds the budget, since that means replay isn't outrunning new blocks.
@@ -137,7 +163,15 @@ Signals, with what chunk 7 adds marked as such. Thresholds are **TBD** until rea
 3. The replica whose commitments the fresh replay reproduces is correct; the other has a nondeterminism bug or a fault.
 4. Fix or replace it, then resume from the agreed state.
 
-**TBD.** To cover: sequencer down (clients fall back to direct submission to notaries), notary down or withholding data, KMS unavailable during a restart, Intel TCB status downgrade.
+**A notary gone for good** (chunk 9; zone capacity, or a lost VM). Three of four notaries still finalize. TDs fetch only from notaries they are connected to, so they keep up and can replay from genesis (316 blocks in 2.4 s in the chaos test). Restore the fourth notary when the zone allows, from a wiped state: it catches up from its peers. Don't start one with an old chain's state.
+
+**Intel TCB recovery** (chunk 9 handled August 2026's by hand):
+1. Raise `min_tcb_evaluation` to the new evaluation number.
+2. Check which hosts now rate OutOfDate, and which advisories they miss.
+3. If you accept them for a while, add a dated `tcb_out_of_date` exception listing exactly those advisories, with the reason.
+4. Watch for Google's patch.
+
+**TBD.** To cover: sequencer down (clients fall back to direct submission to notaries), notary withholding data, KMS unavailable during a restart.
 
 ## Data retention
 

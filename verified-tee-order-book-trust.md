@@ -1,6 +1,6 @@
 # Verified TEE Order Book — Trust Assumptions
 
-Oct 4, 2026 · Paul O'Leary
+Oct 4, 2026 (updated Oct 5, after chunk 9) · Paul O'Leary
 
 This document says what the order book guarantees, who and what each guarantee depends on, and what happens when one of those parties is compromised. It is written for readers outside the team, including partners and auditors. It describes the system as it runs today (the chunk 9 testnet on GCP) and the system we intend to ship, and it marks clearly which is which.
 
@@ -18,18 +18,21 @@ Two kinds of guarantee rest on different foundations:
 The second foundation is the weaker one, and most of this document is about it. The short version:
 
 > **Today (testnet, chunk 9)**
-> - Real TDX quotes are verified end to end (Intel DCAP collateral, MRTD and RTMR0–3 pinned, DEBUG refused, TCB status checked). The KMS and clients both verify.
-> - The TD runs a stock Ubuntu image. Its root filesystem is not measured, operators have root SSH, and our binary's measurement (RTMR3) is self-reported. **Anyone with root on a TD VM can read its keys.**
+> - Real TDX quotes are verified end to end by the KMS and by clients: Intel DCAP collateral, DEBUG refused, and the report data bound to the TD's keys.
+> - TDs run a locked, reproducible image: a unified kernel image booted directly by Google's firmware, with a read-only dm-verity root, and no SSH, getty or shell. Two independent builds are bit-identical.
+> - Every register is accounted for:
+>     - Firmware (MRTD) is accepted by Google's signed endorsement.
+>     - RTMR0 (firmware configuration) and the image (RTMR1–3) are approved only after a TD's event log is checked against the build.
+> - TCB rules use Intel's latest TCB evaluation, with reviewed advisories only. GCP hosts not yet patched to Intel's August 2026 recovery are accepted under a dated exception.
+> - **Operators can't log into a TD.** But they run the KMS and approve images, so they are still trusted for privacy.
 > - One KMS process on an ordinary VM holds every long-lived secret.
 > - Every TD shares the same epoch, snapshot and blinding keys, and they never rotate.
 > - Physical attackers, and anyone holding an attestation key extracted from any recent Xeon, can forge quotes the KMS would accept.
-> - Collateral is Intel's "standard" track, which lags security fixes by up to a year.
 >
 > **Target (production)**
-> - A reproducible, locked-down guest image: measured kernel, initrd and read-only root, no SSH. Measurements published per release.
-> - Firmware (MRTD) accepted by Google's signed endorsement, not learned on first boot.
+> - Measurements published per release, so anyone can rebuild the image and compare.
 > - Threshold key release by an attestor quorum, with key epochs that rotate.
-> - A TCB policy with advisory allowlists, a minimum TCB evaluation number, cached collateral and a recovery playbook.
+> - A TCB recovery playbook, and collateral served by a PCCS or the KMS.
 > - k-of-n replica signatures on anything settlement acts on, and attestation bound to the cloud platform, so one broken TD or one forged quote is not enough.
 
 ## Guarantees and what they depend on
@@ -59,11 +62,11 @@ The system is correct if a TD runs approved code on genuine TDX hardware and mor
 | Notaries | Liveness; ordering and data availability with > 2/3 honest | Censor their own endpoints, order by metadata, withhold data, halt if > 1/3 offline | Fixed-size ciphertexts; votes require holding referenced data; forced inclusion of available batches; any notary's endpoint works |
 | Single proposer | Nothing beyond its round | Choose which available batches to include, within the inclusion rule | Rotation; deterministic order within the block; forced inclusion after k blocks |
 | TD code | Correct matching | Bugs are replicated to every replica | Deterministic tests, replay equivalence, fuzzing, review before a measurement is approved |
-| TD guest OS and image | Isolating the TD's keys and code | **Today:** anyone with root reads keys or runs other code | See [The guest is in the TCB](#the-guest-is-in-the-tcb) |
-| Host / cloud (Google) | Availability; physical security of its datacenters; the firmware it loads (MRTD) | Drop or delay I/O, read disk and network, restart or stop TDs, observe side channels | TLS terminated in the TD, encrypted snapshots, attestation on every restart, firmware endorsements (target) |
+| TD guest OS and image | Isolating the TD's keys and code | A guest vulnerability reachable from the host (device drivers, the data disk's filesystem, metadata) | Locked image with no way in; see [The guest is in the TCB](#the-guest-is-in-the-tcb) |
+| Host / cloud (Google) | Availability; physical security of its datacenters; the firmware it loads (MRTD) | Drop or delay I/O, read disk and network, restart or stop TDs, observe side channels, rewrite instance metadata | TLS terminated in the TD, encrypted snapshots, attestation on every restart, firmware accepted only with Google's endorsement |
 | Intel | TDX hardware and module; the attestation root of trust; TCB status | Revocations or recoveries invalidate quotes; a flaw in TDX breaks every TD | TCB policy; multi-vendor TEEs (later) |
 | KMS / attestors | Code approval and key release | **Today:** a single process holds every secret | Threshold release by an attestor quorum (target) |
-| Operators | Deploying approved code and policy | **Today:** root on every VM, including the KMS | See [Operator trust](#operator-trust) |
+| Operators | Deploying approved code and policy | **Today:** root on every VM except the TDs, including the KMS; approving images | See [Operator trust](#operator-trust) |
 | Oracles | Price inputs (perps, later) | Push bad prices | Signed inputs via the sequenced log; multiple sources |
 | Gateway (devnet only) | Everything for its accounts: it holds their keys | Sign any order for its accounts | Not part of the production design: production clients hold their own keys |
 
@@ -93,8 +96,7 @@ flowchart TB
   QE --> Q[Quote: MRTD, RTMR0–3,<br/>TD attributes, TEE TCB SVN, REPORTDATA]
   TM[TDX module<br/>Intel-signed, version in TEE TCB SVN] --> Q
   FW[Google firmware: TDVF/OVMF] -->|MRTD| Q
-  BOOT[shim, GRUB, kernel, initrd, cmdline] -->|RTMR1–2| Q
-  APP[vtob-devnet binary] -->|RTMR3| Q
+  BOOT[Our UKI: kernel, initrd, cmdline with the dm-verity root hash] -->|RTMR1–2| Q
   Q --> V[Verifier: KMS or client<br/>dcap-qvl + Intel collateral + our policy]
   COL[Intel PCS collateral<br/>TCB info, QE identity, CRLs] --> V
 ```
@@ -103,7 +105,7 @@ A verifier accepts a quote when all of these hold:
 
 1. The quote's signature chains to Intel's root, and nothing on the chain is revoked (Intel CRLs).
 2. The platform's TCB level, the TDX module's version and the quoting enclave's identity map to an accepted status under current collateral.
-3. MRTD and RTMR0–3 match an approved measurement set.
+3. The firmware is approved (MRTD endorsed by Google, RTMR0 approved), and so is the image (RTMR1–3).
 4. The DEBUG attribute is off.
 5. REPORTDATA equals the binding the verifier expects (below).
 
@@ -113,32 +115,46 @@ Items 1 and 2 are Intel's; 3 to 5 are ours. Our verifier is [dcap-qvl](https://d
 
 | Register | Holds | Who controls it | How we check it |
 | --- | --- | --- | --- |
-| MRTD | Google's TDVF/OVMF firmware, as loaded | Google | Today: learned at deploy. Target: Google's signed endorsement |
-| RTMR0 | Firmware configuration: TD HOB, ACPI tables, boot and Secure Boot variables | Google (host VMM) | Today: learned at deploy. Target: event-log replay, checking each event |
-| RTMR1 | shim, GRUB, partition table, boot options | Our image | Learned at deploy, pinned |
-| RTMR2 | GRUB config and commands, kernel, initrd, kernel command line | Our image | Learned at deploy, pinned |
-| RTMR3 | Free for the guest. We extend it once with SHA-384 of our binary | The guest's root user | Pinned to one extension with the released binary |
+| MRTD | Google's TDVF/OVMF firmware, as loaded | Google | Google's signed launch endorsement lists it |
+| RTMR0 | Firmware configuration: TD HOB, ACPI tables, boot and Secure Boot variables | Google (host VMM) | Approved per value, after checking that its events are firmware configuration only. Target: check each event |
+| RTMR1 | The boot disk's GPT, and the EFI application the firmware loads: our UKI | Our image | Approved per image after the event log shows exactly the built GPT and the UKI's Authenticode digest |
+| RTMR2 | systemd-stub's measurements of each UKI section: kernel, initrd, command line (with the dm-verity root hash), OS release | Our image | Each (name, content) pair must match a section of the built UKI |
+| RTMR3 | Free for the guest | Nobody: nothing extends it | Must be zero |
 
 The mapping of RTMR0–2 follows the UEFI confidential-computing mapping of TPM PCRs [G4]. The firmware's event log is at `/sys/firmware/acpi/tables/data/CCEL` and can be replayed to rebuild RTMR0–2 [G1][G5].
 
-**Observed:** in the chunk 9 deploy, the TD in us-central1-c reported a different MRTD and RTMR0 (`f21e6b48…`) from the TDs in zones a and b (`c1ee9c16…`), on the same machine type and image. MRTD measures Google's firmware and RTMR0 the configuration its host supplies, so neither says anything about our image. Both change when Google rolls out firmware or host updates [G2][G6]. A staged per-zone rollout is the likely cause, but Google does not document one. Our deploy reads every TD's registers after a reboot and approves each distinct set, which hides this but has two costs:
+**Observed:** the TD in us-central1-c reports a different MRTD (`f21e6b48…`) and RTMR0 from the TDs in zones a and b (`c1ee9c16…`), on the same machine type and image. Both are Google firmware builds with valid endorsements, so a staged per-zone rollout is the likely cause, though Google does not document one. MRTD measures Google's firmware and RTMR0 the configuration its host supplies, so neither says anything about our image. RTMR1 and RTMR2 are identical on all three TDs.
 
-- **We approve whatever firmware we happen to see.** That is trust-on-first-use of Google's firmware. Google publishes signed launch endorsements for its TDX firmware, one per MRTD, under `gs://gce_tcb_integrity/ovmf_x64_csm/tdx/`, signed by its GCE-cc-tcb-root certificate, with tooling in `google/gce-tcb-verifier` [G1][G3]. Checking those turns "what we saw" into "what Google signed".
-- **A firmware rollout can stop a TD from getting keys.** TDX VMs on GCP can't be live-migrated, so host maintenance stops and restarts them [G7]. A restarted VM can come up on newer firmware with a new MRTD that our pinned policy rejects. Accepting any endorsed MRTD fixes availability and integrity together.
+Google publishes a signed launch endorsement for each TDX firmware build, under `gs://gce_tcb_integrity/ovmf_x64_csm/tdx/`, signed by its GCE-cc-tcb-root certificate [G1][G3]. TDs staple the endorsement for their MRTD to their evidence, and `attest` verifies the RSA-PSS chain to the pinned root. That turns "the firmware we happened to see" into "firmware Google signed". It also keeps a TD that host maintenance restarts onto newer firmware from being locked out: TDX VMs on GCP can't be live-migrated, so maintenance stops and restarts them [G7]. RTMR0 still has to be approved for each new firmware build.
+
+**One event log** (td-0, fully explained; 33 events, replaying exactly to the quoted RTMR0–2):
+
+| Register | Events |
+| --- | --- |
+| RTMR0 | 2 firmware tables, 5 Secure Boot variables, 3 ACPI data, BootOrder and 3 boot entries, separator |
+| RTMR1 | "Calling EFI Application from Boot Option", separator, the GPT, one EFI application (our UKI), ExitBootServices ×2 |
+| RTMR2 | Six (name, content) pairs from systemd-stub: `.linux .osrel .cmdline .initrd .uname .sbat` |
+
+Nothing else ran or was measured: no shim, no GRUB, no command line from the firmware, no credentials, add-ons or extensions from the ESP. systemd 259 measures each of those into the TDX registers (not only the vTPM) if it loads them, so any of them would show up as an unexplained event and the TD would not be approved.
 
 ### The guest is in the TCB
 
-Attestation proves what *booted*. Everything that runs afterwards with enough privilege is trusted too. Today that is the weakest link.
+Attestation proves what *booted*. Everything that runs afterwards with enough privilege is trusted too. Until chunk 9 that was the weakest link: TDs ran a stock Ubuntu image with an unmeasured root filesystem and root SSH for operators. They now run a locked image (`deploy/image`):
 
-| Gap today | Effect | Fix |
+- **What it is:** Ubuntu 26.04 from a fixed package snapshot, built with mkosi, booted by Google's firmware directly as one 50 MB unified kernel image (UKI).
+- **What's measured:** the UKI carries the kernel, the initrd and the command line, and the command line carries the dm-verity root hash of a read-only erofs root that holds our binary. So RTMR1–2 cover every byte that runs. The runtime /var is a tmpfs, and nothing is overlaid on the root (no system or configuration extensions).
+- **No way in:** no sshd, getty, debug, emergency or rescue shell; root is locked; logs go to the serial console, which the host can read anyway and which carries nothing secret.
+- **Reproducible:** two independent builds produce identical bytes, so anyone can rebuild an image and compare its measurements.
+
+What remains:
+
+| Gap | Effect | Fix |
 | --- | --- | --- |
-| Stock Ubuntu 24.04 image (`ubuntu-2404-lts-amd64`) | Kernel, initrd and boot chain are measured (RTMR1–2), but the root filesystem, systemd units, sshd and every package are not | Build our own image: a unified kernel image (UKI) carrying the dm-verity root hash, so the whole read-only root is covered by RTMR2 [G8] |
-| Operators have root SSH (via IAP) | Root can read the TD's memory through the guest kernel: the epoch, snapshot and blinding keys, the output signing key, and live orders | No sshd or getty in the production image; diagnostics through an attested, read-only API |
-| RTMR3 is extended by our own process | RTMR3 is writable by the guest's root. A root user can extend it with the approved binary's hash and then run anything. It catches mistakes, not attacks | Measure the application as part of the verity root; drop the self-extension |
-| Packages can update themselves | An unattended kernel update changes RTMR1–2 and the next boot is refused by the KMS (an availability failure, not a privacy one) | A fixed image; updates are new releases with new published measurements |
+| Untrusted inputs from the host | The TD reads its role, peers and the KMS key from GCE metadata, and mounts a data disk (ext4, made at first boot) for snapshots and its collateral cache. A malicious host can point it at the wrong KMS or peers, which only stops it working, or craft a filesystem, which exercises the kernel's ext4 parser | Pin the KMS identity in the image or policy; drop the filesystem for raw, authenticated snapshot storage |
 | Guest kernel hardening is Ubuntu's defaults | Exposure to attacks through untrusted host inputs (MMIO, port I/O, virtio, ACPI) and to Heckler-style injected interrupts [S3] | Track Intel's guest-hardening guidance [I3]; keep the kernel current; minimal drivers |
+| The kernel command line carries `lockdown=confidentiality` | Blocks userspace access to kernel memory; but a compromised root process in the TD still sees its own keys | Defence in depth only: the image has no way to get a root process |
 
-Several projects already ship this pattern: dstack, Confidential Containers' podvm images, and Google's Confidential Space (a hardened image with dm-verity and SSH disabled in production) [G8][G9]. One caveat: dstack checks GCP's vTPM PCRs rather than MRTD and RTMRs, because Google's firmware publishes no reference values it can use. We want TDX-rooted evidence (the RTMRs), since the vTPM is likely provided by the host.
+Several projects ship the same pattern: dstack, Confidential Containers' podvm images, and Google's Confidential Space (a hardened image with dm-verity and SSH disabled in production) [G8][G9]. Unlike dstack on GCP, which checks the vTPM's PCRs, we check the TDX registers, since the vTPM is likely provided by the host.
 
 ### Attestation in this system
 
@@ -147,7 +163,7 @@ Two verifiers check quotes, with the same code (`attest::verify`) and the same p
 **KMS, at TD boot** (`crates/devnet/src/kms_role.rs`):
 
 1. The TD asks the KMS for a nonce. Nonces are random, single-use and expire after 60 seconds.
-2. The TD generates its output signing key, a TLS key and certificate, and a one-time wrapping key. It asks for a quote with `REPORTDATA = binding("vtob/v1/td-boot", output_key, tls_cert, wrap_key, nonce)`, through configfs-tsm. It staples Intel collateral to the quote.
+2. The TD generates its output signing key, a TLS key and certificate, and a one-time wrapping key. It asks for a quote with `REPORTDATA = binding("vtob/v1/td-boot", output_key, tls_cert, wrap_key, nonce)`, through configfs-tsm. It staples Intel collateral (early track, cached for a day), Google's endorsement of its firmware, and its event log.
 3. The KMS verifies the quote and policy, and checks REPORTDATA against the keys presented.
 4. On success it seals the epoch, snapshot and blinding keys to the wrapping key (HPKE), and signs a registration of the output key with its measurement.
 
@@ -155,7 +171,22 @@ Two verifiers check quotes, with the same code (`attest::verify`) and the same p
 
 **Replicas, when comparing commitments** (`crates/devnet/src/td_role.rs`): each TD sends its signed commitments with its KMS registration. Peers accept a commitment only from an output key the KMS registered.
 
-The policy (`deploy/ansible/templates/policy.json.j2`) holds the approved measurement sets, the accepted TCB statuses (`UpToDate`, `SWHardeningNeeded`), `allow_debug: false`, and no mock attestor.
+The policy (`deploy/ansible/templates/policy.json.j2`) holds:
+
+- firmware: any Google-endorsed MRTD, and the approved RTMR0 values;
+- the approved images (RTMR1–3);
+- the TCB rules: statuses, reviewed advisories, the minimum TCB evaluation, and the dated OutOfDate exception;
+- `allow_debug: false`, and no mock attestor.
+
+RTMR0 values and images enter it only through `vtob-devnet approve` (`deploy/ansible/playbooks/approve.yml`). That tool fetches the evidence the KMS kept for each TD and checks it:
+
+1. The quote and the TCB rules.
+2. Google's endorsement of the firmware.
+3. The event log replays to the quoted registers.
+4. RTMR1–2 hold exactly the built image's GPT, UKI and UKI sections, and RTMR3 is zero.
+5. RTMR0 holds firmware configuration only.
+
+What passes is recorded, with a note, in `deploy/ansible/approved.json`, which is committed as the record of what was approved and why. A first deploy of a new image therefore has the KMS refusing the TDs ("Image") until the operator runs the approval.
 
 **Checked against a real GCP quote** (`crates/attest/tests/fixtures`, captured Oct 3, 2026): TD attributes have only bit 28 set (`SEPT_VE_DISABLE`). DEBUG is off and the TD is not migratable. This matters, because the most severe finding of the 2025 Google–Intel review, CVE-2025-30513, lets a host flip a *migratable* TD into debug mode [S4]. The TDX module reports major version 1, SVN 15, which the fetched collateral rates `UpToDate`.
 
@@ -165,24 +196,33 @@ Intel rates each platform against its current TCB information. The statuses, and
 
 | Status | Meaning [I4] | Our policy today | Target |
 | --- | --- | --- | --- |
-| UpToDate | Latest patches, no known advisories apply | Accept | Accept, subject to a minimum evaluation number |
-| SWHardeningNeeded | Patched, but some advisories need mitigation in the TD's own software | Accept | Accept only if every listed advisory is on a reviewed allowlist |
+| UpToDate | Latest patches, no known advisories apply | Accept, with collateral from evaluation 22 or later | Same, the minimum raised after each recovery |
+| SWHardeningNeeded | Patched, but some advisories need mitigation in the TD's own software | Accept only if every listed advisory is on the reviewed list (empty today) | Same |
 | ConfigurationNeeded, ConfigurationAndSWHardeningNeeded | Platform configuration needed (e.g. hyper-threading) | Refuse | Refuse unless reviewed per advisory |
-| OutOfDate, OutOfDateConfigurationNeeded | Not patched to the latest TCB recovery | Refuse | Accept only within a grace window we set, with alerts |
+| OutOfDate, OutOfDateConfigurationNeeded | Not patched to the latest TCB recovery | Refuse, except OutOfDate under a dated exception listing its advisories (below) | Same, with alerts |
 | Revoked | The PCK certificate is revoked | Refuse | Refuse |
 
-Two findings from the research change how much "UpToDate" is worth:
+**Why the early track matters.** Intel publishes a TCB recovery (TCB-R) about twice a year, and the `tcbEvaluationDataNumber` in the collateral counts them. Intel's PCS serves two tracks: `early`, updated on the day of disclosure, and `standard` (the default), updated "commonly 12 months after public disclosure" [I5]. On standard collateral, a platform without the latest fixes still reports `UpToDate`. Before chunk 9 we fetched the standard track: evaluation 20 (August 2025), although recoveries 21 (February 2026) and 22 (August 2026) were out. TDs now fetch the early track, and the policy requires evaluation 22 or later.
 
-- **The standard collateral track lags by up to a year.** Intel publishes a TCB recovery (TCB-R) about twice a year. The `tcbEvaluationDataNumber` in the collateral counts them. Intel's PCS serves two tracks: `early`, updated on the day of disclosure, and `standard` (the default), updated "commonly 12 months after public disclosure" [I5]. On standard collateral, a platform without the latest fixes still reports `UpToDate`. **Our quote fixture's collateral has evaluation number 20 (the August 2025 recovery), although recoveries 21 (February 2026) and 22 (August 2026) are out.** So our KMS would accept a platform missing the fixes from INTEL-SA-01397, the February 2026 TDX module advisory. Fix: evaluate against `early` collateral and set a minimum evaluation number, raised after each recovery, with an explicit grace window for platforms that are behind.
-- **Advisories are recorded but not checked.** `attest::verify` reports the advisory IDs, but the policy only checks the status string. Under `SWHardeningNeeded` Intel cannot know whether our software carries the mitigation; we must decide per advisory [I6].
+**What that showed.** Evaluated against recovery 22, two of our three GCP hosts (td-0 and td-1, zones a and b) rate **OutOfDate**. They are missing microcode fixes for INTEL-SA-01439 (CVE-2026-20898, privileged local privilege escalation, CVSS 8.5) and INTEL-SA-01442 (CVE-2026-20713 and CVE-2026-20901, CVSS 4.5 and 4.0). INTEL-DOC-10003 marks a non-security SVN change. The third host (td-2, zone c) rates UpToDate. Both advisories need a privileged attacker on the host, which is the attacker TDX is meant to stop, so they matter. The testnet accepts exactly these three IDs on OutOfDate platforms until **November 9, 2026** (90 days after the recovery), recorded in `deploy/ansible/group_vars/all.yml`. After that date, an unpatched host's TD gets no keys.
+
+**Advisories are checked.** Every advisory ID on an accepted status must be on a reviewed list, either the policy's own or the OutOfDate exception's. Under `SWHardeningNeeded`, Intel can't know whether our software carries the mitigation, so we decide per advisory [I6].
 
 Other collateral rules:
 
 - Collateral expires: every piece has a `nextUpdate`, currently 30 days after issue [I7]. dcap-qvl refuses expired collateral, so verification fails closed, which is right.
-- Today each TD fetches collateral from Intel PCS when it quotes. Intel's terms require production systems to cache collateral (a PCCS or our own cache) rather than fetch it on demand [I7]. The target is a cache refreshed daily and on each TCB-R day, with an alert a week before expiry.
+- Each TD caches collateral on its data disk for a day: a restart quoted in 46 ms against 1,072 ms when fetching. Intel's terms ask production systems to cache collateral (a PCCS or our own cache) rather than fetch it on demand [I7]. The target is a PCCS, or the KMS supplying collateral, refreshed daily and on each TCB-R day, with an alert a week before expiry.
 - dcap-qvl's `TcbStatus::is_valid()` accepts everything except `Revoked` [I8]. We compare status strings ourselves and must keep doing so.
 
-**TCB recovery playbook (to write).** When Intel publishes a recovery: fetch the new collateral; list which of our TDs' platforms drop to `OutOfDate`; open a deadline with Google for the patch; decide the grace window; rotate keys if the advisory allowed key extraction.
+**TCB recovery playbook (to write).** When Intel publishes a recovery:
+
+1. Raise `min_tcb_evaluation`.
+2. List which of our TDs' platforms drop to `OutOfDate`, and review their advisories.
+3. Decide the grace window and record it as an `out_of_date` exception.
+4. Open a deadline with Google for the patch.
+5. Rotate keys if an advisory allowed key extraction.
+
+August 2026's recovery was handled this way by hand.
 
 ### Attack classes
 
@@ -249,36 +289,36 @@ What each compromise gives an attacker. "Today" is the chunk 9 testnet; "target"
 | Compromised | Read orders | Forge outputs or move funds | Stop the system |
 | --- | --- | --- | --- |
 | One TD, by software or side channel | **Today:** all orders, past and future, through the shared epoch key. **Target:** that TD's view while compromised; past epochs stay closed | **Today:** sign false commitments; settlement trusting one TD would accept them. **Target:** needs k of n replicas | That replica only; divergence halts signing |
-| Root on a TD VM (operator, or a stolen SSH key) | **Today:** yes, as above | **Today:** yes, as above. **Target:** no root access exists | Yes |
+| Code execution inside a TD (a guest exploit) | As one compromised TD above. There is no login: an attacker needs a vulnerability reachable from the host | As above | That replica |
 | Physical access to one GCP host | That TD's memory, and possibly the platform's attestation key | Forge quotes and commitments for that platform | Yes |
 | An attestation key from any Xeon (TEE.fail) | **Today:** get every shared key from the KMS, if it can reach it; impersonate a TD to clients. **Target:** blocked by cloud-bound attestation | **Today:** register a forged output key with the KMS | — |
 | KMS host | **Today:** every key, all history | **Today:** register any output key. **Target:** needs a quorum of attestors | TDs can't boot (running TDs continue) |
-| Operator (Ansible, GCP project owner) | **Today:** yes: root everywhere, including the KMS | **Today:** yes | Yes |
+| Operator (Ansible, GCP project owner) | **Today:** yes, through the KMS (its disk holds every key) or by approving a malicious image. Not by logging into a TD | **Today:** yes, the same ways | Yes |
 | Sequencer | No (ciphertext only; arrival metadata yes) | No | Delay or censor; clients fall back to notaries |
 | Up to 1/3 of notary voting power | No | No | No |
 | More than 1/3 | No | No | Yes: halt |
 | More than 2/3 | No | Can finalize a block that skips or reorders available batches; cannot forge orders | Yes |
 | Intel (or Intel's keys) | Yes, through forged quotes | Yes | Yes |
-| Google firmware (malicious MRTD build) | **Today:** yes, we approve what we see. **Target:** only with Google's signature on it | Same | Yes |
+| Google firmware (malicious MRTD build) | Only a build Google signed an endorsement for | Same | Yes |
 | Relay | No | No (frames are checked against `market_data_hash`) | Market data only |
 | Gateway (devnet only) | Its accounts' orders | Trades on its accounts | Its users |
 
 ## Operator trust
 
-Today the operators are trusted completely. Anyone who can run the Ansible playbooks, or who owns the GCP project, can:
+Today the operators are still trusted for privacy, but no longer through the TDs. Anyone who can run the Ansible playbooks, or who owns the GCP project, can:
 
-- SSH to every VM as a passwordless-sudo user, through IAP, including TD VMs and the KMS;
-- read keys from TD memory or the KMS disk;
-- change the policy file and restart the KMS with any approved measurement;
-- deploy any binary, since deploys build on edge-0 and compute its expected RTMR3 there.
+- SSH to every VM except the TDs, as a passwordless-sudo user through IAP, including the KMS, and read the KMS's secrets from its disk;
+- approve an image (`approve.yml`) and restart the KMS with the new policy, which would release keys to any image they built;
+- rewrite a TD's metadata or stop it (availability only).
 
-This is acceptable for a testnet whose operators also wrote the code. The production target removes each item:
+They can't log into a TD, read its memory, or change what it runs without the change showing in its measurements. A malicious image would have to be approved, and an auditor rebuilding the image from the commit would get different measurements from the ones recorded in `approved.json`.
+
+This is acceptable for a testnet whose operators also wrote the code. The production target removes the rest:
 
 | Today | Target |
 | --- | --- |
-| Root SSH to TDs | No sshd in the image; read-only status API |
-| Policy is a file written by the deploy | Policy changes are signed by an attestor quorum; the TD and clients check the signature |
-| Binaries built on our VM | Reproducible builds from a tagged commit; anyone can rebuild and compare measurements |
+| Policy is a file the operator writes and the KMS reads | Policy changes are signed by an attestor quorum; the TD and clients check the signature |
+| Images built on our VMs, measurements in our repo | The same builds, plus published measurements per release that anyone can reproduce |
 | KMS is a process on our VM | Threshold key release: no single operator holds a key |
 | One cloud project, one operator | Notaries and attestors run by independent organizations |
 
@@ -288,11 +328,11 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 
 | Area | Today | Next step | Plan reference |
 | --- | --- | --- | --- |
-| Quote verification | Done: DCAP, measurements, DEBUG, REPORTDATA, nonces; KMS and clients | — | Chunk 9 |
-| Guest image | Stock Ubuntu, root SSH | Reproducible UKI with dm-verity root, no SSH | Chunk 9 (remaining) |
-| Firmware trust | Learned at deploy | Google launch endorsements; accept any endorsed MRTD | New |
-| RTMR0 | Pinned raw value | Replay the event log; check events | New |
-| TCB policy | Status only, standard collateral, fetched per quote | Advisory allowlist, minimum evaluation number, early track, cached collateral, recovery playbook | New |
+| Quote verification | Done: DCAP, DEBUG, REPORTDATA, nonces; KMS and clients | — | Chunk 9 |
+| Guest image | Done: reproducible UKI, dm-verity root, no way in; approved from the event log | Publish measurements per release; pin the KMS identity | Chunk 9 |
+| Firmware trust | Done: Google launch endorsements | — | Chunk 9 |
+| RTMR0 | Approved per value after an event-log check | Check each event (Secure Boot state, boot entries) | New |
+| TCB policy | Done: early track, minimum evaluation, reviewed advisories, dated exception, a day's cache | PCCS or KMS-supplied collateral; recovery playbook | Chunk 9 |
 | Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
 | KMS | One process on an ordinary VM | KMS in a TD; then threshold release by an attestor quorum | Signet integration |
 | Shared keys | One epoch, never rotated | Epoch rotation; forward secrecy for history | Open question |
@@ -304,9 +344,9 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 
 - [ ] Privacy lifetime: how long must an order stay secret? This sets epoch rotation and whether old epoch keys are destroyed or escrowed for auditors.
 - [ ] Settlement threshold: how many replica signatures (k of n) must a checkpoint carry, and must they span zones or vendors?
-- [ ] Grace window after a TCB recovery: how long do we accept platforms that are one recovery behind?
+- [ ] Grace window after a TCB recovery: how long do we accept platforms that are one recovery behind? The testnet uses 90 days.
 - [ ] Cloud binding: pin FMSPC/PPID ourselves, or rely on Google Cloud Attestation (which makes Google the verifier)?
-- [ ] Guest image: build our own (mkosi, UKI, dm-verity) or start from dstack and accept its GCP compromises?
+- [x] Guest image: our own (mkosi, UKI, dm-verity), built in chunk 9.
 - [ ] Does Google run C3 TDX in cryptographic-integrity mode, and on which TDX module version?
 - [ ] Should auditors replay the log inside a TD, so order contents stay "visible only inside attested TDs"?
 - [ ] Multi-vendor: is SEV-SNP (or a second cloud) worth its complexity for key release, given both share the physical-attack class?

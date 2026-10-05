@@ -393,6 +393,8 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** The same `td-node` running inside GCP TDX, receiving keys only when attested.
 
+**Status.** Built; gates pass on GCP. TDs run a locked, reproducible image (Ubuntu 26.04, a UKI booted directly, a dm-verity root, no shells or SSH), built bit-identically on two VMs. A TD's firmware configuration and image are approved only after its event log checks out against the build. The policy accepts Google-endorsed firmware and checks Intel's latest TCB evaluation, with a dated exception for GCP hosts not yet patched to it. Boot to serving is 11.6 s after a restart. TDX costs under 5% on every stage's throughput, but adds about 25 µs to each round trip. Results are in [`bench/results/chunk9`](bench/results/chunk9/results.md).
+
 **Build**
 
 - A reproducible guest image, with expected MRTD and RTMR values published per build.
