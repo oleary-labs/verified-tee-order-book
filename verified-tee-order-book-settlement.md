@@ -43,7 +43,7 @@ An Ethereum light client inside the TD (sync committee plus receipt proofs) woul
 
 **Checkpoint.** Every N blocks (proposed: every minute, tunable to gas costs), the TDs sign:
 
-`(chain, height, state_root, withdrawals_root, deposits_through, prev_checkpoint)`
+`(chain, height, state_root, withdrawals_root, deposits_through, prev_checkpoint)`, and, if the exit-table idea below is adopted, `exit_root` and per-token `exit_totals`
 
 `deposits_through` is the highest `deposit_id` credited, so the vault can tell which deposits the system has acknowledged.
 
@@ -62,7 +62,7 @@ A checkpoint is the only thing that moves funds out of the vault, so whoever can
 
 - a per-checkpoint and per-day cap on total withdrawals per token;
 - a delay on withdrawals above a size threshold;
-- an emergency pause, by a custody quorum, that stops claims but never deposits' exits (see the escape hatch).
+- an emergency pause, by a custody quorum, that stops withdrawal claims but can never block exit mode (see the escape hatch).
 
 ## Toward a formal proof
 
