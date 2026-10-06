@@ -6,6 +6,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 - [Implementation plan](verified-tee-order-book-implementation-plan.md)
 - [Operations](verified-tee-order-book-operations.md)
 - [Trust assumptions](verified-tee-order-book-trust.md)
+- [Key custody (proposal)](verified-tee-order-book-custody.md)
 - [Benchmark results](bench/results/)
 
 ## Status

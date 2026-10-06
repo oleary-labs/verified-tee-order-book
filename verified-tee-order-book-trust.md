@@ -4,7 +4,7 @@ Oct 4, 2026 (updated Oct 5, after chunk 9) · Paul O'Leary
 
 This document says what the order book guarantees, who and what each guarantee depends on, and what happens when one of those parties is compromised. It is written for readers outside the team, including partners and auditors. It describes the system as it runs today (the chunk 9 testnet on GCP) and the system we intend to ship, and it marks clearly which is which.
 
-Companion documents: the [design doc](verified-tee-order-book-design.md) (how the system works), the [operations doc](verified-tee-order-book-operations.md) (how it behaves when run), and the [implementation plan](verified-tee-order-book-implementation-plan.md).
+Companion documents: the [design doc](verified-tee-order-book-design.md) (how the system works), the [operations doc](verified-tee-order-book-operations.md) (how it behaves when run), the [implementation plan](verified-tee-order-book-implementation-plan.md), and the [key custody proposal](verified-tee-order-book-custody.md) (replacing the KMS).
 
 ## Summary
 
@@ -336,7 +336,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 | TD attributes | Done: DEBUG and migratable TDs refused, `SEPT_VE_DISABLE` required | — | Chunk 9 |
 | TCB policy | Done: early track, minimum evaluation, reviewed advisories, dated exception, a day's cache | PCCS or KMS-supplied collateral; recovery playbook | Chunk 9 |
 | Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
-| KMS | One process on an ordinary VM | KMS in a TD; then threshold release by an attestor quorum | Signet integration |
+| KMS | One process on an ordinary VM | KMS in a TD; then a threshold custody set, separate from the notaries ([custody doc](verified-tee-order-book-custody.md)) | Signet integration |
 | Shared keys | One epoch, never rotated | Epoch rotation; forward secrecy for history | Open question |
 | Settlement | Not built | k-of-n replica signatures on checkpoints | Settlement chunk |
 | Multi-vendor | TDX only | Key shares across TDX and SEV-SNP | Later |
