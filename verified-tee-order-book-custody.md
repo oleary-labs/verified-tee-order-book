@@ -36,7 +36,7 @@ The custody signing key's public key is pinned in the TD image and in clients. I
 1. Custodians run a DKG for a new keypair. Each ends up with a share of the secret; the public key is known to all.
 2. Custodians sign `(epoch, public key, activation height)` with the custody key, and it is posted in a finalized block. Clients encrypt to it from that height on.
 3. Each TD attests to the custodians (below), receives t shares and reconstructs the secret inside the TEE.
-4. After the grace window, live TDs erase the secret. Custodians keep their shares, never combined, until the retention period ends, then erase them. From then on, that epoch's ciphertext is unreadable to anyone.
+4. After the grace window, live TDs erase the secret, and the custodians **reshare it to a t_hist-of-n sharing** (t_hist > t) and erase their t-of-n shares. The new shares are kept, never combined, until the retention period ends, then erased; from then on that epoch's ciphertext is unreadable to anyone. Resharing makes the higher historical threshold cryptographic: without it, t colluding custodians could combine their original shares offline and never ask for authorization.
 
 **Release to a TD** (at boot, and for each new epoch):
 
@@ -46,8 +46,8 @@ The custody signing key's public key is pinned in the TD image and in clients. I
 
 **Replay of history** (validating state, audits, regulatory requests):
 
-1. A replay is authorized by a custody-signed request naming the epochs, the purpose and the replay image's measurement. Historical release needs a higher threshold than live release (t_hist > t), and the authorization is published in a finalized block, so every replay is visible.
-2. A replay TD (an approved image, which can be the normal TD image) attests to the custodians as above and receives the shares for exactly those epochs.
+1. A replay is authorized by a custody-signed request naming the epochs, the purpose and the replay image's measurement. The authorization is published in a finalized block, so every replay is visible.
+2. A replay TD (an approved image, which can be the normal TD image) attests to the custodians as above. Custodians release their historical shares for exactly those epochs only against a published authorization; the TD needs t_hist of them.
 3. It replays the archived log from genesis or from an authorized snapshot, and checks every state root against the signed commitments. Plaintext stays inside the TD. Auditors receive what the replay proves (roots match, or the first divergence), plus whatever specific disclosures the authorization covers.
 4. The replay TD erases the keys when it finishes.
 
@@ -58,7 +58,7 @@ The custody signing key's public key is pinned in the TD image and in clients. I
 - **Shares live in TEEs.** Each custodian runs its share holder in an enclave that attests before it receives a share. Colluding then requires breaking TEEs as well as coordinating. Running a different vendor from the TDs (for example, SEV-SNP custodians and TDX TDs) means one hardware attack isn't enough.
 - **Admission has a cost:** stake, or an identity with reputation at risk. A large set with free admission is weaker than a small vetted one.
 - **Thresholds:** release needs t of n, with t set so that both liveness (TDs can boot while some custodians are down) and collusion resistance hold. Proposed: t at about half the set, n in the tens to low hundreds. FROST and Pedersen DKG handle thousands, but each DKG costs O(n²) messages, and an epoch DKG runs daily.
-- **Membership changes** reshare the long-lived keys (signing and blinding). Epoch keys need no resharing: the next epoch's DKG uses the new set.
+- **Membership changes** reshare the long-lived keys (signing and blinding) and every retained epoch key. The next epoch's DKG simply uses the new set. A departing custodian's old shares are useless once the remaining ones are reshared, as long as fewer than t_hist of them ever collude with it.
 
 ## Cryptography
 
@@ -94,7 +94,7 @@ Breaking privacy of the current epoch requires t colluding custodians who also b
 
 - [ ] n, t and admission: stake, identity, or both?
 - [ ] Retention period: which regulatory requirement sets it, and does it differ by market or jurisdiction?
-- [ ] t_hist: how much higher than t, and who may request a replay?
+- [ ] t_hist: how much higher than t, and who may request a replay? Resharing each retired epoch costs one resharing round per epoch, and one per retained epoch on every membership change; a multi-year history means thousands of retained keys. Batching them (one resharing protocol over many secrets) needs a design.
 - [ ] What a replay may disclose beyond "roots match": per-account histories under legal process?
 - [ ] Epoch length and grace window.
 - [ ] Archive: who stores the multi-year ciphertext log, and in how many copies?
