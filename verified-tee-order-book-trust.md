@@ -344,7 +344,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 
 ## Open questions
 
-- [ ] Privacy lifetime: how long must an order stay secret? This sets epoch rotation and whether old epoch keys are destroyed or escrowed for auditors.
+- [x] Privacy lifetime: epoch keys are retained, as threshold shares held by custodians, for a regulatory retention period, so history can be replayed inside attested TDs; then erased (see the [custody doc](verified-tee-order-book-custody.md)). The retention period itself is open.
 - [ ] Settlement threshold: how many replica signatures (k of n) must a checkpoint carry, and must they span zones or vendors?
 - [ ] Grace window after a TCB recovery: how long do we accept platforms that are one recovery behind? The testnet uses 90 days.
 - [ ] Cloud binding: pin FMSPC/PPID ourselves, or rely on Google Cloud Attestation (which makes Google the verifier)?
