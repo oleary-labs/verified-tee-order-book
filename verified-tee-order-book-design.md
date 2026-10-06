@@ -975,7 +975,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 - [ ] Run the sequencer in a TD, so its arrival-order code is attested?
 - [ ] Retention: a 24–72 hour hot window on notaries, then content-addressed object storage (proposed; about 1 TB per day per notary at 100k tx/s).
 - [ ] Client acks: pre-confirmation at proposal time, or ack only at finality?
-- [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature?
+- [ ] Settlement target for the first checkpoint verifier: which chain, and on-chain quote verification (Automata) or an attestor-quorum signature? Proposed in the [settlement doc](verified-tee-order-book-settlement.md): k-of-n TD checkpoint signatures, with keys registered by a custody signature.
 - [x] Canonical encoding: borsh.
 - [ ] Protocol hash: SHA-256 (recommended: already in the TCB, EVM precompile, zkVM acceleration) unless settlement becomes a zkVM proof in a zkVM that favors BLAKE3. The spike found no meaningful performance difference.
 - [ ] Epoch key rotation cadence, and whether old epochs are kept for auditors.

@@ -338,7 +338,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 | Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
 | KMS | One process on an ordinary VM | KMS in a TD; then a threshold custody set, separate from the notaries ([custody doc](verified-tee-order-book-custody.md)) | Signet integration |
 | Shared keys | One epoch, never rotated | Epoch rotation; forward secrecy for history | Open question |
-| Settlement | Not built | k-of-n replica signatures on checkpoints | Settlement chunk |
+| Settlement | Not built | k-of-n replica signatures on checkpoints, vault limits, an escape hatch ([settlement doc](verified-tee-order-book-settlement.md)) | Settlement chunk |
 | Multi-vendor | TDX only | Key shares across TDX and SEV-SNP | Later |
 | Side channels | Not addressed | Measure what a block's processing leaks; batch-level padding | Later |
 
