@@ -87,6 +87,48 @@ The first draft had users prove their raw balance leaves, with proofs they had t
 
 The ideas below address each. They're for planning, not yet decided.
 
+### Exit mode in detail
+
+Exit mode is the vault's last resort: a one-way switch that lets every user get their funds out using only Ethereum and public data, with no running TDs, notaries or operators.
+
+**Triggers.** Anyone may call `triggerExit()` once either condition holds; no operator can prevent it:
+
+- **Liveness failure:** no checkpoint has been accepted for X days (say 7).
+- **Censorship:** a forced-withdrawal request made on Ethereum wasn't honoured by any checkpoint within its deadline. Forced requests make censorship provable on-chain.
+
+The switch is one-way. A system that recovers can't turn it off, or a hostile operator could race users to a fresh checkpoint.
+
+**What freezes.**
+
+- The vault accepts no more checkpoints and no more deposits.
+- **The anchor** is the latest *finalized* checkpoint: accepted and past its challenge window with no dispute. A more recent checkpoint still inside its window is ignored, so a bad root signed just before the halt can't be used.
+- The market is frozen at the anchor:
+  - open orders are void;
+  - positions are treated as settled at its mark price;
+  - funding stops accruing;
+  - withdrawals already in its withdrawals root stay claimable as normal.
+
+**What a user does.**
+
+1. Fetch their exit record for the anchor from the data-availability layer, and decrypt it with their account key. The record holds their exit amounts per token, their exit address, and a Merkle path to the anchor's `exit_root`.
+2. Call `exit(record, path)`. Anyone can submit it (the user's wallet, or a relayer), because the payout goes to the exit address in the record, not to the caller.
+3. The vault:
+   - checks the path against the anchor's `exit_root`;
+   - checks that this account hasn't exited already;
+   - pays each token to the exit address, scaled by the solvency ratio for that token.
+
+**Solvency.** The anchor's per-token totals were checked against the vault's holdings when it was accepted, so normally everyone is paid in full. If claims ever exceed holdings (a bug, or a token that misbehaves), each exit pays `amount × min(1, holdings / total claims)` for that token. Everyone takes the same haircut, and nobody gains by exiting first.
+
+**Edge cases.**
+
+- **Deposits after the anchor** aren't in its exit table. The anchor's `deposits_through` says which deposits the system had acknowledged. Later deposits are refunded from the vault's own record of them, to the address that sent them.
+- **Withdrawals after the anchor** that were debited inside the system but not yet in a finalized checkpoint are effectively undone: the anchor's exit record still includes those funds.
+- **No exit address:** an account without one can't exit, so setting one must be part of opening an account.
+- **Lost keys:** the exit record is encrypted to the account key, so losing that key loses the exit, as with any self-custody. Users could opt to have records also encrypted to a recovery key.
+- **Dust:** tiny balances can cost more gas to exit than they're worth. Relayers can batch exits.
+
+**What exit mode doesn't protect against.** It pays what the anchor says. If TDs signed a wrong exit table and nobody challenged it within the window, users exit with the wrong amounts. The solvency invariant caps the total; only validity proofs remove this last piece of trust in TDs.
+
 ### Ideas: an exit table published for users
 
 - **Exit table.** Each checkpoint commits an *exit table*: for every account, what it would receive per token if the system stopped at that checkpoint (see Perps below), with the table's root in the checkpoint. The vault verifies exits against this root rather than against the state tree, so it never has to understand the state's encoding or blinding.

@@ -1,6 +1,6 @@
 # Verified TEE Order Book — Operations
 
-How the system is deployed, sized and run. The [design doc](verified-tee-order-book-design.md) explains what the system is and why it is correct; this doc holds the numbers and procedures an operator needs, and links back for the reasoning. Figures marked *measured* come from the benchmarks in [`bench/results/`](bench/results/); everything else is an estimate to be replaced as measurements arrive.
+How the system is deployed, sized and run. The [design doc](verified-tee-order-book-design.md) explains what the system is and why it is correct; this doc holds the numbers and procedures an operator needs, and links back for the reasoning. Figures marked *measured* come from the benchmarks in [`bench/results/`](../bench/results/); everything else is an estimate to be replaced as measurements arrive.
 
 Status: started during the chunk 6 operational review; restarts, snapshots, monitoring and the divergence runbook updated with chunk 7. Sections marked **TBD** are placeholders for topics still to discuss.
 

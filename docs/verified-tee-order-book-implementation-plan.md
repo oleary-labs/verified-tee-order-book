@@ -106,7 +106,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Build the tools that every later chunk uses to measure and break the system.
 
-**Status.** Built. Gates pass locally; the cross-machine determinism gate is confirmed once CI runs on Linux x86_64. Results are in [`bench/results/chunk0`](bench/results/chunk0/results.md). The workload log holds abstract order intents (place, cancel, cancel-all, plus a fault marker) rather than wire types, which don't exist until chunk 1. An adapter in chunks 1 and 5 turns intents into signed, encrypted envelopes and realizes each fault.
+**Status.** Built. Gates pass locally; the cross-machine determinism gate is confirmed once CI runs on Linux x86_64. Results are in [`bench/results/chunk0`](../bench/results/chunk0/results.md). The workload log holds abstract order intents (place, cancel, cancel-all, plus a fault marker) rather than wire types, which don't exist until chunk 1. An adapter in chunks 1 and 5 turns intents into signed, encrypted envelopes and realizes each fault.
 
 **Build**
 
@@ -137,7 +137,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Freeze the wire formats and hashing that every other crate depends on.
 
-**Status.** Built; gates pass. The protocol hash (SHA-256 or BLAKE3) is still open, pending x86 spike numbers. Results are in [`bench/results/chunk1`](bench/results/chunk1/results.md).
+**Status.** Built; gates pass. The protocol hash (SHA-256 or BLAKE3) is still open, pending x86 spike numbers. Results are in [`bench/results/chunk1`](../bench/results/chunk1/results.md).
 
 **Build**
 
@@ -162,7 +162,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A single-threaded price-time book, correct and fast enough never to be the bottleneck.
 
-**Status.** Built; gates pass. 5–17M operations/s on one core across workload profiles, against a budget of 1M. Results are in [`bench/results/chunk2`](bench/results/chunk2/results.md).
+**Status.** Built; gates pass. 5–17M operations/s on one core across workload profiles, against a budget of 1M. Results are in [`bench/results/chunk2`](../bench/results/chunk2/results.md).
 
 **Build**
 
@@ -184,7 +184,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A pure `apply(state, FinalizedBlock)` with balances, nonces and deterministic rejections, which produces a per-block change set.
 
-**Status.** Built; gates pass. `apply` runs at 0.75–1.4M inputs/s without crypto or hashing, against a budget of 500k. It consumes pre-validated inputs; until chunk 5, a mock pre-validator in `adapter` turns workload orders into inputs. Results are in [`bench/results/chunk3`](bench/results/chunk3/results.md).
+**Status.** Built; gates pass. `apply` runs at 0.75–1.4M inputs/s without crypto or hashing, against a budget of 500k. It consumes pre-validated inputs; until chunk 5, a mock pre-validator in `adapter` turns workload orders into inputs. Results are in [`bench/results/chunk3`](../bench/results/chunk3/results.md).
 
 **Build**
 
@@ -208,7 +208,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** An incremental, history-independent sparse Merkle tree that stays within the hashing budget.
 
-**Status.** Built; gates pass. 0.05 of a core at 100k leaf changes/s, against a budget of 0.2; 156 bytes per leaf. Results are in [`bench/results/chunk4`](bench/results/chunk4/results.md).
+**Status.** Built; gates pass. 0.05 of a core at 100k leaf changes/s, against a budget of 0.2; 156 bytes per leaf. Results are in [`bench/results/chunk4`](../bench/results/chunk4/results.md).
 
 **Build**
 
@@ -235,7 +235,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Envelope decryption and order verification at the throughput the system needs, with every failure recorded.
 
-**Status.** Built; gates pass. Pre-validation runs at 15k per-order HPKE envelopes/s per core and 156k channel orders/s per core, reaching 697k/s for channel orders on 10 threads. Results are in [`bench/results/chunk5`](bench/results/chunk5/results.md).
+**Status.** Built; gates pass. Pre-validation runs at 15k per-order HPKE envelopes/s per core and 156k channel orders/s per core, reaching 697k/s for channel orders on 10 threads. Results are in [`bench/results/chunk5`](../bench/results/chunk5/results.md).
 
 **Build**
 
@@ -260,7 +260,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** The ingress and ordering design from the design doc, end to end with a notary set of one: a sequencer that pushes signed batches and issues receipts; a notary that persists batches, enforces the availability and inclusion rules and finalizes blocks of batch references; and a TD-side light client that treats the output exactly like Malachite's. The Malachite prototype's batch-design measurements (see the design doc) are the reference these are compared against.
 
-**Status.** Built; gates pass, including 10,000 seeded runs with random faults (375,660 decided heights, no TD divergence, nothing unavailable finalized, every transaction delivered). Consensus is modeled in the simulator, not run; Malachite arrives in chunk 12. Latency figures are modeled; CPU costs are measured. Results are in [`bench/results/chunk6`](bench/results/chunk6/results.md).
+**Status.** Built; gates pass, including 10,000 seeded runs with random faults (375,660 decided heights, no TD divergence, nothing unavailable finalized, every transaction delivered). Consensus is modeled in the simulator, not run; Malachite arrives in chunk 12. Latency figures are modeled; CPU costs are measured. Results are in [`bench/results/chunk6`](../bench/results/chunk6/results.md).
 
 **Build**
 
@@ -305,7 +305,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Replicas that agree, survive restarts, and catch divergence at the height where it happens.
 
-**Status.** Built; gates pass, including 10,000 seeded simulation runs with three replicas restarting from snapshots (some corrupted). The replica (`td-node`) is a sans-IO library run by tests and the simulator; a networked, pipelined process arrives with chunks 8 and 10. Restore takes 0.75 s at 1M live orders; under full load, a replica whose snapshot is 150 blocks old is caught up in about 13 s. At 10M live orders, writing a snapshot slows `apply` by about half while it runs. Results are in [`bench/results/chunk7`](bench/results/chunk7/results.md).
+**Status.** Built; gates pass, including 10,000 seeded simulation runs with three replicas restarting from snapshots (some corrupted). The replica (`td-node`) is a sans-IO library run by tests and the simulator; a networked, pipelined process arrives with chunks 8 and 10. Restore takes 0.75 s at 1M live orders; under full load, a replica whose snapshot is 150 blocks old is caught up in about 13 s. At 10M live orders, writing a snapshot slows `apply` by about half while it runs. Results are in [`bench/results/chunk7`](../bench/results/chunk7/results.md).
 
 **Build**
 
@@ -331,7 +331,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** A public feed that can be verified, and private per-account sessions.
 
-**Status.** Built; gates pass. `apply` produces the feed message and its hash is committed. Clients rebuild the TD's depth exactly, and catch tampering, gaps and relay history loss. No identifier appears in the feed. Sessions run over TLS 1.3 with a mock quote and connection-bound account authentication. The leakage study shows full L2 exposes 90% of orders in thin markets; top 5 levels with bucketed quantities published every second brings that under 6%. Results are in [`bench/results/chunk8`](bench/results/chunk8/results.md).
+**Status.** Built; gates pass. `apply` produces the feed message and its hash is committed. Clients rebuild the TD's depth exactly, and catch tampering, gaps and relay history loss. No identifier appears in the feed. Sessions run over TLS 1.3 with a mock quote and connection-bound account authentication. The leakage study shows full L2 exposes 90% of orders in thin markets; top 5 levels with bucketed quantities published every second brings that under 6%. Results are in [`bench/results/chunk8`](../bench/results/chunk8/results.md).
 
 **Build**
 
@@ -355,7 +355,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** The whole system running locally as real processes over real sockets, under load and under failure, with a UI to watch and drive it. It pulls forward the networked TD process that chunk 10 needs, and becomes chunk 10's harness.
 
-**Status.** Built; gates pass. `vtob-devnet up` runs the sequencer, 4 notaries, 3 TDs and a relay as separate processes, with a gateway, bots and a web UI. Under bot load, receipts take 18 ms p50 and finality 113–121 ms p50 on localhost, flat from 500 to 5,000 orders/s. SIGKILLing each role in turn loses no receipted order, and every role recovers within a second. Results are in [`bench/results/chunk8.5`](bench/results/chunk8.5/results.md).
+**Status.** Built; gates pass. `vtob-devnet up` runs the sequencer, 4 notaries, 3 TDs and a relay as separate processes, with a gateway, bots and a web UI. Under bot load, receipts take 18 ms p50 and finality 113–121 ms p50 on localhost, flat from 500 to 5,000 orders/s. SIGKILLing each role in turn loses no receipted order, and every role recovers within a second. Results are in [`bench/results/chunk8.5`](../bench/results/chunk8.5/results.md).
 
 **Build**
 
@@ -393,7 +393,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** The same `td-node` running inside GCP TDX, receiving keys only when attested.
 
-**Status.** Built; gates pass on GCP. TDs run a locked, reproducible image (Ubuntu 26.04, a UKI booted directly, a dm-verity root, no shells or SSH), built bit-identically on two VMs. A TD's firmware configuration and image are approved only after its event log checks out against the build. The policy accepts Google-endorsed firmware and checks Intel's latest TCB evaluation, with a dated exception for GCP hosts not yet patched to it. Boot to serving is 11.6 s after a restart. TDX costs under 5% on every stage's throughput, but adds about 25 µs to each round trip. Results are in [`bench/results/chunk9`](bench/results/chunk9/results.md).
+**Status.** Built; gates pass on GCP. TDs run a locked, reproducible image (Ubuntu 26.04, a UKI booted directly, a dm-verity root, no shells or SSH), built bit-identically on two VMs. A TD's firmware configuration and image are approved only after its event log checks out against the build. The policy accepts Google-endorsed firmware and checks Intel's latest TCB evaluation, with a dated exception for GCP hosts not yet patched to it. Boot to serving is 11.6 s after a restart. TDX costs under 5% on every stage's throughput, but adds about 25 µs to each round trip. Results are in [`bench/results/chunk9`](../bench/results/chunk9/results.md).
 
 **Build**
 

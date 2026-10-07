@@ -2,12 +2,13 @@
 
 A private, verifiable limit order book: matching runs deterministically inside Intel TDX trust domains, over encrypted orders that a sequencer batches and a BFT set of notaries finalizes.
 
-- [Design](verified-tee-order-book-design.md)
-- [Implementation plan](verified-tee-order-book-implementation-plan.md)
-- [Operations](verified-tee-order-book-operations.md)
-- [Trust assumptions](verified-tee-order-book-trust.md)
-- [Key custody (proposal)](verified-tee-order-book-custody.md)
-- [Settlement on Ethereum (proposal)](verified-tee-order-book-settlement.md)
+- [Design](docs/verified-tee-order-book-design.md)
+- [Implementation plan](docs/verified-tee-order-book-implementation-plan.md)
+- [Operations](docs/verified-tee-order-book-operations.md)
+- [Trust assumptions](docs/verified-tee-order-book-trust.md)
+- [Key custody (proposal)](docs/verified-tee-order-book-custody.md)
+- [Settlement on Ethereum (proposal)](docs/verified-tee-order-book-settlement.md)
+- [KMS design research (Oct 7)](docs/research-kms-design.md)
 - [Benchmark results](bench/results/)
 
 ## Status
