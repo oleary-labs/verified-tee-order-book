@@ -33,6 +33,7 @@ feed = { path = "crates/feed" }
 session = { path = "crates/session" }
 devnet = { path = "crates/devnet" }
 attest = { path = "crates/attest" }
+kms-identity = { path = "crates/kms-identity" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"

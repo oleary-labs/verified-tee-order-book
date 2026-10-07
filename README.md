@@ -9,6 +9,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 - [Key custody (proposal)](docs/verified-tee-order-book-custody.md)
 - [Settlement on Ethereum (proposal)](docs/verified-tee-order-book-settlement.md)
 - [KMS design research (Oct 7)](docs/research-kms-design.md)
+- [KMS identity spike: LMS end to end](docs/research-kms-identity-spike.md)
 - [Benchmark results](bench/results/)
 
 ## Status
@@ -77,9 +78,11 @@ It is a development network:
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
+| `crates/kms-identity` | KMS node identity (spike): an RFC 8554 LMS signer, the registry message format, the chain-as-counter signing state |
 | `crates/attest` | TDX attestation: configfs-tsm quotes, `dcap-qvl` verification against a policy, Google firmware endorsements, event-log replay, a mock for local runs |
 | `crates/session` | Per-account sessions over TLS 1.3, attested: balances, open orders, fills |
 | `crates/devnet` | Devnet roles as processes over TCP (local or on GCP), the KMS, a launcher, a gateway with a web UI, bots, and the image approval tool |
+| `contracts` | Foundry: the LMS verifier and KMS registry (spike), tested against the Rust signer through ffi |
 | `deploy/image` | The locked TD guest image (mkosi): a UKI with a dm-verity root and no way in |
 | `deploy/ansible` | GCP deployment: provisioning, reproducible image builds, deploys, approvals, TDX overhead runs |
 | `crates/sim` | Deterministic simulation of ingress, ordering, data availability and TD replicas |

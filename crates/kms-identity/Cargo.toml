@@ -1,0 +1,19 @@
+[package]
+name = "kms-identity"
+description = "KMS node identity with LMS hash-based signatures (RFC 8554): key generation, signing at an explicit leaf, the chain-as-counter rule, and the registry message format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sha2.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap.workspace = true
+
+[dev-dependencies]
+hbs-lms = "0.1.1"
+
+[lints]
+workspace = true
