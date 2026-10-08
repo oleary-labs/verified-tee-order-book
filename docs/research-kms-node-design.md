@@ -10,9 +10,9 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 | --- | --- |
 | Where a node runs | One process in a locked TEE image, built like the TD image: no shell, measured, configured by untrusted metadata. Everything the host provides (network, disk, Ethereum RPC) is untrusted I/O |
 | Epoch key | P-256. Pedersen DKG with proofs of possession (FROST's DKG, `frost-p256`); clients use standard HPKE `DHKEM(P-256, HKDF-SHA256)` |
-| What a node persists | Nothing secret on the host's disk unencrypted, and nothing it must trust: its identity seed and signing records are held by its peers, sealed |
-| One-time leaf safety | Peers witness every LMS leaf before it signs (fixes the spike's finding), plus a start margin |
-| Chain view | Block headers from a quorum of independent RPC sources; everything else proven against them with Merkle proofs |
+| What a node persists | Nothing secret on the host's disk unencrypted, and nothing it must trust: its identity key is held by its peers, sealed |
+| Node identity | Scheme 0 first: an ordinary Ethereum key (ECDSA), behind the registry's pluggable verifier. LMS (scheme 1, from the spike) is a later switch; it then needs peer-witnessed leaves |
+| Chain view | No single node's view decides anything that grants access: grants come from the epoch announcement that 2/3+1 nodes posted identically, and block headers are accepted only when t peers report the same hash. Revocations act on any evidence; outages fail closed |
 | Release to TDs | One attestation quote per release round, binding nonces from every node asked; each node seals its share to the TD; TDs reconstruct from an agreed release set |
 | Snapshot and blinding keys | Derived per epoch from the epoch secret; no separate long-lived keys |
 | Code shape | A sans-IO state machine (`kms-node`), driven by a thin I/O shell, like `td-node` |
@@ -21,18 +21,18 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 
 | Item | Lifetime | Where it lives | Recovery after a restart |
 | --- | --- | --- | --- |
-| LMS identity seed | Until rotation | Enclave memory; escrowed with peers, encrypted to the node's next attested boot | Re-fetched from t peers after attesting (below) |
-| LMS signing records (leaf, message hash) | Forever | Peers (witnesses); a local copy | Read back from peers; a start margin covers the rest |
+| Identity key (ECDSA now; an LMS seed later) | Until rotation | Enclave memory; escrowed with peers, encrypted to the node's next attested boot | Re-fetched from t peers after attesting (below) |
+| LMS signing records (leaf, message hash), once on LMS | Forever | Peers (witnesses); a local copy | Read back from peers; a start margin covers the rest |
 | Epoch transport key | One epoch | Enclave memory | Regenerated; the node skips the rest of the epoch's DKG duties |
 | Per-node layer keys (optional layers) | One epoch, or longer for large keys | Enclave memory | Regenerated at the next epoch |
 | DKG share for epoch e | Epoch e, plus the unblinding or retention period if one is set | Enclave memory; escrowed with peers only if retention is on | Lost shares are fine while at least t nodes hold theirs |
 | Public DKG transcript (commitments, verifying shares) | Epoch e | Anywhere; it is public | Re-fetched from any peer |
 | Ethereum account (gas only) | Long | Host side | Carries no authority: any account may submit a post |
 
-**Why peers hold the node's long-lived state.** TDX has no sealing key and no monotonic counter, and the host controls the disk. A node can't keep its identity seed across restarts on its own without trusting the host, and it can't prove to itself that its signing state wasn't rolled back. The KMS set is already a 2/3+1 group, so it can provide both:
+**Why peers hold the node's long-lived state.** TDX has no sealing key and no monotonic counter, and the host controls the disk. A node can't keep its identity key across restarts on its own without trusting the host. The KMS set is already a 2/3+1 group, so it can hold it instead:
 
-- **Seed escrow.** At first boot the node generates its seed inside the enclave, splits it t-of-n, and sends one share to each peer, sealed to that peer's transport key. Each peer stores its share alongside the node's ID and its allowed measurements. After a restart, the node attests to its peers (a quote binding a fresh wrapping key and its node ID), and each peer re-seals its share to the new instance. A host that restarts the node can't get the seed: it would need attested code.
-- **Witnessed leaves** (the spike's finding). Before signing with leaf q, the node asks peers to record `(node, q, H(message))`. A peer refuses a different message hash for the same node and leaf. The node signs only after t peers acknowledge. After any restart it asks peers for its highest recorded leaf. Two quorums of size t = floor(2n/3) + 1 overlap in more than n/3 nodes, so at least one honest peer refuses a conflicting reservation. A start margin (`kms_identity::node::START_MARGIN`) stays as a backstop.
+- **Key escrow.** At first boot the node generates its identity key inside the enclave, splits it t-of-n, and sends one share to each peer, sealed to that peer's transport key. Each peer stores its share alongside the node's ID and its allowed measurements. After a restart, the node attests to its peers (a quote binding a fresh wrapping key and its node ID), and each peer re-seals its share to the new instance. A host that restarts the node can't get the key: it would need attested code.
+- **Witnessed leaves, once identity moves to LMS** (the spike's finding). ECDSA, the starting scheme, is stateless and needs none of this. Before signing with leaf q, the node asks peers to record `(node, q, H(message))`. A peer refuses a different message hash for the same node and leaf. The node signs only after t peers acknowledge. After any restart it asks peers for its highest recorded leaf. Two quorums of size t = floor(2n/3) + 1 overlap in more than n/3 nodes, so at least one honest peer refuses a conflicting reservation. A start margin (`kms_identity::node::START_MARGIN`) stays as a backstop.
 
 **Where peers keep what they hold for others.** Escrowed shares and witness records live on each peer's own disk, encrypted under a key derived from that peer's identity seed, which its own peers can restore. A host can still roll back its node's copy, which makes that peer forget a reservation; a peer whose records were rolled back counts as faulty, and the threshold tolerates fewer than n/3 faulty peers. Rollback-proof records would need hosts to collude across the set.
 
@@ -44,7 +44,7 @@ If more than n − t nodes lose their state at once, the seeds can't be recovere
 flowchart LR
   subgraph TEE["KMS node (locked TEE image)"]
     SM["kms-node<br/>sans-IO state machine"]
-    ID["kms-identity<br/>LMS signer"]
+    ID["Identity<br/>ECDSA now, LMS later"]
     DKG["DKG<br/>frost-p256"]
     AT["attest<br/>quote verification"]
     CV["Chain view<br/>headers + proofs"]
@@ -59,8 +59,8 @@ flowchart LR
   T["Order-book TDs"]
   C["Clients"]
   SM <-->|"DKG, witnessing, escrow<br/>(TLS + transport-key auth)"| P
-  SM -->|"one LMS post per epoch<br/>(any gas account)"| R
-  CV -->|"headers from several RPCs,<br/>state by Merkle proof"| R
+  SM -->|"one identity-signed post per epoch<br/>(any gas account)"| R
+  CV -->|"own Ethereum node first;<br/>headers agreed with peers;<br/>state by Merkle proof"| R
   T -->|"release request: quote + nonces"| SM
   SM -->|"sealed share, layer keys"| T
   C -->|"announcement bytes, checked against chain"| SM
@@ -81,8 +81,7 @@ stateDiagram-v2
   Verify --> Complaint: a share fails verification
   Complaint --> Dkg1: rerun without the members the evidence names
   Verify --> Announce: shares verified; group key Y
-  Announce --> Witness: announcement bytes agreed
-  Witness --> Posted: t peers witnessed the leaf; post sent
+  Announce --> Posted: announcement bytes agreed; post signed and sent
   Posted --> Ready: 2/3+1 matching posts on chain
   Posted --> Failed: deadline passes without 2/3+1
   Failed --> [*]: epoch N's key extended once
@@ -99,8 +98,8 @@ stateDiagram-v2
 | DKG round 2 | Send each member its private share, encrypted on the authenticated channel (`part2`) | — |
 | Verify | Check every received share against its sender's commitments (`part3`); derive own share, verifying shares and Y | — |
 | Complaint | A bad or missing share produces signed evidence (the sender's signed round messages plus the failing check). Every honest node re-runs the DKG without the members the evidence names. At most two reruns; then the epoch fails | Within the DKG window |
-| Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, members sorted by node ID, every member's transport and layer keys, the threshold, Y and the hash of the DKG transcript | — |
-| Witness, post | Reserve the next LMS leaf with t peers, then post `H(announcement)` to the registry | Posts due by 75% |
+| Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, members sorted by node ID, every member's transport and layer keys, the threshold, **the allowed measurements and TCB rules for the epoch**, Y and the hash of the DKG transcript | — |
+| Post | Sign `H(announcement)` with the identity key and post it to the registry (on LMS: after t peers witness the leaf) | Posts due by 75% |
 | Ready | The announcement is valid once 2/3+1 members posted the same hash | — |
 | Serving | Release shares to attested TDs from the boundary on; serve announcement bytes to clients | Epoch N+1 |
 | Retired | Erase the share, or keep it (escrowed) for the retention or unblinding period, a registry parameter | After epoch N+1 |
@@ -140,12 +139,14 @@ Today's KMS also releases a snapshot key and a blinding key, which the research 
 
 ## Chain view inside the enclave
 
-The node must not trust its host's view of the registry (requirement S6): a host could present a stale chain that still lists a revoked measurement.
+The node must not trust its host's view of the registry (requirement S6): a host could present a stale chain that still lists a revoked measurement. A quorum of RPC providers per node isn't enough on its own. The KelpDAO exploit of April 2026 showed why: attackers poisoned two RPC nodes so they returned correct data to monitoring and false data to a verifier, then DDoS'd the external providers so the verifier failed over to the poisoned ones, and its single attestation unlocked $292M ([LayerZero's report](https://layerzero.network/blog/layerzero-labs-kelpdao-incident-report)). The same three weaknesses would apply here: failover to whatever answers, selective lies invisible to monitoring, and every node depending on the same few providers. So no single node's chain view may decide anything that grants access.
 
-- **Headers by quorum.** The node asks k independent RPC providers (configured in the image, so measured) for the latest finalized block header, and accepts a header only when at least m of them agree on its hash. Proposed: 2 of 3.
-- **State by proof.** Registry storage (members, measurements, parameters, posts) is read with `eth_getProof` and verified against the agreed header's state root. Only the header source is trusted; the rest is keccak and Merkle-Patricia proofs.
-- **Freshness.** A view older than a bound (proposed: 30 minutes) is refused, and the node stops releasing keys until it has a fresh one.
-- **Later:** an Ethereum light client inside the enclave would remove the RPC quorum, but sync-committee signatures are BLS, which is curve-based. The research doc's threat model says to keep the RPC quorum in any case.
+- **Grants come from the announcement, not the live view.** Each epoch's announcement commits to the membership, the threshold and the allowed measurements and TCB rules, and is valid only when 2/3+1 members post it identically. A node releases keys only to TDs whose measurement is in its epoch's *announced* set, and runs the DKG only with announced members. A node with a poisoned view builds a different announcement, isn't counted, and can't grant anything. Fooling the set means poisoning the views of t independent operators, which is the same bar as compromising the KMS.
+- **Headers agreed among peers.** Each node reads the latest finalized header from its own sources and signs `(block number, hash)` with its transport key. A node accepts a header once t members report the same hash. Registry state is then read with `eth_getProof` and checked against that header's state root, so the providers are trusted for nothing beyond the header, and the header is trusted only with peer agreement.
+- **Asymmetry: revocations act on any evidence.** Adding a member or a measurement needs the agreed view (and takes effect at the next epoch). Removing one, such as an urgently revoked measurement, takes effect as soon as any of the node's sources shows it. A poisoned view can therefore hide a revocation until the epoch ends, but never invent a grant.
+- **Fail closed.** If a node can't reach agreement on a fresh header (proposed: within 30 minutes of the chain's finalized head), it stops releasing and stops posting; it never falls back to fewer sources. TDs keep running on keys they hold. Availability depends on providers; safety doesn't.
+- **Independence is a membership rule.** Each KMS operator runs its own Ethereum node (execution and consensus clients) as its primary source, with at least one third-party provider not shared with another operator as a secondary. Governance admits members on that basis.
+- **Clients don't depend on RPC for the epoch key.** Each announcement also names the next epoch's membership, and is signed by 2/3+1 of the current members. A client pins a membership in the app, follows the chain of announcements from there and verifies the signatures itself, much as a light client follows validator sets, so a poisoned client RPC can't hand it an attacker's key. The registry stays the place announcements are published and members are governed.
 
 ## Channels and messages
 
@@ -168,7 +169,9 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | A node misbehaves in the DKG | Signed evidence identifies it; the DKG reruns without it; the evidence can go to governance |
 | No 2/3+1 matching posts by the deadline | No valid announcement for N+1. Epoch N's key is extended for at most one epoch, then the system stops accepting new sessions (the research doc's proposal) |
 | The chain view goes stale | The node stops releasing keys; TDs keep running on keys they hold |
-| A rolled-back node tries to reuse a leaf | Peers refuse to witness a different message for a recorded leaf; the node can't sign |
+| The chain view of fewer than t nodes is poisoned | Their announcements don't match and aren't counted; releases follow the announced set |
+| RPC providers are DoS'd | Nodes without an agreed fresh header stop releasing and posting (fail closed); TDs keep their keys; the next epoch may fail and extend the current key once |
+| A rolled-back node tries to reuse an LMS leaf (once on LMS) | Peers refuse to witness a different message for a recorded leaf; the node can't sign |
 | More than n − t nodes lose their state together | Their seeds are unrecoverable; they re-join through governance with new keys |
 
 ## Code plan
@@ -177,7 +180,7 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | --- | --- | --- |
 | Epoch state machine | `crates/kms-node` (new) | Sans-IO; events in, actions out; epoch, DKG and release logic |
 | DKG | `frost-p256` | `keys::dkg::{part1, part2, part3}`; identifiers from the membership snapshot |
-| Identity | `crates/kms-identity` (spike) | Add witnessed signing: `sign` takes the peers' acknowledgements |
+| Identity | `crates/kms-node` | Scheme 0: a secp256k1 ECDSA key (as an Ethereum address in the registry), escrowed with peers. LMS (`crates/kms-identity`, the spike) later, with witnessed signing |
 | Envelope suite | `crates/crypto` | Add HPKE `DHKEM(P-256)` beside X25519 (the `hpke` crate's `p256` feature), selected by the announcement's suite ID; session key derivation from a list of shared secrets |
 | Release, TD side | `crates/devnet/src/td_role.rs` | Release from t nodes; reconstruct and check against Y; sequence `ReleaseSet`; derive snapshot and blinding keys |
 | Registry reads | `crates/kms-node` | Header quorum plus `eth_getProof` verification |
@@ -188,10 +191,11 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 **Build order.**
 
 1. The state machine and DKG in simulation, with faults.
-2. Witnessed leaves and seed escrow.
+2. ECDSA identity (scheme 0) and its escrow with peers.
 3. Release to TDs in the devnet, with the P-256 envelope suite.
-4. Registry reads against anvil.
+4. Registry reads against anvil, with peer-agreed headers and the announcement-bound grant rule.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
+6. Later: LMS identity (scheme 1) with witnessed leaves, and the announcement chain in the client SDK.
 
 ## Parameters (not decided here)
 
@@ -201,6 +205,6 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | Membership snapshot, DKG start, posts due | 40%, 50%, 75% of the epoch | |
 | Threshold | floor(2n/3) + 1 | Same for release, witnessing and escrow |
 | DKG reruns per epoch | 2 | Then the epoch fails |
-| Chain view | 2 of 3 RPC sources; 30-minute freshness | |
+| Chain view | Own Ethereum node plus one unshared provider per operator; headers accepted at t matching peer reports; 30-minute freshness; fail closed | |
 | Retention after an epoch | 0 (erase) | Unblinding or regulatory retention sets this |
 | Continuing-TD release without a quote | Off | |
