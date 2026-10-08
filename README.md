@@ -79,7 +79,7 @@ It is a development network:
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
-| `crates/kms-node` | KMS node (in progress): the epoch state machine and DKG (P-256), the ECDSA identity and its escrow with peers, with a multi-node simulation under faults |
+| `crates/kms-node` | KMS node (in progress): the epoch state machine and DKG (P-256), the ECDSA identity (re-keyed on restart) and emergency epochs, with a multi-node simulation under faults |
 | `crates/kms-identity` | KMS node identity (spike): an RFC 8554 LMS signer, the registry message format, the chain-as-counter signing state |
 | `crates/attest` | TDX attestation: configfs-tsm quotes, `dcap-qvl` verification against a policy, Google firmware endorsements, event-log replay, a mock for local runs |
 | `crates/session` | Per-account sessions over TLS 1.3, attested: balances, open orders, fills |

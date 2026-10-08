@@ -7,9 +7,9 @@
 //! - [`sim`]: many nodes, a network and a registry, with faults.
 
 pub mod announce;
-pub mod escrow;
 pub mod identity;
 pub mod msg;
 pub mod node;
+pub mod rekey;
 pub mod rng;
 pub mod sim;

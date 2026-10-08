@@ -24,6 +24,13 @@ pub enum Kind {
     /// Replacing the node's identity key. `epoch` carries the node's
     /// rotation count, and `payload` the hash of the new (scheme, key).
     Rotate = 2,
+    /// The operator's standing authorization to replace the node's identity
+    /// key with a fresh one from an attested boot. `epoch` carries the
+    /// node's rotation count and `payload` is zero: the ticket can be signed
+    /// ahead of time, before the new key exists, so the node can re-key on
+    /// its own after a restart. Peers accept the new key only with an
+    /// attestation that binds it.
+    Rekey = 3,
 }
 
 pub struct Context {

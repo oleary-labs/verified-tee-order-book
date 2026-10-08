@@ -5,8 +5,10 @@
 //! - **Registry:** accepts a post only with a valid identity signature over
 //!   the registry digest, and at most one post per node per epoch; posts
 //!   become visible to every node after `block_ms`.
+//! - **Registry:** also takes re-keys (an operator ticket for the node's
+//!   next rotation, with the new key's attestation) and emergency epochs.
 //! - **Faults:** crashes (with optional restart, which loses all in-memory
-//!   state), and adversarial [`Behaviour`]s applied to a node's outgoing
+//!   state, the identity key included), and adversarial [`Behaviour`]s applied to a node's outgoing
 //!   actions: the node runs the honest code, and the simulation rewrites,
 //!   drops or adds what it sends.
 
@@ -18,10 +20,12 @@ use kms_identity::message::{Context, Kind};
 use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::escrow::Ticket;
+use kms_identity::ecdsa::EcdsaKey;
+
 use crate::identity::Identity;
-use crate::msg::{Body, Envelope, Epoch, NodeId, Wire};
-use crate::node::{Action, ChainView, Member, Node, Outcome, Params, Setup, identifier};
+use crate::msg::{Body, Envelope, Epoch, NodeId};
+use crate::node::{Action, Anchor, ChainView, Member, Node, Outcome, Params, Setup, identifier};
+use crate::rekey::Ticket;
 use crate::rng::SeededRng;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,11 +46,6 @@ pub enum Behaviour {
     FalseComplaint(NodeId),
     /// Posts a hash that isn't the agreed announcement.
     WrongPost,
-    /// As an escrow holder: keeps (and later returns) a corrupted share of
-    /// every owner's identity.
-    BadEscrow,
-    /// As an escrow holder: never answers a recovery request.
-    RefuseEscrow,
     /// Delivers its round-1 package to one honest node, just before the
     /// deadline, and to no one else: that node includes it, the rest
     /// exclude it, so their views diverge. Outside the timing assumption;
@@ -63,20 +62,28 @@ pub struct Crash {
 }
 
 /// How a crashed node comes back. It always comes back without its
-/// identity (TDX keeps nothing across a restart) and recovers it from peers.
+/// identity key (TDX keeps nothing across a restart) and re-keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Restart {
-    /// A valid ticket from its operator, the approved image, its disk.
+    /// The same approved image, with its operator's ticket.
     #[default]
-    Recover,
-    /// A ticket signed by some other key.
+    Rekey,
+    /// An upgraded image (also approved), with its operator's ticket.
+    Upgrade,
+    /// A ticket signed by some other key: the registry refuses it.
     BadTicket,
-    /// A ticket that expired before the restart.
-    ExpiredTicket,
-    /// An image whose measurement isn't approved.
+    /// A ticket for a later rotation: the registry refuses it.
+    WrongRotation,
+    /// An image whose measurement isn't approved: the registry takes the
+    /// key, but peers leave it out of the membership.
     WrongImage,
-    /// Valid, but its disk (the shares it held for others) is gone.
-    WipedDisk,
+}
+
+/// An emergency epoch, called at `at`: the next epoch starts `lead` later.
+#[derive(Clone, Copy, Debug)]
+pub struct Emergency {
+    pub at: u64,
+    pub lead: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +98,7 @@ pub struct Config {
     pub tick_ms: u64,
     pub behaviours: BTreeMap<NodeId, Behaviour>,
     pub crashes: Vec<Crash>,
+    pub emergencies: Vec<Emergency>,
 }
 
 impl Config {
@@ -105,6 +113,7 @@ impl Config {
             tick_ms: 20,
             behaviours: BTreeMap::new(),
             crashes: Vec::new(),
+            emergencies: Vec::new(),
         }
     }
 
@@ -121,10 +130,14 @@ impl Config {
 pub struct Report {
     /// Each node's outcomes at the end (restarted nodes: the last instance).
     pub outcomes: BTreeMap<NodeId, BTreeMap<Epoch, Outcome>>,
-    /// Each running node's address at the end (`None`: no identity).
-    pub identities: BTreeMap<NodeId, Option<Vec<u8>>>,
-    /// The registered addresses.
-    pub addresses: BTreeMap<NodeId, Vec<u8>>,
+    /// Each running node's own address at the end.
+    pub identities: BTreeMap<NodeId, Vec<u8>>,
+    /// The registry's members at the end.
+    pub members: Vec<Member>,
+    pub anchors: Vec<Anchor>,
+    /// For each epoch, how many running nodes still held a share of its key
+    /// just before it ended.
+    pub live_holders: BTreeMap<Epoch, usize>,
     /// Accepted posts.
     pub posts: BTreeMap<Epoch, BTreeMap<NodeId, [u8; 32]>>,
     pub messages: u64,
@@ -132,15 +145,17 @@ pub struct Report {
     pub log: Vec<String>,
 }
 
-fn operator(seed: u64, id: NodeId) -> crypto::sig::Keypair {
+fn operator(seed: u64, id: NodeId) -> EcdsaKey {
     let mut h = Sha256::new();
     h.update(b"sim operator");
     h.update(seed.to_le_bytes());
     h.update(id.to_le_bytes());
-    crypto::sig::Keypair::from_seed(h.finalize().into())
+    let id = Identity::from_seed(h.finalize().into());
+    EcdsaKey::from_bytes(&id.key().to_bytes()).expect("valid")
 }
 
 const APPROVED: [u8; 48] = [0xa1; 48];
+const UPGRADED: [u8; 48] = [0xa2; 48];
 
 fn quoter(seed: u64, measurement: [u8; 48]) -> attest::MockQuoter {
     let mut h = Sha256::new();
@@ -155,11 +170,12 @@ fn quoter(seed: u64, measurement: [u8; 48]) -> attest::MockQuoter {
     }
 }
 
-/// The policy KMS nodes hold each other's recovery attestations to.
+/// The policy KMS nodes hold each other's keys to: the current image and
+/// its upgrade.
 fn policy(seed: u64) -> attest::Policy {
     let q = quoter(seed, APPROVED);
     attest::Policy {
-        measurements: vec![q.measurement],
+        measurements: vec![q.measurement, quoter(seed, UPGRADED).measurement],
         tcb_statuses: vec![],
         mock_attestor: Some(q.key.public()),
         ..attest::Policy::default()
@@ -196,47 +212,45 @@ pub fn run(cfg: &Config) -> Report {
         .map(|id| Member {
             id,
             identity: Identity::from_seed(identity_seed(cfg.seed, id)).public(),
-            operator: operator(cfg.seed, id).public(),
+            operator: operator(cfg.seed, id).address().to_vec(),
+            rotations: 0,
+            evidence: None,
         })
         .collect();
     let mut chain = ChainView {
         members: members.clone(),
         policy: Sha256::digest(b"policy").into(),
+        anchors: Vec::new(),
         posts: BTreeMap::new(),
     };
-    // First boot: the node has its identity. A restart: it doesn't, and
-    // recovers it with its operator's ticket and an attestation.
-    let new_node = |id: NodeId, now: u64, instance: u64, restart: Option<(Restart, Option<Vec<u8>>)>| {
+    // First boot: the node has the key the registry was set up with. A
+    // restart: it makes a fresh one and re-keys with its operator's ticket
+    // for its next rotation.
+    let new_node = |id: NodeId, now: u64, instance: u64, restart: Option<(Restart, u64)>| {
         let seed = [
             cfg.seed.to_le_bytes(),
             u64::from(id).to_le_bytes(),
             instance.to_le_bytes(),
         ]
         .concat();
-        let (identity, ticket, measurement, disk) = match restart {
-            None => (
-                Some(Identity::from_seed(identity_seed(cfg.seed, id))),
-                None,
-                APPROVED,
-                None,
-            ),
-            Some((how, disk)) => {
+        let (identity, ticket, measurement) = match restart {
+            None => (Some(Identity::from_seed(identity_seed(cfg.seed, id))), None, APPROVED),
+            Some((how, rotation)) => {
                 let op = match how {
-                    Restart::BadTicket => crypto::sig::Keypair::from_seed([0xbd; 32]),
+                    Restart::BadTicket => EcdsaKey::from_bytes(&[0xbd; 32]).expect("valid"),
                     _ => operator(cfg.seed, id),
                 };
-                let not_after = if how == Restart::ExpiredTicket {
-                    now - 1
+                let rotation = if how == Restart::WrongRotation {
+                    rotation + 1
                 } else {
-                    now + 120_000
+                    rotation
                 };
-                let measurement = if how == Restart::WrongImage {
-                    [0xee; 48]
-                } else {
-                    APPROVED
+                let measurement = match how {
+                    Restart::WrongImage => [0xee; 48],
+                    Restart::Upgrade => UPGRADED,
+                    _ => APPROVED,
                 };
-                let disk = if how == Restart::WipedDisk { None } else { disk };
-                (None, Some(Ticket::issue(&op, id, not_after)), measurement, disk)
+                (None, Some(Ticket::issue(&op, &ctx, id, rotation)), measurement)
             }
         };
         Node::new(Setup {
@@ -249,7 +263,6 @@ pub fn run(cfg: &Config) -> Report {
             ctx: ctx.clone_ctx(),
             seed,
             now,
-            disk,
         })
     };
     let mut nodes: BTreeMap<NodeId, Node> = (0..cfg.n)
@@ -260,16 +273,17 @@ pub fn run(cfg: &Config) -> Report {
         n.set_chain(chain.clone());
     }
     let mut instances: BTreeMap<NodeId, u64> = BTreeMap::new();
-    let mut disks: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
     let mut q = Queue {
         heap: BinaryHeap::new(),
         seq: 0,
     };
-    let mut pending_posts: Vec<(u64, NodeId, Epoch, [u8; 32])> = Vec::new();
+    let mut pending = Pending::default();
     let mut report = Report {
         outcomes: BTreeMap::new(),
         identities: BTreeMap::new(),
-        addresses: members.iter().map(|m| (m.id, m.identity.clone())).collect(),
+        members: Vec::new(),
+        anchors: Vec::new(),
+        live_holders: BTreeMap::new(),
         posts: BTreeMap::new(),
         messages: 0,
         bytes: 0,
@@ -287,19 +301,55 @@ pub fn run(cfg: &Config) -> Report {
             if c.restart == Some(now) {
                 let inst = instances.entry(c.node).or_default();
                 *inst += 1;
-                let mut n = new_node(c.node, now, *inst, Some((c.how, disks.get(&c.node).cloned())));
+                let rotation = chain.members.iter().find(|m| m.id == c.node).map_or(0, |m| m.rotations);
+                let mut n = new_node(c.node, now, *inst, Some((c.how, rotation)));
                 n.set_chain(chain.clone());
                 nodes.insert(c.node, n);
-                report.log.push(format!("{now}: node {} restarted", c.node));
+                report
+                    .log
+                    .push(format!("{now}: node {} restarted ({:?})", c.node, c.how));
             }
         }
-        // Posts land in a block.
-        let (landed, waiting): (Vec<_>, Vec<_>) = pending_posts.drain(..).partition(|p| p.0 <= now);
-        pending_posts = waiting;
-        if !landed.is_empty() {
-            for (_, node, epoch, h) in landed {
-                chain.posts.entry(epoch).or_default().entry(node).or_insert(h);
+        // The registry: emergency epochs, then what lands in this block.
+        let mut changed = false;
+        for x in &cfg.emergencies {
+            if x.at == now {
+                let c = crate::node::epoch_of(&chain.anchors, cfg.params.epoch_ms, now);
+                let a = Anchor {
+                    epoch: c + 1,
+                    start: now + x.lead,
+                };
+                chain.anchors.push(a);
+                chain.posts.retain(|e, _| *e < a.epoch);
+                pending.posts.retain(|p| p.2 < a.epoch);
+                report
+                    .log
+                    .push(format!("{now}: emergency: epoch {} starts at {}", a.epoch, a.start));
+                changed = true;
             }
+        }
+        let (landed, waiting): (Vec<_>, Vec<_>) = pending.posts.drain(..).partition(|p| p.0 <= now);
+        pending.posts = waiting;
+        for (_, node, epoch, h) in landed {
+            chain.posts.entry(epoch).or_default().entry(node).or_insert(h);
+            changed = true;
+        }
+        let (landed, waiting): (Vec<_>, Vec<_>) = pending.rekeys.drain(..).partition(|r| r.0 <= now);
+        pending.rekeys = waiting;
+        for (_, node, address, ticket, evidence) in landed {
+            // Checked again as it lands: two copies of one ticket, one wins.
+            let Some(m) = chain.members.iter_mut().find(|m| m.id == node) else {
+                continue;
+            };
+            if ticket.node == node && ticket.valid(&ctx, &m.operator, m.rotations) {
+                m.identity = address;
+                m.rotations += 1;
+                m.evidence = Some(*evidence);
+                report.log.push(format!("{now}: registry: node {node} re-keyed"));
+                changed = true;
+            }
+        }
+        if changed {
             let ids: Vec<NodeId> = nodes.keys().copied().collect();
             for id in ids {
                 let acts = nodes.get_mut(&id).expect("node").set_chain(chain.clone());
@@ -309,8 +359,7 @@ pub fn run(cfg: &Config) -> Report {
                     acts,
                     &mut nodes,
                     &mut q,
-                    &mut pending_posts,
-                    &mut disks,
+                    &mut pending,
                     &chain,
                     now,
                     &mut rng,
@@ -325,16 +374,15 @@ pub fn run(cfg: &Config) -> Report {
             }
             q.heap.pop();
             if let Some(n) = nodes.get_mut(&to) {
-                let wire: Wire = borsh::from_slice(&bytes).expect("decodable");
-                let acts = n.handle(wire);
+                let env: Envelope = borsh::from_slice(&bytes).expect("decodable");
+                let acts = n.handle(env);
                 route(
                     cfg,
                     to,
                     acts,
                     &mut nodes,
                     &mut q,
-                    &mut pending_posts,
-                    &mut disks,
+                    &mut pending,
                     &chain,
                     now,
                     &mut rng,
@@ -352,13 +400,20 @@ pub fn run(cfg: &Config) -> Report {
                 acts,
                 &mut nodes,
                 &mut q,
-                &mut pending_posts,
-                &mut disks,
+                &mut pending,
                 &chain,
                 now,
                 &mut rng,
                 &mut report,
             );
+        }
+        let e = crate::node::epoch_of(&chain.anchors, cfg.params.epoch_ms, now);
+        if crate::node::epoch_of(&chain.anchors, cfg.params.epoch_ms, now + cfg.tick_ms) > e {
+            let live = nodes
+                .values()
+                .filter(|n| matches!(n.outcome(e), Some(Outcome::Ready { share: Some(_), .. })))
+                .count();
+            report.live_holders.insert(e, live);
         }
         now += cfg.tick_ms;
     }
@@ -366,6 +421,8 @@ pub fn run(cfg: &Config) -> Report {
         report.outcomes.insert(*id, n.outcomes().clone());
         report.identities.insert(*id, n.address());
     }
+    report.members = chain.members;
+    report.anchors = chain.anchors;
     report.posts = chain.posts;
     report
 }
@@ -388,12 +445,19 @@ fn delay(cfg: &Config, rng: &mut SeededRng) -> u64 {
     lo + rng.next_u64() % (hi - lo + 1)
 }
 
-fn deliver(cfg: &Config, q: &mut Queue, to: NodeId, env: &Envelope, at: u64, report: &mut Report) {
-    deliver_wire(cfg, q, to, &Wire::Msg(Box::new(env.clone())), at, report);
+/// What the registry has accepted but not yet included in a block.
+#[derive(Default)]
+struct Pending {
+    /// (lands at, node, epoch, announcement hash)
+    posts: Vec<(u64, NodeId, Epoch, [u8; 32])>,
+    rekeys: Vec<PendingRekey>,
 }
 
-fn deliver_wire(cfg: &Config, q: &mut Queue, to: NodeId, wire: &Wire, at: u64, report: &mut Report) {
-    let bytes = borsh::to_vec(wire).expect("encodable");
+/// (lands at, node, new address, ticket, evidence)
+type PendingRekey = (u64, NodeId, Vec<u8>, Ticket, Box<attest::Evidence>);
+
+fn deliver(cfg: &Config, q: &mut Queue, to: NodeId, env: &Envelope, at: u64, report: &mut Report) {
+    let bytes = borsh::to_vec(env).expect("encodable");
     report.messages += 1;
     report.bytes += bytes.len() as u64;
     let _ = cfg;
@@ -408,8 +472,7 @@ fn route(
     acts: Vec<Action>,
     nodes: &mut BTreeMap<NodeId, Node>,
     q: &mut Queue,
-    pending_posts: &mut Vec<(u64, NodeId, Epoch, [u8; 32])>,
-    disks: &mut BTreeMap<NodeId, Vec<u8>>,
+    pending: &mut Pending,
     chain: &ChainView,
     now: u64,
     rng: &mut SeededRng,
@@ -420,13 +483,25 @@ fn route(
     for act in acts {
         match act {
             Action::Log(s) => report.log.push(format!("{now}: {s}")),
-            Action::Persist(blob) => {
-                disks.insert(from, blob);
-            }
-            Action::Recover(req) => {
-                let wire = Wire::Recover(req);
-                for to in &all {
-                    deliver_wire(cfg, q, *to, &wire, now + delay(cfg, rng), report);
+            Action::Rekey {
+                node,
+                address,
+                ticket,
+                evidence,
+            } => {
+                // The registry checks the ticket (it can't check the quote;
+                // peers do). Duplicates are settled when they land.
+                let Some(m) = chain.members.iter().find(|m| m.id == node) else {
+                    continue;
+                };
+                if ticket.node == node && ticket.valid(&context(), &m.operator, m.rotations) {
+                    pending
+                        .rekeys
+                        .push((now + cfg.block_ms, node, address, ticket, evidence));
+                } else {
+                    report
+                        .log
+                        .push(format!("{now}: registry: node {node}'s ticket refused"));
                 }
             }
             Action::Post {
@@ -449,9 +524,9 @@ fn route(
                 };
                 let d = kms_identity::message::digest(&context(), node, Kind::Post, epoch, &announcement);
                 let already = chain.posts.get(&epoch).is_some_and(|p| p.contains_key(&node))
-                    || pending_posts.iter().any(|p| p.1 == node && p.2 == epoch);
+                    || pending.posts.iter().any(|p| p.1 == node && p.2 == epoch);
                 if Identity::verify(&m.identity, &d, &signature) && !already {
-                    pending_posts.push((now + cfg.block_ms, node, epoch, announcement));
+                    pending.posts.push((now + cfg.block_ms, node, epoch, announcement));
                 }
             }
             Action::Broadcast(env) => {
@@ -503,26 +578,6 @@ fn route(
             }
             Action::Send { to, env } => {
                 let mut env = env;
-                // Holder misbehaviour, seen from the owner's side: a refusing
-                // holder never answers; a bad one stored a corrupted share.
-                if let Body::EscrowShare { .. } = env.body
-                    && behaviour == Behaviour::RefuseEscrow
-                {
-                    continue;
-                }
-                if let Body::EscrowPut { owner, version, share } = env.body.clone()
-                    && *cfg.behaviour(to) == Behaviour::BadEscrow
-                {
-                    let mut bad = share;
-                    let at = bad.len() - 40;
-                    bad[at] ^= 1;
-                    let n = nodes.get_mut(&from).expect("node");
-                    env = n.envelope(Body::EscrowPut {
-                        owner,
-                        version,
-                        share: bad,
-                    });
-                }
                 if let Body::Round2 {
                     target,
                     attempt,

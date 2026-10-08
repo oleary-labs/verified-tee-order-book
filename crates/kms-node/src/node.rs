@@ -25,6 +25,20 @@
 //! 4. **Ready** once t members posted the same hash; **failed** if none did
 //!    by the deadline, in which case epoch e's key is extended once.
 //!
+//! **Schedule.** Epoch e+1's DKG runs in a window that ends when e+1
+//! starts ([`Params`] gives each step as a lead time before that start).
+//! Epochs follow the registry's schedule: fixed-length epochs from the last
+//! anchor. An **emergency epoch** (a registry call, say after a security
+//! upgrade) adds an anchor: epoch c+1 starts `lead` from now, and whatever
+//! the nodes had agreed for c+1 or later is dropped and generated afresh.
+//!
+//! **Identity.** A node's identity key doesn't survive a restart (TDX keeps
+//! nothing). A restarted node makes a fresh key and registers it with its
+//! operator's pre-signed ticket and an attestation binding the key
+//! ([`crate::rekey`]). Until the registry shows the new key it takes no
+//! part; peers leave out of the membership snapshot any member whose
+//! registered key isn't attested to their policy.
+//!
 //! Safety doesn't depend on timing: an epoch is ready only on t identical
 //! posts, and the registry takes one post per node per epoch, so there is at
 //! most one valid announcement. Liveness assumes messages arrive within a
@@ -42,19 +56,21 @@ use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::announce::Announcement;
-use crate::escrow::{self, Ticket};
 use crate::identity::Identity;
-use crate::msg::{Body, Envelope, Epoch, NodeId, RecoverRequest, TransportCert, Wire};
+use crate::msg::{Body, Envelope, Epoch, NodeId, TransportCert};
+use crate::rekey::{self, Ticket};
 use crate::rng::SeededRng;
 
-/// Timing within an epoch, in milliseconds from its start.
+/// Timing, in milliseconds. Each step of generating epoch e's key is a
+/// lead time before e starts, so the same window serves a scheduled epoch
+/// and an emergency one.
 #[derive(Clone, Debug)]
 pub struct Params {
     pub epoch_ms: u64,
     /// When the membership for the next epoch is fixed.
-    pub snapshot_at: u64,
+    pub snapshot_lead: u64,
     /// When attempt 0 of the DKG starts.
-    pub dkg_at: u64,
+    pub dkg_lead: u64,
     /// Length of each DKG round. Liveness needs messages (and their echoes)
     /// to arrive within one.
     pub round_ms: u64,
@@ -64,24 +80,41 @@ pub struct Params {
     /// node, whose view diverged.
     pub max_attempts: u8,
     /// Posts after this are too late.
-    pub post_by: u64,
+    pub post_lead: u64,
     /// No valid announcement by this point fails the epoch.
-    pub ready_by: u64,
+    pub ready_lead: u64,
     /// How long a share is kept after its epoch ends (0: erased at once).
     pub retention_ms: u64,
 }
 
 impl Params {
-    /// The research doc's proportions for a given epoch length.
+    /// The research doc's proportions for a given epoch length: snapshot at
+    /// 40% of the previous epoch, DKG at 50%, posts by 75%, ready by 95%.
     pub fn for_epoch(epoch_ms: u64, round_ms: u64) -> Params {
         Params {
             epoch_ms,
-            snapshot_at: epoch_ms * 40 / 100,
-            dkg_at: epoch_ms * 50 / 100,
+            snapshot_lead: epoch_ms * 60 / 100,
+            dkg_lead: epoch_ms * 50 / 100,
             round_ms,
             max_attempts: 3,
-            post_by: epoch_ms * 75 / 100,
-            ready_by: epoch_ms * 95 / 100,
+            post_lead: epoch_ms * 25 / 100,
+            ready_lead: epoch_ms * 5 / 100,
+            retention_ms: 0,
+        }
+    }
+
+    /// A fixed window of `window_ms` before each epoch, whatever its
+    /// length (for long epochs, where an emergency epoch shouldn't wait
+    /// most of a day).
+    pub fn windowed(epoch_ms: u64, round_ms: u64, window_ms: u64) -> Params {
+        Params {
+            epoch_ms,
+            snapshot_lead: window_ms,
+            dkg_lead: window_ms * 5 / 6,
+            round_ms,
+            max_attempts: 3,
+            post_lead: window_ms * 5 / 12,
+            ready_lead: window_ms / 12,
             retention_ms: 0,
         }
     }
@@ -92,8 +125,21 @@ pub struct Member {
     pub id: NodeId,
     /// The identity key as the registry knows it (scheme 0: an address).
     pub identity: Vec<u8>,
-    /// The operator's key, which authorizes recovering this node's identity.
-    pub operator: types::PublicKey,
+    /// The operator's address, which signs re-key tickets.
+    pub operator: Vec<u8>,
+    /// Re-keys so far (the next ticket's rotation number).
+    pub rotations: u64,
+    /// The attestation registered with the key (`None`: registered by the
+    /// admin at genesis).
+    pub evidence: Option<attest::Evidence>,
+}
+
+/// The registry's schedule: from `start`, epoch `epoch` and its successors
+/// follow every `epoch_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub epoch: Epoch,
+    pub start: u64,
 }
 
 /// What the node knows of the registry (fed by the shell; step 4 makes
@@ -102,7 +148,10 @@ pub struct Member {
 pub struct ChainView {
     pub members: Vec<Member>,
     pub policy: [u8; 32],
-    /// Accepted posts: epoch => node => announcement hash.
+    /// Emergency epochs, in order (none: epoch e starts at e * epoch_ms).
+    pub anchors: Vec<Anchor>,
+    /// Accepted posts: epoch => node => announcement hash. An emergency
+    /// anchor voids the posts for its epoch and later.
     pub posts: BTreeMap<Epoch, BTreeMap<NodeId, [u8; 32]>>,
 }
 
@@ -121,10 +170,14 @@ pub enum Action {
         announcement: [u8; 32],
         signature: Vec<u8>,
     },
-    /// Ask every other member for this node's escrowed identity shares.
-    Recover(Box<RecoverRequest>),
-    /// Write this blob (encrypted) to the node's own disk, replacing the last.
-    Persist(Vec<u8>),
+    /// Register a fresh identity key (after a restart): any account may
+    /// submit it; the ticket authorizes it, the evidence attests it.
+    Rekey {
+        node: NodeId,
+        address: Vec<u8>,
+        ticket: Ticket,
+        evidence: Box<attest::Evidence>,
+    },
     Log(String),
 }
 
@@ -161,7 +214,6 @@ struct Seen1 {
 }
 
 struct Run {
-    target: Epoch,
     members: Vec<Member>,
     t: u16,
     eligible: BTreeSet<NodeId>,
@@ -184,43 +236,25 @@ struct Run {
     posted: bool,
 }
 
-struct Recovery {
-    wrap: crypto::wrap::WrapKey,
-    wrap_pub: [u8; 32],
-    last_sent: Option<u64>,
-    /// holder => (version, share)
-    shares: BTreeMap<NodeId, (u64, Vec<u8>)>,
-}
-
-struct Escrow {
-    version: u64,
-    holders: Vec<NodeId>,
-    shares: BTreeMap<NodeId, Vec<u8>>,
-    /// The epoch the shares were last (re)sent in.
-    sent_in: Epoch,
-}
-
-/// How long a recovering node waits before asking again.
-const RECOVER_RETRY_MS: u64 = 2_000;
+/// How long a node waits for its re-key to land before sending it again.
+const REKEY_RETRY_MS: u64 = 5_000;
 
 /// What a node starts with.
 pub struct Setup {
     pub me: NodeId,
     pub params: Params,
-    /// `Some` on first boot; `None` after a restart (recovered from peers).
+    /// `Some`: the key the registry already has (genesis). `None`: a
+    /// restart; the node makes a fresh key and re-keys with `ticket`.
     pub identity: Option<Identity>,
-    /// The operator's authorization to recover (needed when `identity` is
-    /// `None`).
+    /// The operator's standing ticket for the node's next rotation.
     pub ticket: Option<Ticket>,
-    /// Quotes this instance, for recovery requests.
+    /// Quotes this instance, binding its new key.
     pub quoter: Option<Box<dyn attest::Quoter>>,
-    /// What a peer's recovery attestation must satisfy.
+    /// What a member's attestation must satisfy.
     pub policy: attest::Policy,
     pub ctx: Context,
     pub seed: Vec<u8>,
     pub now: u64,
-    /// What the node last persisted (encrypted under its identity).
-    pub disk: Option<Vec<u8>>,
 }
 
 pub fn identifier(node: NodeId) -> Identifier {
@@ -234,19 +268,15 @@ pub fn threshold(n: usize) -> u16 {
 pub struct Node {
     pub me: NodeId,
     params: Params,
-    identity: Option<Identity>,
+    identity: Identity,
     ticket: Option<Ticket>,
     quoter: Option<Box<dyn attest::Quoter>>,
     policy: attest::Policy,
-    wrap_rng: crypto::rng::TestRng,
-    recovery: Option<Recovery>,
-    /// Escrow shares this node holds for others: owner => (version, share).
-    held: BTreeMap<NodeId, (u64, Vec<u8>)>,
-    disk: Option<Vec<u8>>,
-    escrow: Option<Escrow>,
-    recovered_version: u64,
-    /// Transport certificates already checked: (node, epoch, key).
-    certs: BTreeSet<(NodeId, Epoch, types::PublicKey)>,
+    rekey_sent: Option<u64>,
+    /// Members' attested keys, checked once: (node, key) => verdict.
+    attested: BTreeMap<(NodeId, Vec<u8>), bool>,
+    /// Transport certificates already checked against an identity.
+    certs: BTreeSet<[u8; 32]>,
     ctx: Context,
     rng: SeededRng,
     now: u64,
@@ -263,20 +293,16 @@ pub struct Node {
 impl Node {
     pub fn new(s: Setup) -> Node {
         let mut rng = SeededRng::new(&s.seed);
-        let wrap_rng = crypto::rng::TestRng::new(&rng.bytes32());
+        let identity = s.identity.unwrap_or_else(|| Identity::from_seed(rng.bytes32()));
         Node {
             me: s.me,
             params: s.params,
-            identity: s.identity,
+            identity,
             ticket: s.ticket,
             quoter: s.quoter,
             policy: s.policy,
-            wrap_rng,
-            recovery: None,
-            held: BTreeMap::new(),
-            disk: s.disk,
-            escrow: None,
-            recovered_version: 0,
+            rekey_sent: None,
+            attested: BTreeMap::new(),
             certs: BTreeSet::new(),
             ctx: s.ctx,
             rng,
@@ -291,14 +317,15 @@ impl Node {
         }
     }
 
-    /// This node's address, once it has its identity.
-    pub fn address(&self) -> Option<Vec<u8>> {
-        self.identity.as_ref().map(Identity::public)
+    /// This node's address (its identity key).
+    pub fn address(&self) -> Vec<u8> {
+        self.identity.public()
     }
 
-    /// Owners whose escrow shares this node holds.
-    pub fn holding(&self) -> Vec<NodeId> {
-        self.held.keys().copied().collect()
+    /// Whether the registry shows this node's current key.
+    pub fn registered(&self) -> bool {
+        let me = self.address();
+        self.chain.members.iter().any(|m| m.id == self.me && m.identity == me)
     }
 
     pub fn outcome(&self, epoch: Epoch) -> Option<&Outcome> {
@@ -311,22 +338,104 @@ impl Node {
 
     /// The registry view changed (new posts, membership).
     pub fn set_chain(&mut self, view: ChainView) -> Vec<Action> {
+        if view.anchors != self.chain.anchors
+            && let Some(a) = view.anchors.last().copied()
+        {
+            // An emergency epoch: what was agreed for it, or later, is void.
+            self.runs.retain(|e, _| *e < a.epoch);
+            self.outcomes.retain(|e, _| *e < a.epoch);
+            self.log(format!("emergency: epoch {} starts at {}", a.epoch, a.start));
+        }
         self.chain = view;
         self.check_ready();
         std::mem::take(&mut self.out)
     }
 
     fn epoch_of(&self, t: u64) -> Epoch {
-        t / self.params.epoch_ms
+        epoch_of(&self.chain.anchors, self.params.epoch_ms, t)
     }
 
     fn epoch_start(&self, e: Epoch) -> u64 {
-        e * self.params.epoch_ms
+        epoch_start(&self.chain.anchors, self.params.epoch_ms, e)
     }
 
     /// Start of attempt `k` of the DKG for `target` (which runs in target-1).
     fn attempt_start(&self, target: Epoch, k: u8) -> u64 {
-        self.epoch_start(target - 1) + self.params.dkg_at + u64::from(k) * 3 * self.params.round_ms
+        (self.epoch_start(target) + u64::from(k) * 3 * self.params.round_ms).saturating_sub(self.params.dkg_lead)
+    }
+
+    /// Whether a member's registered key is attested (to this node's
+    /// policy, at the time it was registered).
+    fn is_attested(&mut self, m: &Member) -> bool {
+        let Some(evidence) = &m.evidence else { return true };
+        let key = (m.id, m.identity.clone());
+        if let Some(v) = self.attested.get(&key) {
+            return *v;
+        }
+        let rd = rekey::report_data(&self.ctx, m.id, &m.identity);
+        let ok = match attest::verify(evidence, &self.policy, &rd, self.now / 1000) {
+            Ok(_) => true,
+            Err(e) => {
+                self.log(format!("member {}: key not attested: {e:?}", m.id));
+                false
+            }
+        };
+        self.attested.insert(key, ok);
+        ok
+    }
+
+    /// Checks a transport certificate against an identity, once per
+    /// (identity, certificate): an ECDSA recovery per message would dominate.
+    fn cert_ok(&mut self, identity: &[u8], cert: &TransportCert) -> bool {
+        let mut h = Sha256::new();
+        h.update(identity);
+        h.update(borsh::to_vec(cert).expect("encodable"));
+        let id: [u8; 32] = h.finalize().into();
+        if self.certs.contains(&id) {
+            return true;
+        }
+        let ok = Identity::verify(
+            identity,
+            &TransportCert::message(cert.node, cert.epoch, &cert.key),
+            &cert.sig,
+        );
+        if ok {
+            self.certs.insert(id);
+        }
+        ok
+    }
+
+    /// A restarted node registers its fresh key, and asks again until the
+    /// registry shows it.
+    fn rekey_tick(&mut self) {
+        if self.chain.members.is_empty() || self.rekey_sent.is_some_and(|t| self.now < t + REKEY_RETRY_MS) {
+            return;
+        }
+        let Some(ticket) = self.ticket.clone() else {
+            if self.rekey_sent.is_none() {
+                self.log("not registered and no ticket: waiting for the operator".into());
+                self.rekey_sent = Some(self.now);
+            }
+            return;
+        };
+        let address = self.address();
+        let rd = rekey::report_data(&self.ctx, self.me, &address);
+        let evidence = match self.quoter.as_ref().map(|q| q.evidence(rd)) {
+            Some(Ok(e)) => e,
+            Some(Err(e)) => {
+                self.log(format!("re-key: quoting failed: {e}"));
+                return;
+            }
+            None => return,
+        };
+        self.rekey_sent = Some(self.now);
+        self.log(format!("re-keying (rotation {})", ticket.rotation));
+        self.out.push(Action::Rekey {
+            node: self.me,
+            address,
+            ticket,
+            evidence: Box::new(evidence),
+        });
     }
 
     fn log(&mut self, s: String) {
@@ -338,11 +447,7 @@ impl Node {
         if !self.keys.contains_key(&e) {
             let seed = self.rng.bytes32();
             let key = Keypair::from_seed(seed).public();
-            let sig = self
-                .identity
-                .as_ref()
-                .expect("only a node with its identity signs")
-                .sign(&TransportCert::message(self.me, e, &key));
+            let sig = self.identity.sign(&TransportCert::message(self.me, e, &key));
             let cert = TransportCert {
                 node: self.me,
                 epoch: e,
@@ -372,23 +477,18 @@ impl Node {
     /// Signs a registry post. Public for the simulation's adversarial nodes.
     pub fn sign_post(&self, epoch: Epoch, announcement: [u8; 32]) -> Vec<u8> {
         let d = kms_identity::message::digest(&self.ctx, self.me, Kind::Post, epoch, &announcement);
-        self.identity
-            .as_ref()
-            .expect("only a node with its identity posts")
-            .sign(&d)
+        self.identity.sign(&d)
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
         self.now = now;
-        if self.identity.is_none() {
-            self.recover_tick();
+        if !self.registered() {
+            self.rekey_tick();
             return std::mem::take(&mut self.out);
         }
-        self.maybe_escrow();
-        let e = self.epoch_of(now);
-        let off = now - self.epoch_start(e);
-        let target = e + 1;
-        if off >= self.params.snapshot_at && !self.runs.contains_key(&target) && !self.outcomes.contains_key(&target) {
+        let target = self.epoch_of(now) + 1;
+        let snapshot = self.epoch_start(target).saturating_sub(self.params.snapshot_lead);
+        if now >= snapshot && !self.runs.contains_key(&target) && !self.outcomes.contains_key(&target) {
             self.start_run(target);
         }
         let targets: Vec<Epoch> = self.runs.keys().copied().collect();
@@ -401,7 +501,12 @@ impl Node {
     }
 
     fn start_run(&mut self, target: Epoch) {
-        let mut members = self.chain.members.clone();
+        let mut members = Vec::new();
+        for m in self.chain.members.clone() {
+            if self.is_attested(&m) {
+                members.push(m);
+            }
+        }
         members.sort_by_key(|m| m.id);
         if !members.iter().any(|m| m.id == self.me) {
             return;
@@ -413,7 +518,6 @@ impl Node {
         self.runs.insert(
             target,
             Run {
-                target,
                 eligible: members.iter().map(|m| m.id).collect(),
                 members,
                 t,
@@ -735,7 +839,7 @@ impl Node {
     }
 
     fn maybe_post(&mut self, target: Epoch) {
-        let deadline = self.epoch_start(target - 1) + self.params.post_by;
+        let deadline = self.epoch_start(target).saturating_sub(self.params.post_lead);
         let run = &self.runs[&target];
         if run.posted || self.now > deadline {
             return;
@@ -780,7 +884,7 @@ impl Node {
                     },
                 );
                 self.log(format!("epoch {target}: ready (holder: {holder})"));
-            } else if self.now >= self.epoch_start(target - 1) + self.params.ready_by {
+            } else if self.now >= self.epoch_start(target).saturating_sub(self.params.ready_lead) {
                 let outcome = match self.outcomes.get(&(target - 1)) {
                     Some(Outcome::Ready { .. }) => Outcome::Extended { from: target - 1 },
                     _ => Outcome::Failed,
@@ -793,11 +897,12 @@ impl Node {
 
     fn retire(&mut self) {
         let now = self.now;
-        let (len, keep) = (self.params.epoch_ms, self.params.retention_ms);
+        let keep = self.params.retention_ms;
+        let ends: BTreeMap<Epoch, u64> = self.outcomes.keys().map(|e| (*e, self.epoch_start(e + 1))).collect();
         for (e, o) in self.outcomes.iter_mut() {
             if let Outcome::Ready { share, .. } = o
                 && share.is_some()
-                && now >= (e + 1) * len + keep
+                && now >= ends[e] + keep
             {
                 *share = None;
             }
@@ -812,279 +917,46 @@ impl Node {
     }
 
     /// A message from the network.
-    pub fn handle(&mut self, wire: Wire) -> Vec<Action> {
-        match wire {
-            Wire::Recover(req) => self.on_recover_request(*req),
-            Wire::Msg(env) => match env.body.clone() {
-                Body::Echo(inner) => self.accept(*inner),
-                Body::EscrowPut { .. } | Body::EscrowShare { .. } => self.on_escrow(*env),
-                _ => self.accept(*env),
-            },
+    pub fn handle(&mut self, env: Envelope) -> Vec<Action> {
+        match env.body.clone() {
+            Body::Echo(inner) => self.accept(*inner),
+            _ => self.accept(env),
         }
         std::mem::take(&mut self.out)
     }
 
-    /// Checks a transport certificate against a member's identity (cached:
-    /// recovering an ECDSA key per message would dominate).
-    fn cert_ok(&mut self, identity: &[u8], cert: &TransportCert) -> bool {
-        let key = (cert.node, cert.epoch, cert.key);
-        if self.certs.contains(&key) {
-            return true;
-        }
-        let ok = Identity::verify(
-            identity,
-            &TransportCert::message(cert.node, cert.epoch, &cert.key),
-            &cert.sig,
-        );
-        if ok {
-            self.certs.insert(key);
-        }
-        ok
-    }
-
-    /// An escrow message: from a member, with a certificate for the current
-    /// (or an adjacent) epoch.
-    fn escrow_authentic(&mut self, env: &Envelope) -> bool {
-        let Some(m) = self.chain.members.iter().find(|m| m.id == env.from).cloned() else {
-            return false;
-        };
-        let e = self.epoch_of(self.now);
-        env.cert.node == env.from
-            && env.cert.epoch + 1 >= e
-            && env.cert.epoch <= e + 1
-            && self.cert_ok(&m.identity, &env.cert)
-            && crypto::sig::verify(&env.cert.key, &Envelope::signing_message(env.from, &env.body), &env.sig)
-    }
-
-    fn on_escrow(&mut self, env: Envelope) {
-        if !self.escrow_authentic(&env) {
-            return;
-        }
-        match env.body {
-            Body::EscrowPut { owner, version, share } if owner == env.from && self.identity.is_some() => {
-                if self.held.get(&owner).is_none_or(|(v, _)| *v <= version) {
-                    self.held.insert(owner, (version, share));
-                    self.persist();
-                }
-            }
-            Body::EscrowShare {
-                owner,
-                version,
-                enc,
-                sealed,
-            } if owner == self.me => {
-                let Some(r) = self.recovery.as_mut() else { return };
-                let aad = escrow_aad(owner, version);
-                if let Ok(share) = r.wrap.open(escrow::SEAL_INFO, &aad, &enc, &sealed) {
-                    r.shares.insert(env.from, (version, share));
-                    self.try_finish_recovery();
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn persist(&mut self) {
-        let Some(id) = self.identity.as_ref() else { return };
-        let plain = borsh::to_vec(&self.held).expect("encodable");
-        let sealed = escrow::seal_store(id.key(), &plain, &mut self.rng);
-        self.out.push(Action::Persist(sealed));
-    }
-
-    /// Splits this node's identity among the other members, when it hasn't
-    /// for the current membership; re-sends the shares once per epoch, so a
-    /// peer that was down gets its share.
-    fn maybe_escrow(&mut self) {
-        let mut others: Vec<NodeId> = self
-            .chain
-            .members
-            .iter()
-            .map(|m| m.id)
-            .filter(|id| *id != self.me)
-            .collect();
-        others.sort();
-        if others.is_empty() {
-            return;
-        }
-        let e = self.epoch_of(self.now);
-        let fresh = self.escrow.as_ref().is_none_or(|x| x.holders != others);
-        if fresh {
-            let version = self.escrow.as_ref().map_or(self.recovered_version, |x| x.version) + 1;
-            let min = escrow::threshold(self.chain.members.len());
-            let id = self.identity.as_ref().expect("checked");
-            let shares = escrow::split(id.key(), &others, min, &mut self.rng);
-            self.escrow = Some(Escrow {
-                version,
-                holders: others,
-                shares,
-                sent_in: e,
-            });
-            self.log(format!("escrowed identity (version {version}, {min} needed)"));
-        } else if self.escrow.as_ref().is_some_and(|x| x.sent_in == e) {
-            return;
-        }
-        let x = self.escrow.as_mut().expect("set");
-        x.sent_in = e;
-        let (version, shares) = (x.version, x.shares.clone());
-        for (to, share) in shares {
-            let env = self.envelope(Body::EscrowPut {
-                owner: self.me,
-                version,
-                share,
-            });
-            self.out.push(Action::Send { to, env });
-        }
-    }
-
-    /// A node without its identity asks its peers, with an attestation and
-    /// its operator's ticket, until enough of them answer.
-    fn recover_tick(&mut self) {
-        if self.chain.members.is_empty() {
-            return;
-        }
-        let (Some(ticket), Some(_)) = (self.ticket.clone(), self.quoter.as_ref()) else {
-            return;
-        };
-        if self.recovery.is_none() {
-            let wrap = crypto::wrap::WrapKey::from_seed(&self.rng.bytes32());
-            let wrap_pub = wrap.public();
-            self.recovery = Some(Recovery {
-                wrap,
-                wrap_pub,
-                last_sent: None,
-                shares: BTreeMap::new(),
-            });
-        }
-        let r = self.recovery.as_ref().expect("set");
-        if r.last_sent.is_some_and(|t| self.now < t + RECOVER_RETRY_MS) {
-            return;
-        }
-        let wrap_key = r.wrap_pub;
-        let rd = escrow::report_data(self.me, &wrap_key, &ticket);
-        let evidence = match self.quoter.as_ref().expect("checked").evidence(rd) {
-            Ok(e) => e,
-            Err(e) => {
-                self.log(format!("recovery: quoting failed: {e}"));
-                return;
-            }
-        };
-        self.recovery.as_mut().expect("set").last_sent = Some(self.now);
-        self.out.push(Action::Recover(Box::new(RecoverRequest {
-            node: self.me,
-            ticket,
-            wrap_key,
-            evidence,
-        })));
-    }
-
-    fn try_finish_recovery(&mut self) {
-        let Some(r) = self.recovery.as_ref() else { return };
-        let Some(m) = self.chain.members.iter().find(|m| m.id == self.me) else {
-            return;
-        };
-        let Ok(address) = <[u8; 20]>::try_from(m.identity.as_slice()) else {
-            return;
-        };
-        let Some(version) = r.shares.values().map(|(v, _)| *v).max() else {
-            return;
-        };
-        let shares: BTreeMap<NodeId, Vec<u8>> = r
-            .shares
-            .iter()
-            .filter(|(_, (v, _))| *v == version)
-            .map(|(h, (_, s))| (*h, s.clone()))
-            .collect();
-        let Some(key) = escrow::recover(&shares, &address) else {
-            return;
-        };
-        self.identity = Some(Identity::from_key(key));
-        self.recovered_version = version;
-        self.recovery = None;
-        self.started_at = self.now;
-        // What this node held for others, from its own disk.
-        if let Some(disk) = self.disk.take()
-            && let Some(plain) = escrow::open_store(self.identity.as_ref().expect("set").key(), &disk)
-            && let Ok(held) = borsh::from_slice::<BTreeMap<NodeId, (u64, Vec<u8>)>>(&plain)
-        {
-            for (owner, (v, s)) in held {
-                if self.held.get(&owner).is_none_or(|(have, _)| *have < v) {
-                    self.held.insert(owner, (v, s));
-                }
-            }
-        }
-        let n = shares.len();
-        self.log(format!("recovered identity from {n} peers (version {version})"));
-    }
-
-    /// A peer asks for its escrowed shares: check its operator's ticket and
-    /// its attestation, then seal the share to its one-time key.
-    fn on_recover_request(&mut self, req: RecoverRequest) {
-        if self.identity.is_none() {
-            return;
-        }
-        let Some(m) = self.chain.members.iter().find(|m| m.id == req.node).cloned() else {
-            return;
-        };
-        let Some((version, share)) = self.held.get(&req.node).cloned() else {
-            return;
-        };
-        if req.ticket.node != req.node || !req.ticket.valid(&m.operator, self.now) {
-            self.log(format!("recovery request from {}: bad ticket", req.node));
-            return;
-        }
-        let rd = escrow::report_data(req.node, &req.wrap_key, &req.ticket);
-        if let Err(e) = attest::verify(&req.evidence, &self.policy, &rd, self.now / 1000) {
-            self.log(format!(
-                "recovery request from {}: attestation refused: {e:?}",
-                req.node
-            ));
-            return;
-        }
-        let aad = escrow_aad(req.node, version);
-        let Ok((enc, sealed)) = crypto::wrap::seal(&req.wrap_key, escrow::SEAL_INFO, &aad, &share, &mut self.wrap_rng)
-        else {
-            return;
-        };
-        let env = self.envelope(Body::EscrowShare {
-            owner: req.node,
-            version,
-            enc,
-            sealed,
-        });
-        self.out.push(Action::Send { to: req.node, env });
-    }
-
     /// Checks a message's certificate and signature against the run's
     /// membership snapshot.
-    fn authentic(&self, env: &Envelope, run: &Run) -> bool {
-        let Some(m) = run.members.iter().find(|m| m.id == env.from) else {
+    fn authentic(&mut self, env: &Envelope, target: Epoch) -> bool {
+        let Some(identity) = self.runs[&target]
+            .members
+            .iter()
+            .find(|m| m.id == env.from)
+            .map(|m| m.identity.clone())
+        else {
             return false;
         };
         env.cert.node == env.from
-            && env.cert.epoch + 1 == run.target
-            && Identity::verify(
-                &m.identity,
-                &TransportCert::message(env.from, env.cert.epoch, &env.cert.key),
-                &env.cert.sig,
-            )
+            && env.cert.epoch + 1 == target
+            && self.cert_ok(&identity, &env.cert)
             && crypto::sig::verify(&env.cert.key, &Envelope::signing_message(env.from, &env.body), &env.sig)
     }
 
     fn accept(&mut self, env: Envelope) {
-        if self.identity.is_none() {
+        if !self.registered() {
             return;
         }
-        let Some(target) = env.body.target() else { return };
-        let Some(run) = self.runs.get(&target) else { return };
-        if !self.authentic(&env, run) {
+        let target = env.body.target();
+        if !self.runs.contains_key(&target) || !self.authentic(&env, target) {
             return;
         }
+        let run = &self.runs[&target];
         let attempt = match &env.body {
             Body::Round1 { attempt, .. }
             | Body::Round2 { attempt, .. }
             | Body::Complaint { attempt, .. }
             | Body::Reveal { attempt, .. } => *attempt,
-            Body::Echo(_) | Body::EscrowPut { .. } | Body::EscrowShare { .. } => return,
+            Body::Echo(_) => return,
         };
         if attempt > run.attempt {
             self.runs.get_mut(&target).expect("run").early.push(env);
@@ -1112,13 +984,7 @@ impl Node {
                 let Ok(pkg) = round1::Package::deserialize(&package) else {
                     return;
                 };
-                let next_ok = next.node == env.from
-                    && next.epoch == target
-                    && Identity::verify(
-                        &sender_identity,
-                        &TransportCert::message(next.node, next.epoch, &next.key),
-                        &next.sig,
-                    );
+                let next_ok = next.node == env.from && next.epoch == target && self.cert_ok(&sender_identity, &next);
                 if !next_ok {
                     return;
                 }
@@ -1195,6 +1061,55 @@ impl Node {
     }
 }
 
-fn escrow_aad(owner: NodeId, version: u64) -> Vec<u8> {
-    [&owner.to_be_bytes()[..], &version.to_be_bytes()].concat()
+/// The epoch at time `t` under the registry's schedule.
+pub fn epoch_of(anchors: &[Anchor], epoch_ms: u64, t: u64) -> Epoch {
+    let mut e = t / epoch_ms;
+    for a in anchors {
+        if t >= a.start {
+            e = a.epoch + (t - a.start) / epoch_ms;
+        } else {
+            // Before an anchor, the epoch before it lasts until it.
+            e = e.min(a.epoch - 1);
+        }
+    }
+    e
+}
+
+/// When epoch `e` starts under the registry's schedule.
+pub fn epoch_start(anchors: &[Anchor], epoch_ms: u64, e: Epoch) -> u64 {
+    anchors
+        .iter()
+        .rev()
+        .find(|a| a.epoch <= e)
+        .map_or(e * epoch_ms, |a| a.start + (e - a.epoch) * epoch_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_with_an_emergency_anchor() {
+        let len = 100;
+        assert_eq!(epoch_of(&[], len, 250), 2);
+        assert_eq!(epoch_start(&[], len, 3), 300);
+        // At t = 230 (epoch 2), epoch 3 is moved to start at 260.
+        let a = [Anchor { epoch: 3, start: 260 }];
+        assert_eq!(epoch_of(&a, len, 259), 2);
+        assert_eq!(epoch_of(&a, len, 260), 3);
+        assert_eq!(epoch_of(&a, len, 359), 3);
+        assert_eq!(epoch_of(&a, len, 360), 4);
+        assert_eq!(epoch_start(&a, len, 2), 200);
+        assert_eq!(epoch_start(&a, len, 3), 260);
+        assert_eq!(epoch_start(&a, len, 5), 460);
+        // An anchor later than the old schedule: epoch 2 stretches to it.
+        let b = [Anchor { epoch: 3, start: 340 }];
+        assert_eq!(epoch_of(&b, len, 320), 2);
+        assert_eq!(epoch_of(&b, len, 340), 3);
+        // Two emergencies.
+        let c = [Anchor { epoch: 3, start: 260 }, Anchor { epoch: 4, start: 300 }];
+        assert_eq!(epoch_of(&c, len, 299), 3);
+        assert_eq!(epoch_of(&c, len, 300), 4);
+        assert_eq!(epoch_start(&c, len, 5), 400);
+    }
 }

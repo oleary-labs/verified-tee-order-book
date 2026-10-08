@@ -1,8 +1,9 @@
 //! The node's long-lived identity key: scheme 0, a secp256k1 ECDSA key known
 //! to the registry as its Ethereum address (`kms_identity::ecdsa`). It signs
 //! the registry post once per epoch and the certificate of each transport
-//! key. LMS (scheme 1) can replace it behind the same functions. The key is
-//! escrowed with peers (`escrow`), since TDX can't keep it across restarts.
+//! key. LMS (scheme 1) can replace it behind the same functions. It lives
+//! only as long as the instance: a restarted node makes a fresh one and
+//! re-keys (`rekey`).
 
 use kms_identity::ecdsa::{self, EcdsaKey};
 use sha2::{Digest, Sha256};
