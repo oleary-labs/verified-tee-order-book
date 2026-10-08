@@ -1,0 +1,206 @@
+# KMS Node Design
+
+8 October 2026 · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
+
+How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, LMS identity, and no long-lived shared secret. This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters.
+
+## Summary
+
+| Topic | Design |
+| --- | --- |
+| Where a node runs | One process in a locked TEE image, built like the TD image: no shell, measured, configured by untrusted metadata. Everything the host provides (network, disk, Ethereum RPC) is untrusted I/O |
+| Epoch key | P-256. Pedersen DKG with proofs of possession (FROST's DKG, `frost-p256`); clients use standard HPKE `DHKEM(P-256, HKDF-SHA256)` |
+| What a node persists | Nothing secret on the host's disk unencrypted, and nothing it must trust: its identity seed and signing records are held by its peers, sealed |
+| One-time leaf safety | Peers witness every LMS leaf before it signs (fixes the spike's finding), plus a start margin |
+| Chain view | Block headers from a quorum of independent RPC sources; everything else proven against them with Merkle proofs |
+| Release to TDs | One attestation quote per release round, binding nonces from every node asked; each node seals its share to the TD; TDs reconstruct from an agreed release set |
+| Snapshot and blinding keys | Derived per epoch from the epoch secret; no separate long-lived keys |
+| Code shape | A sans-IO state machine (`kms-node`), driven by a thin I/O shell, like `td-node` |
+
+## What a node holds
+
+| Item | Lifetime | Where it lives | Recovery after a restart |
+| --- | --- | --- | --- |
+| LMS identity seed | Until rotation | Enclave memory; escrowed with peers, encrypted to the node's next attested boot | Re-fetched from t peers after attesting (below) |
+| LMS signing records (leaf, message hash) | Forever | Peers (witnesses); a local copy | Read back from peers; a start margin covers the rest |
+| Epoch transport key | One epoch | Enclave memory | Regenerated; the node skips the rest of the epoch's DKG duties |
+| Per-node layer keys (optional layers) | One epoch, or longer for large keys | Enclave memory | Regenerated at the next epoch |
+| DKG share for epoch e | Epoch e, plus the unblinding or retention period if one is set | Enclave memory; escrowed with peers only if retention is on | Lost shares are fine while at least t nodes hold theirs |
+| Public DKG transcript (commitments, verifying shares) | Epoch e | Anywhere; it is public | Re-fetched from any peer |
+| Ethereum account (gas only) | Long | Host side | Carries no authority: any account may submit a post |
+
+**Why peers hold the node's long-lived state.** TDX has no sealing key and no monotonic counter, and the host controls the disk. A node can't keep its identity seed across restarts on its own without trusting the host, and it can't prove to itself that its signing state wasn't rolled back. The KMS set is already a 2/3+1 group, so it can provide both:
+
+- **Seed escrow.** At first boot the node generates its seed inside the enclave, splits it t-of-n, and sends one share to each peer, sealed to that peer's transport key. Each peer stores its share alongside the node's ID and its allowed measurements. After a restart, the node attests to its peers (a quote binding a fresh wrapping key and its node ID), and each peer re-seals its share to the new instance. A host that restarts the node can't get the seed: it would need attested code.
+- **Witnessed leaves** (the spike's finding). Before signing with leaf q, the node asks peers to record `(node, q, H(message))`. A peer refuses a different message hash for the same node and leaf. The node signs only after t peers acknowledge. After any restart it asks peers for its highest recorded leaf. Two quorums of size t = floor(2n/3) + 1 overlap in more than n/3 nodes, so at least one honest peer refuses a conflicting reservation. A start margin (`kms_identity::node::START_MARGIN`) stays as a backstop.
+
+**Where peers keep what they hold for others.** Escrowed shares and witness records live on each peer's own disk, encrypted under a key derived from that peer's identity seed, which its own peers can restore. A host can still roll back its node's copy, which makes that peer forget a reservation; a peer whose records were rolled back counts as faulty, and the threshold tolerates fewer than n/3 faulty peers. Rollback-proof records would need hosts to collude across the set.
+
+If more than n − t nodes lose their state at once, the seeds can't be recovered; those nodes re-join through governance with new keys. That is the research doc's open question about losing more than a third of the set; this design doesn't close it, but confines it to that case.
+
+## Components
+
+```mermaid
+flowchart LR
+  subgraph TEE["KMS node (locked TEE image)"]
+    SM["kms-node<br/>sans-IO state machine"]
+    ID["kms-identity<br/>LMS signer"]
+    DKG["DKG<br/>frost-p256"]
+    AT["attest<br/>quote verification"]
+    CV["Chain view<br/>headers + proofs"]
+    SM --- ID
+    SM --- DKG
+    SM --- AT
+    SM --- CV
+  end
+  H["Host: network, disk, RPC<br/>(untrusted)"]
+  P["Peer KMS nodes"]
+  R["Registry contract<br/>(Ethereum)"]
+  T["Order-book TDs"]
+  C["Clients"]
+  SM <-->|"DKG, witnessing, escrow<br/>(TLS + transport-key auth)"| P
+  SM -->|"one LMS post per epoch<br/>(any gas account)"| R
+  CV -->|"headers from several RPCs,<br/>state by Merkle proof"| R
+  T -->|"release request: quote + nonces"| SM
+  SM -->|"sealed share, layer keys"| T
+  C -->|"announcement bytes, checked against chain"| SM
+  TEE --- H
+```
+
+The node is structured like `td-node`: a deterministic state machine that takes events (a message, a timer, a chain update) and returns actions (send, post, persist). A thin shell does the I/O. That makes the epoch lifecycle testable in simulation, with faults, the way chunk 6 and chunk 7 tested ordering and replicas.
+
+## Epoch lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Snapshot: at 40% of epoch N
+  Snapshot --> Keygen: membership and threshold for N+1 fixed
+  Keygen --> Dkg1: transport and layer keys for N+1
+  Dkg1 --> Dkg2: commitments and proofs from all members
+  Dkg2 --> Verify: private shares exchanged
+  Verify --> Complaint: a share fails verification
+  Complaint --> Dkg1: rerun without the members the evidence names
+  Verify --> Announce: shares verified; group key Y
+  Announce --> Witness: announcement bytes agreed
+  Witness --> Posted: t peers witnessed the leaf; post sent
+  Posted --> Ready: 2/3+1 matching posts on chain
+  Posted --> Failed: deadline passes without 2/3+1
+  Failed --> [*]: epoch N's key extended once
+  Ready --> Serving: boundary; release to attested TDs
+  Serving --> Retired: epoch N+1 ends
+  Retired --> [*]: share erased (or kept for the retention period)
+```
+
+| Step | What happens | Default timing |
+| --- | --- | --- |
+| Snapshot | Read members, threshold, allowed measurements, minimum suite and parameters from the registry at a finalized block | 40% through epoch N |
+| Keygen | Generate the epoch N+1 transport key and any per-node layer keys | — |
+| DKG round 1 | Broadcast VSS commitments and a proof of possession (`frost_p256::keys::dkg::part1`); each message signed with the node's epoch N transport key | Starts at 50% |
+| DKG round 2 | Send each member its private share, encrypted on the authenticated channel (`part2`) | — |
+| Verify | Check every received share against its sender's commitments (`part3`); derive own share, verifying shares and Y | — |
+| Complaint | A bad or missing share produces signed evidence (the sender's signed round messages plus the failing check). Every honest node re-runs the DKG without the members the evidence names. At most two reruns; then the epoch fails | Within the DKG window |
+| Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, members sorted by node ID, every member's transport and layer keys, the threshold, Y and the hash of the DKG transcript | — |
+| Witness, post | Reserve the next LMS leaf with t peers, then post `H(announcement)` to the registry | Posts due by 75% |
+| Ready | The announcement is valid once 2/3+1 members posted the same hash | — |
+| Serving | Release shares to attested TDs from the boundary on; serve announcement bytes to clients | Epoch N+1 |
+| Retired | Erase the share, or keep it (escrowed) for the retention or unblinding period, a registry parameter | After epoch N+1 |
+
+The DKG gives every honest node the same group key, so 2/3+1 matching posts is also a check that the DKG agreed. A node that disagrees (a different transcript) posts a different hash and simply isn't counted.
+
+## Release to TDs
+
+This replaces today's single-KMS exchange in `crates/devnet/src/kms_role.rs` and `td_role.rs`.
+
+```mermaid
+sequenceDiagram
+  participant T as Order-book TD
+  participant K as KMS nodes (each)
+  participant N as Notaries
+  T->>K: nonce request (epoch e)
+  K-->>T: nonce_i
+  Note over T: one quote, REPORTDATA = H("vtob/v1/kms-release", e, wrap_pk, output_pk, sorted nonces)
+  T->>K: evidence + every nonce + wrap_pk
+  Note over K: check own nonce is in the list; attest::verify against the registry's allowed measurements; check e is current or next
+  K-->>T: HPKE(wrap_pk, share_i, layer keys_i), signed with K's transport key
+  T->>N: ReleaseSet(e, node IDs that answered), as a system input
+  Note over T: every TD uses the lowest t node IDs in the sequenced ReleaseSet; verifies each share against its verifying share; reconstructs the scalar; checks it against Y
+```
+
+- **One quote for the whole set.** REPORTDATA binds a hash of every nonce the TD collected, so a single quote serves all the nodes it asks, and each node checks that its own fresh nonce is included. That's one quote per release round rather than one per node.
+- **The agreed release set.** For the DKG key, any t valid shares reconstruct the same scalar, and each share is checked against its public verifying share, so the release set doesn't matter there. It matters for per-node layer keys, where a client's shares might be valid for some nodes and not others. The first TD to collect t releases sequences a `ReleaseSet` through the notaries, and every TD uses the lowest t IDs in it (the research doc's determinism rule).
+- **Continuing TDs.** A TD that already holds epoch e's secret can authenticate its request for e+1 with a key derived from e (`HKDF(secret_e, "release e+1")`, each node checking it against the same derivation from its share), instead of a new quote. Attestation, which is curve-based (TDX quotes are ECDSA P-256), is then needed only when a TD first boots. Proposed as an option, off by default.
+- **What a node checks before releasing:** the quote under `attest::verify`, with the policy from the registry (measurements, TCB rules); that its nonce is fresh and included; that the epoch is the current or next one; and that its chain view is fresh.
+
+## Keys derived from the epoch secret
+
+Today's KMS also releases a snapshot key and a blinding key, which the research doc doesn't cover. Under "no long-lived shared secret", both become per-epoch derivations, so the KMS releases one thing per epoch:
+
+- `snapshot_key_e = HKDF(secret_e, "vtob/v1/snapshot")`. A snapshot taken at the start of epoch e is sealed under epoch e's key; a new TD joining in epoch e restores from it (the research doc's "start from an attested snapshot" rule).
+- `blinding_key_e = HKDF(secret_e, "vtob/v1/blinding")`. The state tree is re-blinded at each epoch boundary, as part of the first block of the epoch, deterministically on every replica. Chunk 4 measured a bulk rebuild of 1M leaves at about 0.5 s on the GCP machines, once per epoch. If epoch e is later unblinded, its blinding key becomes public with it, which is consistent with the intent.
+
+## Chain view inside the enclave
+
+The node must not trust its host's view of the registry (requirement S6): a host could present a stale chain that still lists a revoked measurement.
+
+- **Headers by quorum.** The node asks k independent RPC providers (configured in the image, so measured) for the latest finalized block header, and accepts a header only when at least m of them agree on its hash. Proposed: 2 of 3.
+- **State by proof.** Registry storage (members, measurements, parameters, posts) is read with `eth_getProof` and verified against the agreed header's state root. Only the header source is trusted; the rest is keccak and Merkle-Patricia proofs.
+- **Freshness.** A view older than a bound (proposed: 30 minutes) is refused, and the node stops releasing keys until it has a fresh one.
+- **Later:** an Ethereum light client inside the enclave would remove the RPC quorum, but sync-committee signatures are BLS, which is curve-based. The research doc's threat model says to keep the RPC quorum in any case.
+
+## Channels and messages
+
+TLS 1.3 with hybrid key exchange, self-signed certificates, and identity bound after the handshake by signing the TLS exporter value with the epoch transport key (the research doc's pattern). The order book's sessions use rustls with the ring provider; check which rustls provider offers `X25519MLKEM768` when building this (aws-lc-rs did, as of this writing).
+
+| Channel | Messages |
+| --- | --- |
+| Peer to peer | `Dkg1`, `Dkg2`, `Complaint`; `Announcement` (exchanged to confirm agreement before posting); `WitnessLeaf(node, q, H(m))` → `Witnessed` or `Refused`; `EscrowPut`, `EscrowGet` (after attestation) |
+| TD to node | `ReleaseNonce(e)` → `Nonce`; `ReleaseRequest(evidence, nonces, wrap_pk, output_pk, e)` → `Release` or `Refused(reason)` |
+| Client to node | `GetAnnouncement(e)` → bytes, checked against the registry |
+
+Every peer and TD message carries the epoch and the sender's node ID, and is signed with the sender's transport key, so complaints and refusals are verifiable evidence.
+
+## Failure handling
+
+| Failure | Behaviour |
+| --- | --- |
+| Up to n − t nodes down at release | No impact; a TD needs t shares |
+| A node restarts mid-epoch | It recovers its seed and signing records from peers, regenerates its transport key, and sits out the rest of the epoch's duties; its share for the current epoch is lost, which is fine while t remain |
+| A node misbehaves in the DKG | Signed evidence identifies it; the DKG reruns without it; the evidence can go to governance |
+| No 2/3+1 matching posts by the deadline | No valid announcement for N+1. Epoch N's key is extended for at most one epoch, then the system stops accepting new sessions (the research doc's proposal) |
+| The chain view goes stale | The node stops releasing keys; TDs keep running on keys they hold |
+| A rolled-back node tries to reuse a leaf | Peers refuse to witness a different message for a recorded leaf; the node can't sign |
+| More than n − t nodes lose their state together | Their seeds are unrecoverable; they re-join through governance with new keys |
+
+## Code plan
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| Epoch state machine | `crates/kms-node` (new) | Sans-IO; events in, actions out; epoch, DKG and release logic |
+| DKG | `frost-p256` | `keys::dkg::{part1, part2, part3}`; identifiers from the membership snapshot |
+| Identity | `crates/kms-identity` (spike) | Add witnessed signing: `sign` takes the peers' acknowledgements |
+| Envelope suite | `crates/crypto` | Add HPKE `DHKEM(P-256)` beside X25519 (the `hpke` crate's `p256` feature), selected by the announcement's suite ID; session key derivation from a list of shared secrets |
+| Release, TD side | `crates/devnet/src/td_role.rs` | Release from t nodes; reconstruct and check against Y; sequence `ReleaseSet`; derive snapshot and blinding keys |
+| Registry reads | `crates/kms-node` | Header quorum plus `eth_getProof` verification |
+| Registry contract | `contracts/` (spike) | Add member governance, measurements, parameters |
+| Simulation | `crates/sim` or `kms-node` tests | Many nodes, faults, restarts, rollbacks, a stale chain |
+| Devnet | `crates/devnet` | n KMS processes instead of one; anvil for the registry |
+
+**Build order.**
+
+1. The state machine and DKG in simulation, with faults.
+2. Witnessed leaves and seed escrow.
+3. Release to TDs in the devnet, with the P-256 envelope suite.
+4. Registry reads against anvil.
+5. Packaging the node as a locked TEE image, reusing `deploy/image`.
+
+## Parameters (not decided here)
+
+| Parameter | Default proposed | Note |
+| --- | --- | --- |
+| Epoch length | 24 hours | Registry parameter |
+| Membership snapshot, DKG start, posts due | 40%, 50%, 75% of the epoch | |
+| Threshold | floor(2n/3) + 1 | Same for release, witnessing and escrow |
+| DKG reruns per epoch | 2 | Then the epoch fails |
+| Chain view | 2 of 3 RPC sources; 30-minute freshness | |
+| Retention after an epoch | 0 (erase) | Unblinding or regulatory retention sets this |
+| Continuing-TD release without a quote | Off | |

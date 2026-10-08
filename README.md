@@ -10,6 +10,7 @@ A private, verifiable limit order book: matching runs deterministically inside I
 - [Settlement on Ethereum (proposal)](docs/verified-tee-order-book-settlement.md)
 - [KMS design research (Oct 7)](docs/research-kms-design.md)
 - [KMS identity spike: LMS end to end](docs/research-kms-identity-spike.md)
+- [KMS node design (draft)](docs/research-kms-node-design.md)
 - [Benchmark results](bench/results/)
 
 ## Status
