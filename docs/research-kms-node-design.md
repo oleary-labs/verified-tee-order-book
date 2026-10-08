@@ -23,7 +23,7 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 | --- | --- | --- | --- |
 | Identity key (ECDSA now; an LMS seed later) | Until rotation | Enclave memory; escrowed with peers, encrypted to the node's next attested boot | Re-fetched from t peers after attesting (below) |
 | LMS signing records (leaf, message hash), once on LMS | Forever | Peers (witnesses); a local copy | Read back from peers; a start margin covers the rest |
-| Epoch transport key | One epoch | Enclave memory | Regenerated; the node skips the rest of the epoch's DKG duties |
+| Epoch transport key | One epoch; certified by the identity key, and the certificate travels with every message | Enclave memory | Regenerated and re-certified; the node observes the current epoch's DKG and holds a share from the next |
 | Per-node layer keys (optional layers) | One epoch, or longer for large keys | Enclave memory | Regenerated at the next epoch |
 | DKG share for epoch e | Epoch e, plus the unblinding or retention period if one is set | Enclave memory; escrowed with peers only if retention is on | Lost shares are fine while at least t nodes hold theirs |
 | Public DKG transcript (commitments, verifying shares) | Epoch e | Anywhere; it is public | Re-fetched from any peer |
@@ -97,7 +97,7 @@ stateDiagram-v2
 | DKG round 1 | Broadcast VSS commitments and a proof of possession (`frost_p256::keys::dkg::part1`); each message signed with the node's epoch N transport key | Starts at 50% |
 | DKG round 2 | Send each member its private share, encrypted on the authenticated channel (`part2`) | — |
 | Verify | Check every received share against its sender's commitments (`part3`); derive own share, verifying shares and Y | — |
-| Complaint | A bad or missing share produces signed evidence (the sender's signed round messages plus the failing check). Every honest node re-runs the DKG without the members the evidence names. At most two reruns; then the epoch fails | Within the DKG window |
+| Complaint | A participant without a valid share from a dealer complains in public; the dealer must reveal that share in public (GJKR). A revealed share that verifies is used; otherwise the dealer is excluded and the DKG reruns. A dealer answers complaints that arrived before it dealt as soon as its shares exist. At least f + 2 attempts per epoch | Within the DKG window |
 | Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, members sorted by node ID, every member's transport and layer keys, the threshold, **the allowed measurements and TCB rules for the epoch**, Y and the hash of the DKG transcript | — |
 | Post | Sign `H(announcement)` with the identity key and post it to the registry (on LMS: after t peers witness the leaf) | Posts due by 75% |
 | Ready | The announcement is valid once 2/3+1 members posted the same hash | — |
@@ -105,6 +105,8 @@ stateDiagram-v2
 | Retired | Erase the share, or keep it (escrowed) for the retention or unblinding period, a registry parameter | After epoch N+1 |
 
 The DKG gives every honest node the same group key, so 2/3+1 matching posts is also a check that the DKG agreed. A node that disagrees (a different transcript) posts a different hash and simply isn't counted.
+
+**Agreeing on the round-1 set** (from the step 1 simulation). Today each node takes the round-1 packages that arrived, directly or by echo, before a deadline. A faulty member can send its package late to one honest node only. That node's view then diverges and it is excluded with the attacker; two such attackers in seven leave fewer than t, and the epoch fails (safety holds). The fix is to agree on the round-1 set through an ordered log: post the packages, which are public, through the notaries' chain or the registry, and take the set from there. That also removes the echo, whose traffic grows with n² (about 22 MB per node per epoch at n = 100). See [`bench/results/kms-step1`](../bench/results/kms-step1/results.md).
 
 ## Release to TDs
 

@@ -1,0 +1,19 @@
+[package]
+name = "kms-node"
+description = "KMS node: the per-epoch state machine (membership snapshot, Pedersen DKG with complaints, announcement, post, readiness), sans-IO, with a multi-node simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+types.workspace = true
+crypto.workspace = true
+kms-identity.workspace = true
+borsh.workspace = true
+sha2.workspace = true
+frost-p256 = "3"
+rand_core = "0.6"
+
+[lints]
+workspace = true

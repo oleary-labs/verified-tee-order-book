@@ -34,6 +34,7 @@ session = { path = "crates/session" }
 devnet = { path = "crates/devnet" }
 attest = { path = "crates/attest" }
 kms-identity = { path = "crates/kms-identity" }
+kms-node = { path = "crates/kms-node" }
 
 borsh = { version = "1.8", features = ["derive"] }
 sha2 = "0.11"
