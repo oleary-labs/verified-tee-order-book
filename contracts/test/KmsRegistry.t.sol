@@ -130,6 +130,38 @@ contract KmsRegistryTest is Ffi {
         reg.post(2, 2, keccak256("e2"), lmsSign(P, SEED, ID, 0, abi.encodePacked(d2)));
     }
 
+    /// Scheme 0 with the Rust signer (crates/kms-identity's ECDSA key, as a
+    /// KMS node will sign): its address, its posts, and the malleable twin.
+    function test_rust_ecdsa_identity() public {
+        bytes32 secret = keccak256("rust ecdsa node");
+        address addr = ecdsaAddress(secret);
+        assertEq(addr, vm.addr(uint256(secret)), "Rust and Foundry derive the same address");
+        reg.addMember(9, 0, abi.encodePacked(addr));
+        for (uint64 e = 1; e <= 3; e++) {
+            bytes32 c = keccak256(abi.encode("commitment", e));
+            bytes memory sig = ecdsaSign(secret, reg.digest(9, 1, e, c));
+            assertEq(sig.length, 65);
+            vm.prank(relayer);
+            reg.post(9, e, c, sig);
+            assertEq(reg.posts(9, e), c);
+        }
+        // The high-s twin of a valid signature is refused.
+        bytes32 d = reg.digest(9, 1, 4, keccak256("e4"));
+        bytes memory sig = ecdsaSign(secret, d);
+        bytes32 r;
+        bytes32 s;
+        assembly {
+            r := mload(add(sig, 32))
+            s := mload(add(sig, 64))
+        }
+        uint8 v = uint8(sig[64]);
+        bytes32 highS = bytes32(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 - uint256(s));
+        bytes memory twin = abi.encodePacked(r, highS, v == 27 ? uint8(28) : uint8(27));
+        vm.expectRevert(KmsRegistry.BadSignature.selector);
+        reg.post(9, 4, keccak256("e4"), twin);
+        reg.post(9, 4, keccak256("e4"), sig);
+    }
+
     function test_gas_per_post() public {
         bytes32 c = keccak256("e1");
         bytes32 d = reg.digest(NODE, 1, 1, c);

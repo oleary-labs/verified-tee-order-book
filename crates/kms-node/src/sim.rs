@@ -18,9 +18,10 @@ use kms_identity::message::{Context, Kind};
 use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
+use crate::escrow::Ticket;
 use crate::identity::Identity;
-use crate::msg::{Body, Envelope, Epoch, NodeId};
-use crate::node::{Action, ChainView, Member, Node, Outcome, Params, identifier};
+use crate::msg::{Body, Envelope, Epoch, NodeId, Wire};
+use crate::node::{Action, ChainView, Member, Node, Outcome, Params, Setup, identifier};
 use crate::rng::SeededRng;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +42,11 @@ pub enum Behaviour {
     FalseComplaint(NodeId),
     /// Posts a hash that isn't the agreed announcement.
     WrongPost,
+    /// As an escrow holder: keeps (and later returns) a corrupted share of
+    /// every owner's identity.
+    BadEscrow,
+    /// As an escrow holder: never answers a recovery request.
+    RefuseEscrow,
     /// Delivers its round-1 package to one honest node, just before the
     /// deadline, and to no one else: that node includes it, the rest
     /// exclude it, so their views diverge. Outside the timing assumption;
@@ -53,6 +59,24 @@ pub struct Crash {
     pub node: NodeId,
     pub at: u64,
     pub restart: Option<u64>,
+    pub how: Restart,
+}
+
+/// How a crashed node comes back. It always comes back without its
+/// identity (TDX keeps nothing across a restart) and recovers it from peers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Restart {
+    /// A valid ticket from its operator, the approved image, its disk.
+    #[default]
+    Recover,
+    /// A ticket signed by some other key.
+    BadTicket,
+    /// A ticket that expired before the restart.
+    ExpiredTicket,
+    /// An image whose measurement isn't approved.
+    WrongImage,
+    /// Valid, but its disk (the shares it held for others) is gone.
+    WipedDisk,
 }
 
 #[derive(Clone, Debug)]
@@ -97,11 +121,49 @@ impl Config {
 pub struct Report {
     /// Each node's outcomes at the end (restarted nodes: the last instance).
     pub outcomes: BTreeMap<NodeId, BTreeMap<Epoch, Outcome>>,
+    /// Each running node's address at the end (`None`: no identity).
+    pub identities: BTreeMap<NodeId, Option<Vec<u8>>>,
+    /// The registered addresses.
+    pub addresses: BTreeMap<NodeId, Vec<u8>>,
     /// Accepted posts.
     pub posts: BTreeMap<Epoch, BTreeMap<NodeId, [u8; 32]>>,
     pub messages: u64,
     pub bytes: u64,
     pub log: Vec<String>,
+}
+
+fn operator(seed: u64, id: NodeId) -> crypto::sig::Keypair {
+    let mut h = Sha256::new();
+    h.update(b"sim operator");
+    h.update(seed.to_le_bytes());
+    h.update(id.to_le_bytes());
+    crypto::sig::Keypair::from_seed(h.finalize().into())
+}
+
+const APPROVED: [u8; 48] = [0xa1; 48];
+
+fn quoter(seed: u64, measurement: [u8; 48]) -> attest::MockQuoter {
+    let mut h = Sha256::new();
+    h.update(b"sim attestor");
+    h.update(seed.to_le_bytes());
+    attest::MockQuoter {
+        key: crypto::sig::Keypair::from_seed(h.finalize().into()),
+        measurement: attest::Measurement {
+            mrtd: measurement,
+            rtmr: [[0; 48]; 4],
+        },
+    }
+}
+
+/// The policy KMS nodes hold each other's recovery attestations to.
+fn policy(seed: u64) -> attest::Policy {
+    let q = quoter(seed, APPROVED);
+    attest::Policy {
+        measurements: vec![q.measurement],
+        tcb_statuses: vec![],
+        mock_attestor: Some(q.key.public()),
+        ..attest::Policy::default()
+    }
 }
 
 fn identity_seed(seed: u64, id: NodeId) -> [u8; 32] {
@@ -134,6 +196,7 @@ pub fn run(cfg: &Config) -> Report {
         .map(|id| Member {
             id,
             identity: Identity::from_seed(identity_seed(cfg.seed, id)).public(),
+            operator: operator(cfg.seed, id).public(),
         })
         .collect();
     let mut chain = ChainView {
@@ -141,30 +204,63 @@ pub fn run(cfg: &Config) -> Report {
         policy: Sha256::digest(b"policy").into(),
         posts: BTreeMap::new(),
     };
-    let new_node = |id: NodeId, now: u64, instance: u64| {
+    // First boot: the node has its identity. A restart: it doesn't, and
+    // recovers it with its operator's ticket and an attestation.
+    let new_node = |id: NodeId, now: u64, instance: u64, restart: Option<(Restart, Option<Vec<u8>>)>| {
         let seed = [
             cfg.seed.to_le_bytes(),
             u64::from(id).to_le_bytes(),
             instance.to_le_bytes(),
         ]
         .concat();
-        Node::new(
-            id,
-            cfg.params.clone(),
-            Identity::from_seed(identity_seed(cfg.seed, id)),
-            ctx.clone_ctx(),
-            &seed,
+        let (identity, ticket, measurement, disk) = match restart {
+            None => (
+                Some(Identity::from_seed(identity_seed(cfg.seed, id))),
+                None,
+                APPROVED,
+                None,
+            ),
+            Some((how, disk)) => {
+                let op = match how {
+                    Restart::BadTicket => crypto::sig::Keypair::from_seed([0xbd; 32]),
+                    _ => operator(cfg.seed, id),
+                };
+                let not_after = if how == Restart::ExpiredTicket {
+                    now - 1
+                } else {
+                    now + 120_000
+                };
+                let measurement = if how == Restart::WrongImage {
+                    [0xee; 48]
+                } else {
+                    APPROVED
+                };
+                let disk = if how == Restart::WipedDisk { None } else { disk };
+                (None, Some(Ticket::issue(&op, id, not_after)), measurement, disk)
+            }
+        };
+        Node::new(Setup {
+            me: id,
+            params: cfg.params.clone(),
+            identity,
+            ticket,
+            quoter: Some(Box::new(quoter(cfg.seed, measurement))),
+            policy: policy(cfg.seed),
+            ctx: ctx.clone_ctx(),
+            seed,
             now,
-        )
+            disk,
+        })
     };
     let mut nodes: BTreeMap<NodeId, Node> = (0..cfg.n)
         .filter(|id| *cfg.behaviour(*id) != Behaviour::Silent)
-        .map(|id| (id, new_node(id, 0, 0)))
+        .map(|id| (id, new_node(id, 0, 0, None)))
         .collect();
     for n in nodes.values_mut() {
         n.set_chain(chain.clone());
     }
     let mut instances: BTreeMap<NodeId, u64> = BTreeMap::new();
+    let mut disks: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
     let mut q = Queue {
         heap: BinaryHeap::new(),
         seq: 0,
@@ -172,6 +268,8 @@ pub fn run(cfg: &Config) -> Report {
     let mut pending_posts: Vec<(u64, NodeId, Epoch, [u8; 32])> = Vec::new();
     let mut report = Report {
         outcomes: BTreeMap::new(),
+        identities: BTreeMap::new(),
+        addresses: members.iter().map(|m| (m.id, m.identity.clone())).collect(),
         posts: BTreeMap::new(),
         messages: 0,
         bytes: 0,
@@ -189,7 +287,7 @@ pub fn run(cfg: &Config) -> Report {
             if c.restart == Some(now) {
                 let inst = instances.entry(c.node).or_default();
                 *inst += 1;
-                let mut n = new_node(c.node, now, *inst);
+                let mut n = new_node(c.node, now, *inst, Some((c.how, disks.get(&c.node).cloned())));
                 n.set_chain(chain.clone());
                 nodes.insert(c.node, n);
                 report.log.push(format!("{now}: node {} restarted", c.node));
@@ -212,6 +310,7 @@ pub fn run(cfg: &Config) -> Report {
                     &mut nodes,
                     &mut q,
                     &mut pending_posts,
+                    &mut disks,
                     &chain,
                     now,
                     &mut rng,
@@ -226,8 +325,8 @@ pub fn run(cfg: &Config) -> Report {
             }
             q.heap.pop();
             if let Some(n) = nodes.get_mut(&to) {
-                let env: Envelope = borsh::from_slice(&bytes).expect("decodable");
-                let acts = n.handle(env);
+                let wire: Wire = borsh::from_slice(&bytes).expect("decodable");
+                let acts = n.handle(wire);
                 route(
                     cfg,
                     to,
@@ -235,6 +334,7 @@ pub fn run(cfg: &Config) -> Report {
                     &mut nodes,
                     &mut q,
                     &mut pending_posts,
+                    &mut disks,
                     &chain,
                     now,
                     &mut rng,
@@ -253,6 +353,7 @@ pub fn run(cfg: &Config) -> Report {
                 &mut nodes,
                 &mut q,
                 &mut pending_posts,
+                &mut disks,
                 &chain,
                 now,
                 &mut rng,
@@ -263,6 +364,7 @@ pub fn run(cfg: &Config) -> Report {
     }
     for (id, n) in &nodes {
         report.outcomes.insert(*id, n.outcomes().clone());
+        report.identities.insert(*id, n.address());
     }
     report.posts = chain.posts;
     report
@@ -287,7 +389,11 @@ fn delay(cfg: &Config, rng: &mut SeededRng) -> u64 {
 }
 
 fn deliver(cfg: &Config, q: &mut Queue, to: NodeId, env: &Envelope, at: u64, report: &mut Report) {
-    let bytes = borsh::to_vec(env).expect("encodable");
+    deliver_wire(cfg, q, to, &Wire::Msg(Box::new(env.clone())), at, report);
+}
+
+fn deliver_wire(cfg: &Config, q: &mut Queue, to: NodeId, wire: &Wire, at: u64, report: &mut Report) {
+    let bytes = borsh::to_vec(wire).expect("encodable");
     report.messages += 1;
     report.bytes += bytes.len() as u64;
     let _ = cfg;
@@ -303,6 +409,7 @@ fn route(
     nodes: &mut BTreeMap<NodeId, Node>,
     q: &mut Queue,
     pending_posts: &mut Vec<(u64, NodeId, Epoch, [u8; 32])>,
+    disks: &mut BTreeMap<NodeId, Vec<u8>>,
     chain: &ChainView,
     now: u64,
     rng: &mut SeededRng,
@@ -313,6 +420,15 @@ fn route(
     for act in acts {
         match act {
             Action::Log(s) => report.log.push(format!("{now}: {s}")),
+            Action::Persist(blob) => {
+                disks.insert(from, blob);
+            }
+            Action::Recover(req) => {
+                let wire = Wire::Recover(req);
+                for to in &all {
+                    deliver_wire(cfg, q, *to, &wire, now + delay(cfg, rng), report);
+                }
+            }
             Action::Post {
                 node,
                 epoch,
@@ -387,6 +503,26 @@ fn route(
             }
             Action::Send { to, env } => {
                 let mut env = env;
+                // Holder misbehaviour, seen from the owner's side: a refusing
+                // holder never answers; a bad one stored a corrupted share.
+                if let Body::EscrowShare { .. } = env.body
+                    && behaviour == Behaviour::RefuseEscrow
+                {
+                    continue;
+                }
+                if let Body::EscrowPut { owner, version, share } = env.body.clone()
+                    && *cfg.behaviour(to) == Behaviour::BadEscrow
+                {
+                    let mut bad = share;
+                    let at = bad.len() - 40;
+                    bad[at] ^= 1;
+                    let n = nodes.get_mut(&from).expect("node");
+                    env = n.envelope(Body::EscrowPut {
+                        owner,
+                        version,
+                        share: bad,
+                    });
+                }
                 if let Body::Round2 {
                     target,
                     attempt,

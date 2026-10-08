@@ -6,6 +6,8 @@
 //!   kms-identity sign    --params h10w4 --seed <hex32> --id <hex16> --leaf 3 --message <hex>
 //!   kms-identity digest  --chain-id 31337 --registry <addr> --node 1 --kind post --epoch 7 --payload <hex32>
 //!   kms-identity rotation-payload --scheme 1 --key <hex>
+//!   kms-identity ecdsa-address --secret <hex32>
+//!   kms-identity ecdsa-sign    --secret <hex32> --digest <hex32>
 
 use clap::{Parser, Subcommand};
 use kms_identity::lms::{LmsType, OtsType, PrivateKey};
@@ -62,6 +64,16 @@ enum Cmd {
         scheme: u16,
         #[arg(long)]
         key: String,
+    },
+    EcdsaAddress {
+        #[arg(long)]
+        secret: String,
+    },
+    EcdsaSign {
+        #[arg(long)]
+        secret: String,
+        #[arg(long)]
+        digest: String,
     },
 }
 
@@ -120,6 +132,14 @@ fn run(cmd: Cmd) -> Result<Vec<u8>, String> {
             message::digest(&ctx, node, kind, epoch, &fixed(&payload)?).to_vec()
         }
         Cmd::RotationPayload { scheme, key } => message::rotation_payload(scheme, &unhex(&key)?).to_vec(),
+        Cmd::EcdsaAddress { secret } => kms_identity::ecdsa::EcdsaKey::from_bytes(&fixed(&secret)?)
+            .ok_or("invalid secret")?
+            .address()
+            .to_vec(),
+        Cmd::EcdsaSign { secret, digest } => kms_identity::ecdsa::EcdsaKey::from_bytes(&fixed(&secret)?)
+            .ok_or("invalid secret")?
+            .sign(&fixed(&digest)?)
+            .to_vec(),
     })
 }
 

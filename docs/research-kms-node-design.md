@@ -31,7 +31,10 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 
 **Why peers hold the node's long-lived state.** TDX has no sealing key and no monotonic counter, and the host controls the disk. A node can't keep its identity key across restarts on its own without trusting the host. The KMS set is already a 2/3+1 group, so it can hold it instead:
 
-- **Key escrow.** At first boot the node generates its identity key inside the enclave, splits it t-of-n, and sends one share to each peer, sealed to that peer's transport key. Each peer stores its share alongside the node's ID and its allowed measurements. After a restart, the node attests to its peers (a quote binding a fresh wrapping key and its node ID), and each peer re-seals its share to the new instance. A host that restarts the node can't get the key: it would need attested code.
+- **Key escrow** (built in step 2, `kms_node::escrow`). At first boot the node generates its identity key inside the enclave and splits it among the other n-1 members with a verifiable split: each share carries a commitment whose constant term is the node's public key. The threshold is min(t, n-1). It sends each share point to point, inside the authenticated channel, and re-sends once per epoch so a peer that was down gets its share; it splits afresh when the membership changes.
+  - **Recovery.** After a restart the node asks its peers with a quote that binds its node ID, a fresh one-time wrapping key, and a **ticket** signed by its operator's key (registered with the node). The ticket is needed because an approved image launched by anyone could otherwise claim to be node X. Each peer checks the ticket and the quote, then seals its share to the wrapping key.
+  - **Checks.** The node keeps only shares that verify against their commitment and whose commitment is for its registered address, reconstructs, and checks the address again. A bad share is simply outvoted.
+  - A host that restarts the node can't get the key: it would need attested code and the operator's ticket.
 - **Witnessed leaves, once identity moves to LMS** (the spike's finding). ECDSA, the starting scheme, is stateless and needs none of this. Before signing with leaf q, the node asks peers to record `(node, q, H(message))`. A peer refuses a different message hash for the same node and leaf. The node signs only after t peers acknowledge. After any restart it asks peers for its highest recorded leaf. Two quorums of size t = floor(2n/3) + 1 overlap in more than n/3 nodes, so at least one honest peer refuses a conflicting reservation. A start margin (`kms_identity::node::START_MARGIN`) stays as a backstop.
 
 **Where peers keep what they hold for others.** Escrowed shares and witness records live on each peer's own disk, encrypted under a key derived from that peer's identity seed, which its own peers can restore. A host can still roll back its node's copy, which makes that peer forget a reservation; a peer whose records were rolled back counts as faulty, and the threshold tolerates fewer than n/3 faulty peers. Rollback-proof records would need hosts to collude across the set.
@@ -156,7 +159,7 @@ TLS 1.3 with hybrid key exchange, self-signed certificates, and identity bound a
 
 | Channel | Messages |
 | --- | --- |
-| Peer to peer | `Dkg1`, `Dkg2`, `Complaint`; `Announcement` (exchanged to confirm agreement before posting); `WitnessLeaf(node, q, H(m))` → `Witnessed` or `Refused`; `EscrowPut`, `EscrowGet` (after attestation) |
+| Peer to peer | `Dkg1`, `Dkg2`, `Complaint`; `Announcement` (exchanged to confirm agreement before posting); `WitnessLeaf(node, q, H(m))` → `Witnessed` or `Refused`; `EscrowPut`; `RecoverRequest(node, ticket, wrap_pk, evidence)` → `EscrowShare` (sealed to `wrap_pk`) |
 | TD to node | `ReleaseNonce(e)` → `Nonce`; `ReleaseRequest(evidence, nonces, wrap_pk, output_pk, e)` → `Release` or `Refused(reason)` |
 | Client to node | `GetAnnouncement(e)` → bytes, checked against the registry |
 
@@ -192,8 +195,8 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 
 **Build order.**
 
-1. The state machine and DKG in simulation, with faults.
-2. ECDSA identity (scheme 0) and its escrow with peers.
+1. The state machine and DKG in simulation, with faults. **Done** ([results](../bench/results/kms-step1/results.md)).
+2. ECDSA identity (scheme 0) and its escrow with peers. **Done** ([results](../bench/results/kms-step2/results.md)).
 3. Release to TDs in the devnet, with the P-256 envelope suite.
 4. Registry reads against anvil, with peer-agreed headers and the announcement-bound grant rule.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
@@ -205,8 +208,8 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | --- | --- | --- |
 | Epoch length | 24 hours | Registry parameter |
 | Membership snapshot, DKG start, posts due | 40%, 50%, 75% of the epoch | |
-| Threshold | floor(2n/3) + 1 | Same for release, witnessing and escrow |
-| DKG reruns per epoch | 2 | Then the epoch fails |
+| Threshold | floor(2n/3) + 1 | Same for release and witnessing. Escrow uses min(t, n-1) for now, which leaves little room for absent holders; see [step 2's findings](../bench/results/kms-step2/results.md) |
+| DKG attempts per epoch | f + 2 | Then the epoch extends the last key once ([step 1](../bench/results/kms-step1/results.md)) |
 | Chain view | Own Ethereum node plus one unshared provider per operator; headers accepted at t matching peer reports; 30-minute freshness; fail closed | |
 | Retention after an epoch | 0 (erase) | Unblinding or regulatory retention sets this |
 | Continuing-TD release without a quote | Off | |

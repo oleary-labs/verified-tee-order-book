@@ -43,6 +43,19 @@ abstract contract Ffi is Test {
         return bytes32(_run(a));
     }
 
+    function ecdsaAddress(bytes32 secret) internal returns (address) {
+        string[] memory a = new string[](4);
+        (a[0], a[1], a[2], a[3]) = (BIN, "ecdsa-address", "--secret", vm.toString(secret));
+        return address(bytes20(_run(a)));
+    }
+
+    function ecdsaSign(bytes32 secret, bytes32 digest) internal returns (bytes memory) {
+        string[] memory a = new string[](6);
+        (a[0], a[1], a[2], a[3]) = (BIN, "ecdsa-sign", "--secret", vm.toString(secret));
+        (a[4], a[5]) = ("--digest", vm.toString(digest));
+        return _run(a);
+    }
+
     function slice(bytes memory b, uint256 from, uint256 to) internal pure returns (bytes memory out) {
         out = new bytes(to - from);
         for (uint256 i = from; i < to; i++) {

@@ -42,8 +42,9 @@ use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::announce::Announcement;
+use crate::escrow::{self, Ticket};
 use crate::identity::Identity;
-use crate::msg::{Body, Envelope, Epoch, NodeId, TransportCert};
+use crate::msg::{Body, Envelope, Epoch, NodeId, RecoverRequest, TransportCert, Wire};
 use crate::rng::SeededRng;
 
 /// Timing within an epoch, in milliseconds from its start.
@@ -89,7 +90,10 @@ impl Params {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub id: NodeId,
+    /// The identity key as the registry knows it (scheme 0: an address).
     pub identity: Vec<u8>,
+    /// The operator's key, which authorizes recovering this node's identity.
+    pub operator: types::PublicKey,
 }
 
 /// What the node knows of the registry (fed by the shell; step 4 makes
@@ -117,6 +121,10 @@ pub enum Action {
         announcement: [u8; 32],
         signature: Vec<u8>,
     },
+    /// Ask every other member for this node's escrowed identity shares.
+    Recover(Box<RecoverRequest>),
+    /// Write this blob (encrypted) to the node's own disk, replacing the last.
+    Persist(Vec<u8>),
     Log(String),
 }
 
@@ -176,6 +184,45 @@ struct Run {
     posted: bool,
 }
 
+struct Recovery {
+    wrap: crypto::wrap::WrapKey,
+    wrap_pub: [u8; 32],
+    last_sent: Option<u64>,
+    /// holder => (version, share)
+    shares: BTreeMap<NodeId, (u64, Vec<u8>)>,
+}
+
+struct Escrow {
+    version: u64,
+    holders: Vec<NodeId>,
+    shares: BTreeMap<NodeId, Vec<u8>>,
+    /// The epoch the shares were last (re)sent in.
+    sent_in: Epoch,
+}
+
+/// How long a recovering node waits before asking again.
+const RECOVER_RETRY_MS: u64 = 2_000;
+
+/// What a node starts with.
+pub struct Setup {
+    pub me: NodeId,
+    pub params: Params,
+    /// `Some` on first boot; `None` after a restart (recovered from peers).
+    pub identity: Option<Identity>,
+    /// The operator's authorization to recover (needed when `identity` is
+    /// `None`).
+    pub ticket: Option<Ticket>,
+    /// Quotes this instance, for recovery requests.
+    pub quoter: Option<Box<dyn attest::Quoter>>,
+    /// What a peer's recovery attestation must satisfy.
+    pub policy: attest::Policy,
+    pub ctx: Context,
+    pub seed: Vec<u8>,
+    pub now: u64,
+    /// What the node last persisted (encrypted under its identity).
+    pub disk: Option<Vec<u8>>,
+}
+
 pub fn identifier(node: NodeId) -> Identifier {
     Identifier::try_from(u16::try_from(node + 1).expect("node IDs below 65535")).expect("non-zero")
 }
@@ -187,7 +234,19 @@ pub fn threshold(n: usize) -> u16 {
 pub struct Node {
     pub me: NodeId,
     params: Params,
-    identity: Identity,
+    identity: Option<Identity>,
+    ticket: Option<Ticket>,
+    quoter: Option<Box<dyn attest::Quoter>>,
+    policy: attest::Policy,
+    wrap_rng: crypto::rng::TestRng,
+    recovery: Option<Recovery>,
+    /// Escrow shares this node holds for others: owner => (version, share).
+    held: BTreeMap<NodeId, (u64, Vec<u8>)>,
+    disk: Option<Vec<u8>>,
+    escrow: Option<Escrow>,
+    recovered_version: u64,
+    /// Transport certificates already checked: (node, epoch, key).
+    certs: BTreeSet<(NodeId, Epoch, types::PublicKey)>,
     ctx: Context,
     rng: SeededRng,
     now: u64,
@@ -202,15 +261,27 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(me: NodeId, params: Params, identity: Identity, ctx: Context, seed: &[u8], now: u64) -> Node {
+    pub fn new(s: Setup) -> Node {
+        let mut rng = SeededRng::new(&s.seed);
+        let wrap_rng = crypto::rng::TestRng::new(&rng.bytes32());
         Node {
-            me,
-            params,
-            identity,
-            ctx,
-            rng: SeededRng::new(seed),
-            now,
-            started_at: now,
+            me: s.me,
+            params: s.params,
+            identity: s.identity,
+            ticket: s.ticket,
+            quoter: s.quoter,
+            policy: s.policy,
+            wrap_rng,
+            recovery: None,
+            held: BTreeMap::new(),
+            disk: s.disk,
+            escrow: None,
+            recovered_version: 0,
+            certs: BTreeSet::new(),
+            ctx: s.ctx,
+            rng,
+            now: s.now,
+            started_at: s.now,
             chain: ChainView::default(),
             keys: BTreeMap::new(),
             runs: BTreeMap::new(),
@@ -218,6 +289,16 @@ impl Node {
             relayed: BTreeSet::new(),
             out: Vec::new(),
         }
+    }
+
+    /// This node's address, once it has its identity.
+    pub fn address(&self) -> Option<Vec<u8>> {
+        self.identity.as_ref().map(Identity::public)
+    }
+
+    /// Owners whose escrow shares this node holds.
+    pub fn holding(&self) -> Vec<NodeId> {
+        self.held.keys().copied().collect()
     }
 
     pub fn outcome(&self, epoch: Epoch) -> Option<&Outcome> {
@@ -257,7 +338,11 @@ impl Node {
         if !self.keys.contains_key(&e) {
             let seed = self.rng.bytes32();
             let key = Keypair::from_seed(seed).public();
-            let sig = self.identity.sign(&TransportCert::message(self.me, e, &key));
+            let sig = self
+                .identity
+                .as_ref()
+                .expect("only a node with its identity signs")
+                .sign(&TransportCert::message(self.me, e, &key));
             let cert = TransportCert {
                 node: self.me,
                 epoch: e,
@@ -287,11 +372,19 @@ impl Node {
     /// Signs a registry post. Public for the simulation's adversarial nodes.
     pub fn sign_post(&self, epoch: Epoch, announcement: [u8; 32]) -> Vec<u8> {
         let d = kms_identity::message::digest(&self.ctx, self.me, Kind::Post, epoch, &announcement);
-        self.identity.sign(&d)
+        self.identity
+            .as_ref()
+            .expect("only a node with its identity posts")
+            .sign(&d)
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
         self.now = now;
+        if self.identity.is_none() {
+            self.recover_tick();
+            return std::mem::take(&mut self.out);
+        }
+        self.maybe_escrow();
         let e = self.epoch_of(now);
         let off = now - self.epoch_start(e);
         let target = e + 1;
@@ -719,12 +812,246 @@ impl Node {
     }
 
     /// A message from the network.
-    pub fn handle(&mut self, env: Envelope) -> Vec<Action> {
-        match env.body.clone() {
-            Body::Echo(inner) => self.accept(*inner),
-            _ => self.accept(env),
+    pub fn handle(&mut self, wire: Wire) -> Vec<Action> {
+        match wire {
+            Wire::Recover(req) => self.on_recover_request(*req),
+            Wire::Msg(env) => match env.body.clone() {
+                Body::Echo(inner) => self.accept(*inner),
+                Body::EscrowPut { .. } | Body::EscrowShare { .. } => self.on_escrow(*env),
+                _ => self.accept(*env),
+            },
         }
         std::mem::take(&mut self.out)
+    }
+
+    /// Checks a transport certificate against a member's identity (cached:
+    /// recovering an ECDSA key per message would dominate).
+    fn cert_ok(&mut self, identity: &[u8], cert: &TransportCert) -> bool {
+        let key = (cert.node, cert.epoch, cert.key);
+        if self.certs.contains(&key) {
+            return true;
+        }
+        let ok = Identity::verify(
+            identity,
+            &TransportCert::message(cert.node, cert.epoch, &cert.key),
+            &cert.sig,
+        );
+        if ok {
+            self.certs.insert(key);
+        }
+        ok
+    }
+
+    /// An escrow message: from a member, with a certificate for the current
+    /// (or an adjacent) epoch.
+    fn escrow_authentic(&mut self, env: &Envelope) -> bool {
+        let Some(m) = self.chain.members.iter().find(|m| m.id == env.from).cloned() else {
+            return false;
+        };
+        let e = self.epoch_of(self.now);
+        env.cert.node == env.from
+            && env.cert.epoch + 1 >= e
+            && env.cert.epoch <= e + 1
+            && self.cert_ok(&m.identity, &env.cert)
+            && crypto::sig::verify(&env.cert.key, &Envelope::signing_message(env.from, &env.body), &env.sig)
+    }
+
+    fn on_escrow(&mut self, env: Envelope) {
+        if !self.escrow_authentic(&env) {
+            return;
+        }
+        match env.body {
+            Body::EscrowPut { owner, version, share } if owner == env.from && self.identity.is_some() => {
+                if self.held.get(&owner).is_none_or(|(v, _)| *v <= version) {
+                    self.held.insert(owner, (version, share));
+                    self.persist();
+                }
+            }
+            Body::EscrowShare {
+                owner,
+                version,
+                enc,
+                sealed,
+            } if owner == self.me => {
+                let Some(r) = self.recovery.as_mut() else { return };
+                let aad = escrow_aad(owner, version);
+                if let Ok(share) = r.wrap.open(escrow::SEAL_INFO, &aad, &enc, &sealed) {
+                    r.shares.insert(env.from, (version, share));
+                    self.try_finish_recovery();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn persist(&mut self) {
+        let Some(id) = self.identity.as_ref() else { return };
+        let plain = borsh::to_vec(&self.held).expect("encodable");
+        let sealed = escrow::seal_store(id.key(), &plain, &mut self.rng);
+        self.out.push(Action::Persist(sealed));
+    }
+
+    /// Splits this node's identity among the other members, when it hasn't
+    /// for the current membership; re-sends the shares once per epoch, so a
+    /// peer that was down gets its share.
+    fn maybe_escrow(&mut self) {
+        let mut others: Vec<NodeId> = self
+            .chain
+            .members
+            .iter()
+            .map(|m| m.id)
+            .filter(|id| *id != self.me)
+            .collect();
+        others.sort();
+        if others.is_empty() {
+            return;
+        }
+        let e = self.epoch_of(self.now);
+        let fresh = self.escrow.as_ref().is_none_or(|x| x.holders != others);
+        if fresh {
+            let version = self.escrow.as_ref().map_or(self.recovered_version, |x| x.version) + 1;
+            let min = escrow::threshold(self.chain.members.len());
+            let id = self.identity.as_ref().expect("checked");
+            let shares = escrow::split(id.key(), &others, min, &mut self.rng);
+            self.escrow = Some(Escrow {
+                version,
+                holders: others,
+                shares,
+                sent_in: e,
+            });
+            self.log(format!("escrowed identity (version {version}, {min} needed)"));
+        } else if self.escrow.as_ref().is_some_and(|x| x.sent_in == e) {
+            return;
+        }
+        let x = self.escrow.as_mut().expect("set");
+        x.sent_in = e;
+        let (version, shares) = (x.version, x.shares.clone());
+        for (to, share) in shares {
+            let env = self.envelope(Body::EscrowPut {
+                owner: self.me,
+                version,
+                share,
+            });
+            self.out.push(Action::Send { to, env });
+        }
+    }
+
+    /// A node without its identity asks its peers, with an attestation and
+    /// its operator's ticket, until enough of them answer.
+    fn recover_tick(&mut self) {
+        if self.chain.members.is_empty() {
+            return;
+        }
+        let (Some(ticket), Some(_)) = (self.ticket.clone(), self.quoter.as_ref()) else {
+            return;
+        };
+        if self.recovery.is_none() {
+            let wrap = crypto::wrap::WrapKey::from_seed(&self.rng.bytes32());
+            let wrap_pub = wrap.public();
+            self.recovery = Some(Recovery {
+                wrap,
+                wrap_pub,
+                last_sent: None,
+                shares: BTreeMap::new(),
+            });
+        }
+        let r = self.recovery.as_ref().expect("set");
+        if r.last_sent.is_some_and(|t| self.now < t + RECOVER_RETRY_MS) {
+            return;
+        }
+        let wrap_key = r.wrap_pub;
+        let rd = escrow::report_data(self.me, &wrap_key, &ticket);
+        let evidence = match self.quoter.as_ref().expect("checked").evidence(rd) {
+            Ok(e) => e,
+            Err(e) => {
+                self.log(format!("recovery: quoting failed: {e}"));
+                return;
+            }
+        };
+        self.recovery.as_mut().expect("set").last_sent = Some(self.now);
+        self.out.push(Action::Recover(Box::new(RecoverRequest {
+            node: self.me,
+            ticket,
+            wrap_key,
+            evidence,
+        })));
+    }
+
+    fn try_finish_recovery(&mut self) {
+        let Some(r) = self.recovery.as_ref() else { return };
+        let Some(m) = self.chain.members.iter().find(|m| m.id == self.me) else {
+            return;
+        };
+        let Ok(address) = <[u8; 20]>::try_from(m.identity.as_slice()) else {
+            return;
+        };
+        let Some(version) = r.shares.values().map(|(v, _)| *v).max() else {
+            return;
+        };
+        let shares: BTreeMap<NodeId, Vec<u8>> = r
+            .shares
+            .iter()
+            .filter(|(_, (v, _))| *v == version)
+            .map(|(h, (_, s))| (*h, s.clone()))
+            .collect();
+        let Some(key) = escrow::recover(&shares, &address) else {
+            return;
+        };
+        self.identity = Some(Identity::from_key(key));
+        self.recovered_version = version;
+        self.recovery = None;
+        self.started_at = self.now;
+        // What this node held for others, from its own disk.
+        if let Some(disk) = self.disk.take()
+            && let Some(plain) = escrow::open_store(self.identity.as_ref().expect("set").key(), &disk)
+            && let Ok(held) = borsh::from_slice::<BTreeMap<NodeId, (u64, Vec<u8>)>>(&plain)
+        {
+            for (owner, (v, s)) in held {
+                if self.held.get(&owner).is_none_or(|(have, _)| *have < v) {
+                    self.held.insert(owner, (v, s));
+                }
+            }
+        }
+        let n = shares.len();
+        self.log(format!("recovered identity from {n} peers (version {version})"));
+    }
+
+    /// A peer asks for its escrowed shares: check its operator's ticket and
+    /// its attestation, then seal the share to its one-time key.
+    fn on_recover_request(&mut self, req: RecoverRequest) {
+        if self.identity.is_none() {
+            return;
+        }
+        let Some(m) = self.chain.members.iter().find(|m| m.id == req.node).cloned() else {
+            return;
+        };
+        let Some((version, share)) = self.held.get(&req.node).cloned() else {
+            return;
+        };
+        if req.ticket.node != req.node || !req.ticket.valid(&m.operator, self.now) {
+            self.log(format!("recovery request from {}: bad ticket", req.node));
+            return;
+        }
+        let rd = escrow::report_data(req.node, &req.wrap_key, &req.ticket);
+        if let Err(e) = attest::verify(&req.evidence, &self.policy, &rd, self.now / 1000) {
+            self.log(format!(
+                "recovery request from {}: attestation refused: {e:?}",
+                req.node
+            ));
+            return;
+        }
+        let aad = escrow_aad(req.node, version);
+        let Ok((enc, sealed)) = crypto::wrap::seal(&req.wrap_key, escrow::SEAL_INFO, &aad, &share, &mut self.wrap_rng)
+        else {
+            return;
+        };
+        let env = self.envelope(Body::EscrowShare {
+            owner: req.node,
+            version,
+            enc,
+            sealed,
+        });
+        self.out.push(Action::Send { to: req.node, env });
     }
 
     /// Checks a message's certificate and signature against the run's
@@ -744,7 +1071,10 @@ impl Node {
     }
 
     fn accept(&mut self, env: Envelope) {
-        let target = env.body.target();
+        if self.identity.is_none() {
+            return;
+        }
+        let Some(target) = env.body.target() else { return };
         let Some(run) = self.runs.get(&target) else { return };
         if !self.authentic(&env, run) {
             return;
@@ -754,7 +1084,7 @@ impl Node {
             | Body::Round2 { attempt, .. }
             | Body::Complaint { attempt, .. }
             | Body::Reveal { attempt, .. } => *attempt,
-            Body::Echo(_) => return,
+            Body::Echo(_) | Body::EscrowPut { .. } | Body::EscrowShare { .. } => return,
         };
         if attempt > run.attempt {
             self.runs.get_mut(&target).expect("run").early.push(env);
@@ -863,4 +1193,8 @@ impl Node {
     pub fn rng(&mut self) -> &mut dyn RngCore {
         &mut self.rng
     }
+}
+
+fn escrow_aad(owner: NodeId, version: u64) -> Vec<u8> {
+    [&owner.to_be_bytes()[..], &version.to_be_bytes()].concat()
 }

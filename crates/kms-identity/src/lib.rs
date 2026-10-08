@@ -5,6 +5,7 @@
 //! - [`node`]: a node's identity key and the chain-as-counter rule that keeps
 //!   a one-time leaf from ever signing two different messages.
 
+pub mod ecdsa;
 pub mod lms;
 pub mod message;
 pub mod node;

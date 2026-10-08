@@ -1,26 +1,39 @@
-//! The node's long-lived identity key: it signs the registry post once per
-//! epoch and the certificate of each transport key.
-//!
-//! Placeholder: Ed25519, so step 1 can run. Step 2 replaces it with scheme 0
-//! (a secp256k1 ECDSA key, registered as an Ethereum address), and later
-//! LMS (scheme 1), behind the same three functions.
+//! The node's long-lived identity key: scheme 0, a secp256k1 ECDSA key known
+//! to the registry as its Ethereum address (`kms_identity::ecdsa`). It signs
+//! the registry post once per epoch and the certificate of each transport
+//! key. LMS (scheme 1) can replace it behind the same functions. The key is
+//! escrowed with peers (`escrow`), since TDX can't keep it across restarts.
 
-use crypto::sig::Keypair;
+use kms_identity::ecdsa::{self, EcdsaKey};
+use sha2::{Digest, Sha256};
 
 pub struct Identity {
-    key: Keypair,
+    key: EcdsaKey,
 }
 
 impl Identity {
+    /// A key derived from `seed` (first boot, or a simulation).
     pub fn from_seed(seed: [u8; 32]) -> Identity {
-        Identity {
-            key: Keypair::from_seed(seed),
+        let mut s = seed;
+        loop {
+            if let Some(key) = EcdsaKey::from_bytes(&s) {
+                return Identity { key };
+            }
+            s = Sha256::digest(s).into();
         }
     }
 
-    /// What the registry and peers know the node by.
+    pub fn from_key(key: EcdsaKey) -> Identity {
+        Identity { key }
+    }
+
+    pub fn key(&self) -> &EcdsaKey {
+        &self.key
+    }
+
+    /// What the registry and peers know the node by: its address.
     pub fn public(&self) -> Vec<u8> {
-        self.key.public().to_vec()
+        self.key.address().to_vec()
     }
 
     pub fn sign(&self, digest: &[u8; 32]) -> Vec<u8> {
@@ -28,9 +41,6 @@ impl Identity {
     }
 
     pub fn verify(public: &[u8], digest: &[u8; 32], sig: &[u8]) -> bool {
-        let (Ok(pk), Ok(sig)) = (<[u8; 32]>::try_from(public), <[u8; 64]>::try_from(sig)) else {
-            return false;
-        };
-        crypto::sig::verify(&pk, digest, &sig)
+        ecdsa::verify(public, digest, sig)
     }
 }

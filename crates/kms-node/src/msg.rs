@@ -75,16 +75,33 @@ pub enum Body {
     /// A relayed copy of another node's broadcast (round 1, complaint or
     /// reveal), so that what one honest node saw in time, all do.
     Echo(Box<Envelope>),
+    /// The owner's escrow share of its identity key, for the receiving peer
+    /// to hold (point to point; inside TLS between real nodes).
+    EscrowPut {
+        owner: NodeId,
+        version: u64,
+        share: Vec<u8>,
+    },
+    /// A peer's answer to a recovery request: the owner's share, sealed to
+    /// the request's one-time wrapping key.
+    EscrowShare {
+        owner: NodeId,
+        version: u64,
+        enc: [u8; 32],
+        sealed: Vec<u8>,
+    },
 }
 
 impl Body {
-    pub fn target(&self) -> Epoch {
+    /// The epoch whose key a DKG message is for; `None` for escrow.
+    pub fn target(&self) -> Option<Epoch> {
         match self {
             Body::Round1 { target, .. }
             | Body::Round2 { target, .. }
             | Body::Complaint { target, .. }
-            | Body::Reveal { target, .. } => *target,
+            | Body::Reveal { target, .. } => Some(*target),
             Body::Echo(e) => e.body.target(),
+            Body::EscrowPut { .. } | Body::EscrowShare { .. } => None,
         }
     }
 }
@@ -109,4 +126,22 @@ impl Envelope {
     pub fn id(&self) -> [u8; 32] {
         Sha256::digest(borsh::to_vec(self).expect("encodable")).into()
     }
+}
+
+/// A restarted node asking its peers for its identity key's shares. It has
+/// no identity yet, so this isn't an envelope: it is authenticated by an
+/// attestation (binding the one-time wrapping key) and an operator ticket.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecoverRequest {
+    pub node: NodeId,
+    pub ticket: crate::escrow::Ticket,
+    pub wrap_key: [u8; 32],
+    pub evidence: attest::Evidence,
+}
+
+/// What travels between nodes.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
+pub enum Wire {
+    Msg(Box<Envelope>),
+    Recover(Box<RecoverRequest>),
 }

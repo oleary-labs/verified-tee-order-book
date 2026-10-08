@@ -1,14 +1,16 @@
-//! KMS step 1 gates, in simulation: every epoch gets a key that t honest
+//! KMS gates, in simulation. Step 1: every epoch gets a key that t honest
 //! holders' shares reconstruct, all honest nodes agree on one announcement,
 //! and faulty nodes are excluded or tolerated, under crashes, restarts and
-//! adversarial behaviour.
+//! adversarial behaviour. Step 2: a restarted node recovers its identity
+//! key from its peers, only with its operator's ticket and an approved
+//! attestation, despite bad or refusing holders up to the threshold.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use frost_p256 as frost;
 use kms_node::msg::{Epoch, NodeId};
 use kms_node::node::{Outcome, threshold};
-use kms_node::sim::{self, Behaviour, Config, Crash, Report};
+use kms_node::sim::{self, Behaviour, Config, Crash, Report, Restart};
 
 const E: u64 = 20_000; // epoch length in the simulation
 
@@ -183,11 +185,13 @@ fn crashes_before_and_during_the_dkg() {
             node: 2,
             at: 1_000,
             restart: Some(E + 1_000),
+            how: Restart::Recover,
         },
         Crash {
             node: 5,
             at: attempt0 + cfg.params.round_ms + 100,
             restart: None,
+            how: Restart::Recover,
         },
     ];
     let r = sim::run(&cfg);
@@ -213,6 +217,7 @@ fn a_restart_mid_dkg_observes_then_rejoins() {
         node: 1,
         at: mid,
         restart: Some(mid + 200),
+        how: Restart::Recover,
     }];
     let r = sim::run(&cfg);
     let holders = check_safety(&cfg, &r);
@@ -238,11 +243,13 @@ fn too_few_members_extend_then_fail() {
             node: 0,
             at: E + 1_000,
             restart: None,
+            how: Restart::Recover,
         },
         Crash {
             node: 1,
             at: E + 1_000,
             restart: None,
+            how: Restart::Recover,
         },
     ];
     let r = sim::run(&cfg);
@@ -332,5 +339,108 @@ fn adversarial_timing_never_breaks_safety() {
         two.behaviours.insert(attacker, Behaviour::LateRound1);
         two.behaviours.insert((attacker + 3) % 7, Behaviour::LateRound1);
         check_safety(&two, &sim::run(&two));
+    }
+}
+
+// Step 2: the identity key, escrowed with peers. Every restart comes back
+// without its identity and must recover it from them.
+
+/// When node `id` recovered its identity, from the log.
+fn recovered_at(r: &Report, id: NodeId) -> Option<u64> {
+    let needle = format!(": node {id}: recovered identity");
+    r.log
+        .iter()
+        .find(|l| l.contains(&needle))
+        .and_then(|l| l.split(':').next())
+        .and_then(|t| t.parse().ok())
+}
+
+fn restart(node: NodeId, at: u64, back: u64, how: Restart) -> Crash {
+    Crash {
+        node,
+        at,
+        restart: Some(back),
+        how,
+    }
+}
+
+#[test]
+fn a_restart_recovers_its_identity_from_peers() {
+    let mut cfg = config(7, 21, 3);
+    cfg.crashes = vec![restart(2, E + 3_000, E + 4_000, Restart::Recover)];
+    let r = sim::run(&cfg);
+    let at = recovered_at(&r, 2).expect("recovered");
+    assert!(at < E + 4_000 + 1_000, "recovered at {at}");
+    println!("recovered {} ms after the restart", at - (E + 4_000));
+    assert_eq!(r.identities[&2].as_ref(), Some(&r.addresses[&2]));
+    // With its recovered key it holds a share and posts (the registry
+    // checks the ECDSA signature against the registered address).
+    let holders = check_safety(&cfg, &r);
+    assert!(holders[&3].contains(&2));
+    assert!(r.posts[&3].contains_key(&2));
+    check_ready(&cfg, &r, 3..=3, &[]);
+}
+
+#[test]
+fn an_unauthorized_restart_never_recovers() {
+    for how in [Restart::BadTicket, Restart::ExpiredTicket, Restart::WrongImage] {
+        let mut cfg = config(7, 22, 3);
+        cfg.crashes = vec![restart(2, E + 3_000, E + 4_000, how)];
+        let r = sim::run(&cfg);
+        assert_eq!(recovered_at(&r, 2), None, "{how:?}");
+        assert_eq!(r.identities[&2], None, "{how:?}");
+        let why = if how == Restart::WrongImage {
+            "attestation refused"
+        } else {
+            "bad ticket"
+        };
+        assert!(r.log.iter().any(|l| l.contains(why)), "{how:?}");
+        // The others carry on without it.
+        let holders = check_safety(&cfg, &r);
+        assert!(!holders[&3].contains(&2));
+        check_ready(&cfg, &r, 1..=3, &[(2, 1), (2, 2), (2, 3)]);
+    }
+}
+
+#[test]
+fn bad_or_refusing_holders_are_outvoted_up_to_the_threshold() {
+    // n = 7: node 2's identity is split 5-of-6 among the others.
+    let cases: Vec<(Vec<(NodeId, Behaviour)>, bool)> = vec![
+        (vec![(4, Behaviour::BadEscrow)], true),
+        (vec![(4, Behaviour::RefuseEscrow)], true),
+        (vec![(4, Behaviour::BadEscrow), (5, Behaviour::RefuseEscrow)], false),
+        (vec![(4, Behaviour::BadEscrow), (5, Behaviour::BadEscrow)], false),
+    ];
+    for (faulty, recovers) in cases {
+        let mut cfg = config(7, 23, 2);
+        cfg.behaviours.extend(faulty.iter().cloned());
+        cfg.crashes = vec![restart(2, E + 3_000, E + 4_000, Restart::Recover)];
+        let r = sim::run(&cfg);
+        assert_eq!(recovered_at(&r, 2).is_some(), recovers, "{faulty:?}");
+        if recovers {
+            assert_eq!(r.identities[&2].as_ref(), Some(&r.addresses[&2]));
+        } else {
+            assert_eq!(r.identities[&2], None);
+        }
+        check_safety(&cfg, &r);
+    }
+}
+
+#[test]
+fn held_shares_survive_a_holders_restart_on_its_disk() {
+    // n = 4: each identity is split 3-of-3, so node 2 needs node 1's share.
+    // Node 1 restarts, then node 2, in the same epoch (before any resend).
+    for (how, recovers) in [(Restart::Recover, true), (Restart::WipedDisk, false)] {
+        let mut cfg = config(4, 24, 2);
+        cfg.crashes = vec![
+            restart(1, E + 3_000, E + 3_500, how),
+            restart(2, E + 6_000, E + 7_000, Restart::Recover),
+        ];
+        let r = sim::run(&cfg);
+        assert!(recovered_at(&r, 1).is_some(), "{how:?}");
+        // With its disk gone, node 1 can't return node 2's share, and only
+        // node 2 (now without its key) could re-split it.
+        assert_eq!(recovered_at(&r, 2).is_some(), recovers, "{how:?}");
+        check_safety(&cfg, &r);
     }
 }
