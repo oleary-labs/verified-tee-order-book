@@ -88,8 +88,9 @@ pub struct Params {
 }
 
 impl Params {
-    /// The research doc's proportions for a given epoch length: snapshot at
-    /// 40% of the previous epoch, DKG at 50%, posts by 75%, ready by 95%.
+    /// Proportional timing: snapshot at 40% of the previous epoch, DKG at
+    /// 50%, posts by 75%, ready by 95%. For the simulations' short epochs;
+    /// real deployments use [`Params::windowed`].
     pub fn for_epoch(epoch_ms: u64, round_ms: u64) -> Params {
         Params {
             epoch_ms,
@@ -103,9 +104,10 @@ impl Params {
         }
     }
 
-    /// A fixed window of `window_ms` before each epoch, whatever its
-    /// length (for long epochs, where an emergency epoch shouldn't wait
-    /// most of a day).
+    /// The default: a fixed window of `window_ms` (30 minutes in the design)
+    /// before each epoch, whatever its length. Snapshot at the window's
+    /// start, DKG from 5/6 of it before, posts due by 5/12, ready by 1/12.
+    /// An emergency epoch takes one window.
     pub fn windowed(epoch_ms: u64, round_ms: u64, window_ms: u64) -> Params {
         Params {
             epoch_ms,
