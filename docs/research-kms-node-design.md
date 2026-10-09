@@ -1,8 +1,8 @@
 # KMS Node Design
 
-8 October 2026, revised 9 October (round 3) · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
+8 October 2026, revised 9 October (rounds 4–7) · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
 
-How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, and no long-lived shared secret. Node identity uses a pluggable signature scheme (ECDSA now; LMS shown to fit, see [Identity](#identity)). This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters.
+How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, and no long-lived shared secret. Node identity uses a pluggable signature scheme (ECDSA now; LMS shown to fit, see [Identity](#identity)). This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters. KMS nodes are the **custodians** of the [custody doc](verified-tee-order-book-custody.md), and the set is the **custody set**; this doc uses both names.
 
 ## Summary
 
@@ -18,6 +18,23 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 | Release to TDs | One attestation quote per release round, binding nonces from every node asked; each node seals its share to the TD; TDs reconstruct from an agreed release set |
 | Snapshot and blinding keys | Derived per epoch from the epoch secret; no separate long-lived keys |
 | Code shape | A sans-IO state machine (`kms-node`), driven by a thin I/O shell, like `td-node` |
+
+## Why a threshold KMS, if it runs in a TEE
+
+Custodians are the most critical trust component. They gate privacy, and they also gate participation: without valid keys, nothing can take part in the system. So they must be easy to own and operate, scale in the number of operators, and be predictable and reliable over long periods, outages and emergencies included.
+
+A single KMS in a TEE would already keep keys from the host and release them only to attested TDs. That is enough only if TDX were unbreakable and its one operator honest. The threshold adds:
+
+| Risk | One KMS in a TEE | A threshold custody set |
+| --- | --- | --- |
+| **A TDX break** (side channels; physical memory-interposer attacks on TDX and SEV-SNP were published in 2025) | One break on one machine gives the root: every future epoch's key, and the power to issue keys to anything | t breaks, across independent operators and hardware |
+| **A malicious or coerced operator** | Controls the policy and upgrades: it can approve a backdoored image, release to it, or censor TDs | Needs t operators; every announcement needs t signatures |
+| **Availability** | One machine down: no new TDs, no rotation | Survives n − t down |
+| **Credibility** | "Trust us, it's in a TEE" | No single party can decrypt or decide who gets keys |
+
+What it doesn't buy: every order-book TD holds the epoch key, so one TD break exposes that epoch's orders whatever the KMS looks like. The threshold limits that to one epoch; it protects the *root* (future keys, and who receives them), not the current epoch. In short, the TEE removes trust in the host, and the threshold removes any single machine, vendor flaw or organization as the root.
+
+**Diversity.** What matters first is that custodians are **different, reputable operators**: independence is a membership rule, as it is for each operator's Ethereum sources ([Chain view](#chain-view-inside-the-enclave)). Spreading custodians across cloud providers helps but isn't required. Mixing TEE vendors (some custodians on AMD SEV-SNP, say) would stop a vendor-wide flaw from reaching t custodians; it is a later option, and needs SEV-SNP support in `attest`. Any host must let us run a TDX guest we fully control (no provider software inside the TD), with our image measured into the RTMRs, quotes taken directly by the guest, and firmware we can approve: GCP does this with signed launch endorsements; bare metal can, with a reproducible firmware build; Azure's paravisor model would need a different measurement path. Check current offerings before choosing.
 
 ## Identity
 
@@ -146,6 +163,13 @@ The node is structured like `td-node`: a deterministic state machine that takes 
 
 ## Epoch lifecycle
 
+**What an epoch is.** Governance state (the operator set, membership, policy and parameters) changes rarely, through registry transactions that custodians pick up at the next snapshot. The rollover itself happens off chain, between custodians, and is mostly key refresh:
+
+- custodians run a fresh DKG and sign a new link;
+- TDs re-attest under the epoch's policy and get new shares;
+- clients open new sessions;
+- the snapshot and blinding keys derived from the epoch secret change too.
+
 Epoch N+1's key is made in a fixed window before N+1 starts, 30 minutes by default. Each step is an offset before that start (`Params::windowed`), so the window doesn't depend on the epoch length, and an emergency epoch (below) needs one window, not most of a day.
 
 ```mermaid
@@ -206,6 +230,30 @@ Built in simulation, with checkpoints in the registry contract ([results](../ben
   - urgent revocations, which can't wait for the next link.
 - **Clients** pin an announcement in the app and walk the links forward, checking each one, much as light clients follow sync committees. On a gap, or a pin too old to walk, they fall back to the latest checkpoint.
 
+**What an announcement commits to** (`crates/kms-node/src/announce.rs`):
+
+| Field | What it is | Why |
+| --- | --- | --- |
+| `chain_id`, `registry` | The deployment | A link for one deployment is useless for another |
+| `epoch`, `generation` | The epoch, and how many emergency anchors apply to it | A later generation replaces an earlier one |
+| `prev` | (epoch, hash) of the previous announcement | Makes the chain; names whose members must sign this one |
+| `start_ms` | When the epoch starts, from the registry's schedule | A shared time to appraise attestations in the next link |
+| `members` | Each member's node ID, identity key, operator address and rotation count | Who may sign the next link, and how to check a re-keyed member's ticket, without the registry |
+| `holders`, `threshold` | Who holds shares; t | How many shares reconstruct the key, and how many of these members sign the next link |
+| `policy` | A hash of the TD policy | What custodians release under this epoch |
+| `custodian_policy` | The custodian-image policy, in full | What a re-keyed custodian's attestation must meet in the next link |
+| `transport` | Each holder's transport key | Authenticates custodians to TDs and to each other |
+| `group_key` | Y | What clients encrypt to |
+| `verifying_shares` | Each holder's verifying share | Lets a TD check a released share |
+| `transcript` | Hash of the round-1 packages | Binds the announcement to the DKG run |
+
+To add, so an epoch needs no registry read:
+
+- **the TD policy in full,** not only its hash, as for the custodian policy;
+- **a suite ID** for the client envelope (HPKE `DHKEM(P-256, HKDF-SHA256)` and its AEAD);
+- **the epoch length,** so clients and TDs know when it ends and can switch without the registry's schedule (an emergency still overrides it, through a later generation);
+- **per-node layer keys,** as an optional list, if layers stay in scope.
+
 **How TDs learn the current epoch** (open). A TD pins a trusted announcement, gets newer announcements and their links, checks every link, and takes the newest valid one. Release then proceeds as below. The question is where the TD gets announcements and its pin:
 
 - **Leaning: the notaries.** They would sequence announcements, and checkpoints, as system inputs on the order-book chain, with a genesis pin baked into the TD image as a backstop. The TD already trusts and replays that chain, so this adds no new trust and no Ethereum read inside the TD.
@@ -240,6 +288,7 @@ sequenceDiagram
 - **One quote for the whole set.** REPORTDATA binds a hash of every nonce the TD collected, so a single quote serves all the nodes it asks, and each node checks that its own fresh nonce is included. That's one quote per release round rather than one per node.
 - **The agreed release set.** For the DKG key, any t valid shares reconstruct the same scalar, and each share is checked against its public verifying share, so the release set doesn't matter there. It matters for per-node layer keys, where a client's shares might be valid for some nodes and not others. The first TD to collect t releases sequences a `ReleaseSet` through the notaries, and every TD uses the lowest t IDs in it (the research doc's determinism rule).
 - **Continuing TDs.** A TD that already holds epoch e's secret can authenticate its request for e+1 with a key derived from e (`HKDF(secret_e, "release e+1")`, each node checking it against the same derivation from its share), instead of a new quote. Attestation, which is curve-based (TDX quotes are ECDSA P-256), is then needed only when a TD first boots. Proposed as an option, off by default.
+- **Registering the TD's output key.** Today the KMS signs each TD's output-key registration, and replicas and clients accept a TD's signed outputs only from a registered key (`td_role.rs`). With a custody set, each releasing custodian signs `(output key, measurement, epoch)` with its transport key, and a registration with t such signatures is valid, checkable against the epoch's announcement. Proposed; not built.
 - **What a node checks before releasing:** the quote under `attest::verify`, with the policy from the epoch's announcement (measurements, TCB rules); that its nonce is fresh and included; that the epoch is the current or next one; and that its chain view is fresh.
 
 ## Keys derived from the epoch secret
@@ -249,6 +298,17 @@ Today's KMS also releases a snapshot key and a blinding key, which the research 
 - `snapshot_key_e = HKDF(secret_e, "vtob/v1/snapshot")`. A snapshot taken at the start of epoch e is sealed under epoch e's key; a new TD joining in epoch e restores from it (the research doc's "start from an attested snapshot" rule).
 - `blinding_key_e = HKDF(secret_e, "vtob/v1/blinding")`. The state tree is re-blinded at each epoch boundary, as part of the first block of the epoch, deterministically on every replica. Chunk 4 measured a bulk rebuild of 1M leaves at about 0.5 s on the GCP machines, once per epoch. If epoch e is later unblinded, its blinding key becomes public with it, which is consistent with the intent.
 
+## Clients
+
+How a client (a trading UI, say) finds and trusts the key it encrypts to. Not built: the client SDK verifier is step 6.
+
+- **Discovery and trust.** The client ships with a pinned announcement, so it trusts what the UI bundle trusts. It fetches announcements and links from any source: custodians, TDs, the notaries' chain or a mirror. They verify themselves. It walks the links from its pin, checking t signatures per step, and takes the newest valid announcement for Y, the suite and any layer keys. If there's a gap, or the pin is too old, it starts instead from the registry's latest checkpoint, read through any RPC, and walks on from there. No server is trusted; a source can only withhold.
+- **Sessions.** The client sets up its per-epoch session key with HPKE to Y and seals orders with it. Each order names its epoch.
+- **Boundaries.** Epoch N+1's announcement is ready 2.5 to 12.5 minutes before N+1 starts, so a client fetches and verifies it early and switches sessions at N+1's start. TDs already hold N+1's key, since custodians release the current and next epochs.
+- **Grace window.** TDs accept orders sealed to N for a short window after N+1 starts, while they still hold N's key. After an emergency epoch the window is zero: the old key may be compromised.
+- **What says which epoch is current.** The client's clock gives the schedule, but emergencies move it. The authoritative signal is the order-book chain, if announcements are sequenced through the notaries (the leaning). TDs reject orders sealed to a superseded epoch.
+- **Freshness.** A stale client (one served old announcements, or one that missed an emergency) would seal to an old, possibly compromised key, and the TD's rejection comes only after the order is exposed. So a client needs fresh evidence of the current epoch before sealing, such as the notaries' chain head naming the current announcement, not just the newest link it has seen. The maximum age of that evidence is a parameter.
+
 ## Chain view inside the enclave
 
 The node must not trust its host's view of the registry (requirement S6): a host could present a stale chain that still lists a revoked measurement. A quorum of RPC providers per node isn't enough on its own. The KelpDAO exploit of April 2026 showed why: attackers poisoned two RPC nodes so they returned correct data to monitoring and false data to a verifier, then DDoS'd the external providers so the verifier failed over to the poisoned ones, and its single attestation unlocked $292M ([LayerZero's report](https://layerzero.network/blog/layerzero-labs-kelpdao-incident-report)). The same three weaknesses would apply here: failover to whatever answers, selective lies invisible to monitoring, and every node depending on the same few providers. So no single node's chain view may decide anything that grants access.
@@ -256,9 +316,22 @@ The node must not trust its host's view of the registry (requirement S6): a host
 - **Grants come from the announcement, not the live view.** Each epoch's announcement commits to the membership, the threshold and the allowed measurements and TCB rules, and is valid only when t members of the previous epoch sign it. A node releases keys only to TDs whose measurement is in its epoch's *announced* set, and runs the DKG only with announced members. A node with a poisoned view builds a different announcement, isn't counted, and can't grant anything. Fooling the set means poisoning the views of t independent operators, which is the same bar as compromising the KMS.
 - **Headers agreed among peers.** Each node reads the latest finalized header from its own sources and signs `(block number, hash)` with its transport key. A node accepts a header once t members report the same hash. Registry state is then read with `eth_getProof` and checked against that header's state root, so the providers are trusted for nothing beyond the header, and the header is trusted only with peer agreement.
 - **Asymmetry: revocations act on any evidence.** Adding a member or a measurement needs the agreed view (and takes effect at the next epoch). Removing one, such as an urgently revoked measurement, takes effect as soon as any of the node's sources shows it. A poisoned view can therefore hide a revocation until the epoch ends, but never invent a grant.
-- **Fail closed.** If a node can't reach agreement on a fresh header (proposed: within 30 minutes of the chain's finalized head), it stops releasing and stops signing links; it never falls back to fewer sources. TDs keep running on keys they hold. Availability depends on providers; safety doesn't.
+- **Stale view: stop releasing, carry forward.** If a node can't reach agreement on a fresh header (proposed: within 30 minutes of the chain's finalized head), it stops releasing; it never falls back to fewer sources. TDs keep running on keys they hold. At a snapshot with a stale view, it **carries forward** the previous announcement's membership and policy instead of failing the epoch. That can't create a grant, so rotation doesn't depend on Ethereum's liveness. The cost is that removals and additions wait for the view to recover; revocations still act on any evidence.
+- **A continuous view, not only at the snapshot.** Custodians keep watching for:
+  - revocations, which act at once;
+  - emergency anchors, which start the new generation's DKG;
+  - peers' re-keys, to check their attestations;
+  - governance changes, applied at the next snapshot;
+  - checkpoints landing.
+
+  A custodian that misses an emergency still follows: the new generation's link, signed by t, reaches it through peers and the archive. A fake emergency from a poisoned view only starts a DKG that never gets t signatures.
+- **Where the TD policy lives.** Today, two places:
+  - in the devnet, the Ansible deploy writes it from `deploy/ansible/approved.json` (filled by the `approve` tool) and TCB rules in `group_vars`;
+  - in the simulation, each node gets it in its configuration.
+
+  In the design, governance defines it in the registry contract (the admin, for now), in contract storage so custodians can read it with storage proofs. It's a few KB, roughly 1–2M gas per change, and changes are rare. Each custodian reads it at the snapshot. The announcement then carries it, signed by t, which is what keeps it consistent: a custodian with a different or poisoned view builds a different announcement, which isn't counted. Not built: the contract has no policy storage yet.
 - **Independence is a membership rule.** Each KMS operator runs its own Ethereum node (execution and consensus clients) as its primary source, with at least one third-party provider not shared with another operator as a secondary. Governance admits members on that basis.
-- **Clients don't depend on RPC for the epoch key.** They follow the announcement chain from a pin and verify the links themselves, so a poisoned client RPC can't hand them an attacker's key. They read Ethereum only to fall back to a checkpoint.
+- **Clients don't depend on RPC for the epoch key.** They follow the announcement chain from a pin and verify the links themselves ([Clients](#clients)), so a poisoned client RPC can't hand them an attacker's key. They read Ethereum only to fall back to a checkpoint.
 
 ## Channels and messages
 
@@ -280,9 +353,10 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | A node restarts mid-epoch | It re-keys (one registry transaction), observes the current epoch's DKG and holds a share from the next; its share of the current key is lost, which is fine while t remain |
 | A node misbehaves in the DKG | Signed evidence identifies it; the DKG reruns without it; the evidence can go to governance |
 | No t link signatures by the deadline | No valid announcement for N+1. Epoch N's key is extended for at most one epoch, then the system stops accepting new sessions (the research doc's proposal) |
-| The chain view goes stale | The node stops releasing keys; TDs keep running on keys they hold |
+| The chain view goes stale | The node stops releasing keys; at the snapshot it carries forward membership and policy, so rotation continues. TDs keep running on keys they hold |
 | The chain view of fewer than t nodes is poisoned | Their announcements don't match and aren't counted; releases follow the announced set |
-| RPC providers are DoS'd | Nodes without an agreed fresh header stop releasing and signing links (fail closed); TDs keep their keys; the next epoch may fail and extend the current key once |
+| RPC providers are DoS'd | Nodes without an agreed fresh header stop releasing; rotation carries forward membership and policy; TDs keep their keys |
+| A client is served stale announcements | It must refuse to seal without fresh evidence of the current epoch; otherwise its orders may go to an old key |
 | More than n − t nodes restart together (say an urgent upgrade) | The current epoch's key is lost; running TDs keep it. The nodes re-key, governance calls an emergency epoch, and the link into it uses tickets and attestations |
 | The notaries withhold announcements | TDs can't learn a newer epoch: they keep the key they hold, and new TDs wait. Liveness only; a TD never accepts an unsigned link |
 | A re-keyed node's image isn't approved | The registry takes the key (it can't check quotes); every honest peer leaves the node out of the membership |
@@ -311,6 +385,27 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 4. The announcement chain and checkpoints in simulation. **Done** ([results](../bench/results/kms-chain/results.md)). Then: sequencing links and the round-1 set through the notaries, and registry reads against anvil with peer-agreed headers.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
 6. Later: the chain verifier in the client SDK, and LMS identity (scheme 1) if a post-quantum identity is wanted.
+7. **A simulation soak,** as soon as practical: thousands of epochs of random faults, restarts, upgrades and emergencies, in minutes.
+8. **The custodian soak testnet,** after steps 3–5 (below).
+
+## Testing: the custodian soak testnet
+
+Because custodians gate both privacy and participation, the evidence that matters most is a long stretch of correct, boring operation. The simulation proves the logic; only a real fleet proves operability.
+
+- **Custodians** run production code and images: n = 7 (f = 2), across zones and ideally two or more providers, against Sepolia (registry, re-keys, checkpoints), each with its own RPC providers.
+- **Epochs are compressed** (say 1 hour, with a 5-minute window): about 100 epochs over four days, plus a day at a longer epoch as a control.
+- **One harness node we control plays everything else:**
+  - *TDs:* it requests releases every epoch as several TDs and checks that shares reconstruct to Y.
+  - *Clients:* it walks the chain from a pin, seals test orders to Y and decrypts them as the TD would.
+  - *Notaries:* it sequences announcements and release sets.
+  - *Chaos:* restarts, a rolling upgrade, a fleet-wide upgrade plus an emergency, partitions, slow nodes, RPC outages and a lying RPC proxy, clock skew, and a deliberately faulty custodian (the simulation's behaviours, behind a test-only build flag).
+  - *Invariants and metrics:* every epoch ready, honest agreement, releases reconstructing Y, no chain gaps, checkpoints landing; readiness time, reruns, release latency, gas and memory over time.
+- **Attestation for the harness, in two phases.** In both, custodians run byte-identical production code; only the testnet registry's policy differs.
+  1. *Mock attestation:* `attest` already supports a mock attestor named in the policy, which the simulation uses. The testnet policy names the harness's key, and the harness runs anywhere. Production must never accept mock evidence: custodians refuse a policy with a mock attestor except on a test chain ID, or the registry refuses to store one.
+  2. *A real TD:* a small harness image built on the TD image pipeline, with its measurement in the testnet policy. This exercises the real quote path: collateral, TCB evaluation and firmware endorsements.
+- **The harness holds the chaos credentials** (VM restarts). Custodians never can reach them.
+- **Cost:** roughly 7 TDX VMs plus the harness for four days, on the order of $150–250 on GCP (to check). VMs start only with approval.
+- **Pass criteria** (to set): no safety violations; every epoch ready, or extended by the rules; recovery from each chaos event within a set number of epochs.
 
 ## Parameters (not decided here)
 
@@ -325,3 +420,5 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | Retention after an epoch | 0 (erase) | Unblinding or regulatory retention sets this |
 | Continuing-TD release without a quote | Off | |
 | Checkpoint cadence | Open | Bounds how far a client or TD may have to walk; any node, operator or client may post |
+| Grace window for the previous epoch's orders | About a minute; zero after an emergency | TD-side |
+| Client freshness | Open | Maximum age of a client's evidence of the current epoch before it seals |

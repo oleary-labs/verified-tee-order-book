@@ -39,6 +39,7 @@ flowchart LR
   C9 --> C10
   C10 --> C11[11 Upgrades]
   C10 --> C12[12 Malachite]
+  C9 --> C13[13 Threshold custody]
 ```
 
 Chunks 2, 4 and 5 can proceed in parallel once chunk 1 lands.
@@ -51,6 +52,7 @@ Chunks 2, 4 and 5 can proceed in parallel once chunk 1 lands.
 | 9 | M4: TDX on GCP |
 | 10 | M5: Latency and load |
 | 11–12 | M6: Malachite, plus upgrades |
+| 13 | M7: Threshold custody (replaces the single KMS) |
 
 ## Provisional performance budgets
 
@@ -479,6 +481,39 @@ Pre-validation results are indexed by position in the block, so the output is id
 **Measurements**
 
 - Latency from ingress to finality at 4 and 7 notaries, compared with a single notary. The change in end-to-end latency from chunk 10.
+
+## Chunk 13: Threshold custody
+
+**Goal.** Replace the single KMS with a custody set: custodians in TEEs that generate a fresh key per epoch by DKG, agree on it through the announcement chain, and release shares only to attested TDs. Design: [KMS node design](research-kms-node-design.md) and the [custody doc](verified-tee-order-book-custody.md).
+
+**Status.** In progress, in simulation (`crates/kms-node`, `contracts/`):
+
+- the epoch state machine and FROST DKG with complaints and reruns ([step 1](../bench/results/kms-step1/results.md));
+- the ECDSA identity, re-keyed on restart with an operator ticket and an attestation, and emergency epochs ([step 2](../bench/results/kms-step2/results.md));
+- the announcement chain and registry checkpoints ([chain](../bench/results/kms-chain/results.md)).
+
+**Build** (remaining, in order)
+
+- Release to TDs in the devnet, with the P-256 HPKE envelope, t-of-n output-key registration, and snapshot and blinding keys derived per epoch.
+- Sequencing links and DKG round-1 packages through the notaries; TDs learning the current epoch from the notaries' chain.
+- The `kms-node` binary: TLS between custodians, registry reads with peer-agreed headers and storage proofs, the policy in the registry contract.
+- A locked custodian TEE image, reusing `deploy/image`.
+- The client SDK's chain verifier, with the freshness rule and the grace window.
+- Retention and replay: resharing retired epochs to t_hist, and published replay authorizations.
+
+**Gates**
+
+- **Simulation** (passing): every epoch gets a key that t holders reconstruct; honest custodians agree; faulty members are excluded or tolerated; restarts re-key; unauthorized re-keys stay out; a fleet-wide upgrade crosses into an emergency epoch; every link verifies from the genesis pin.
+- **Simulation soak:** thousands of epochs of random faults, restarts, upgrades and emergencies.
+- **Custodian soak testnet:** seven production custodians on Sepolia for about four days with compressed epochs, driven by a harness that plays TDs, clients and notaries and runs a chaos schedule. No safety violations; every epoch ready or extended by the rules; recovery from each chaos event within a set number of epochs.
+- **Devnet:** TDs boot and serve from released shares; a TD failing policy gets nothing; replicas accept outputs only from t-registered keys.
+
+**Measurements**
+
+- DKG cost per custodian against n (step 1: about 1 s at n = 100).
+- Release latency at TD boot, against the single KMS today.
+- Checkpoint gas (about 24k per ECDSA signer now) and re-key gas with a real quote.
+- Over the soak: readiness time per epoch, reruns, memory.
 
 ---
 

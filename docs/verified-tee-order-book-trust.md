@@ -4,7 +4,7 @@ Oct 4, 2026 (updated Oct 5, after chunk 9) · Paul O'Leary
 
 This document says what the order book guarantees, who and what each guarantee depends on, and what happens when one of those parties is compromised. It is written for readers outside the team, including partners and auditors. It describes the system as it runs today (the chunk 9 testnet on GCP) and the system we intend to ship, and it marks clearly which is which.
 
-Companion documents: the [design doc](verified-tee-order-book-design.md) (how the system works), the [operations doc](verified-tee-order-book-operations.md) (how it behaves when run), the [implementation plan](verified-tee-order-book-implementation-plan.md), and the [key custody proposal](verified-tee-order-book-custody.md) (replacing the KMS).
+Companion documents: the [design doc](verified-tee-order-book-design.md) (how the system works), the [operations doc](verified-tee-order-book-operations.md) (how it behaves when run), the [implementation plan](verified-tee-order-book-implementation-plan.md), the [key custody proposal](verified-tee-order-book-custody.md) (replacing the KMS) and the [KMS node design](research-kms-node-design.md) (how custodians are built). This doc describes the system as deployed today, with one KMS; the custody design changes several rows below once built.
 
 ## Summary
 
@@ -65,7 +65,7 @@ The system is correct if a TD runs approved code on genuine TDX hardware and mor
 | TD guest OS and image | Isolating the TD's keys and code | A guest vulnerability reachable from the host (device drivers, the data disk's filesystem, metadata) | Locked image with no way in; see [The guest is in the TCB](#the-guest-is-in-the-tcb) |
 | Host / cloud (Google) | Availability; physical security of its datacenters; the firmware it loads (MRTD) | Drop or delay I/O, read disk and network, restart or stop TDs, observe side channels, rewrite instance metadata | TLS terminated in the TD, encrypted snapshots, attestation on every restart, firmware accepted only with Google's endorsement |
 | Intel | TDX hardware and module; the attestation root of trust; TCB status | Revocations or recoveries invalidate quotes; a flaw in TDX breaks every TD | TCB policy; multi-vendor TEEs (later) |
-| KMS / attestors | Code approval and key release | **Today:** a single process holds every secret | Threshold release by an attestor quorum (target) |
+| KMS / attestors | Code approval and key release | **Today:** a single process holds every secret | Threshold release by a custody set (target; designed in the [KMS node design](research-kms-node-design.md), in progress) |
 | Operators | Deploying approved code and policy | **Today:** root on every VM except the TDs, including the KMS; approving images | See [Operator trust](#operator-trust) |
 | Oracles | Price inputs (perps, later) | Push bad prices | Signed inputs via the sequenced log; multiple sources |
 | Gateway (devnet only) | Everything for its accounts: it holds their keys | Sign any order for its accounts | Not part of the production design: production clients hold their own keys |
