@@ -96,8 +96,8 @@ flowchart LR
   T["Order-book TDs"]
   C["Clients"]
   SM <-->|"DKG<br/>(TLS + transport-key auth)"| P
-  SM -->|"re-key at boot; one identity-signed post per epoch<br/>(any gas account)"| R
-  CV -->|"own Ethereum node first;<br/>headers agreed with peers;<br/>state by Merkle proof"| R
+  SM -->|"re-key at boot, one identity-signed post per epoch<br/>(any gas account)"| R
+  CV -->|"own Ethereum node first<br/>headers agreed with peers<br/>state by Merkle proof"| R
   T -->|"release request: quote + nonces"| SM
   SM -->|"sealed share, layer keys"| T
   C -->|"announcement bytes, checked against chain"| SM
@@ -117,12 +117,12 @@ stateDiagram-v2
   Dkg2 --> Verify: private shares exchanged
   Verify --> Complaint: a share fails verification
   Complaint --> Dkg1: rerun without the members the evidence names
-  Verify --> Announce: shares verified; group key Y
-  Announce --> Posted: announcement bytes agreed; post signed and sent
+  Verify --> Announce: shares verified, group key Y
+  Announce --> Posted: announcement bytes agreed, post signed and sent
   Posted --> Ready: 2/3+1 matching posts on chain
   Posted --> Failed: deadline passes without 2/3+1
   Failed --> [*]: epoch N's key extended once
-  Ready --> Serving: boundary; release to attested TDs
+  Ready --> Serving: boundary, release to attested TDs
   Serving --> Retired: epoch N+1 ends
   Retired --> [*]: share erased (or kept for the retention period)
 ```
@@ -165,10 +165,10 @@ sequenceDiagram
   K-->>T: nonce_i
   Note over T: one quote, REPORTDATA = H("vtob/v1/kms-release", e, wrap_pk, output_pk, sorted nonces)
   T->>K: evidence + every nonce + wrap_pk
-  Note over K: check own nonce is in the list; attest::verify against the registry's allowed measurements; check e is current or next
+  Note over K: check own nonce is in the list<br/>attest::verify against the registry's allowed measurements<br/>check e is current or next
   K-->>T: HPKE(wrap_pk, share_i, layer keys_i), signed with K's transport key
   T->>N: ReleaseSet(e, node IDs that answered), as a system input
-  Note over T: every TD uses the lowest t node IDs in the sequenced ReleaseSet; verifies each share against its verifying share; reconstructs the scalar; checks it against Y
+  Note over T: every TD uses the lowest t node IDs in the sequenced ReleaseSet<br/>verifies each share against its verifying share<br/>reconstructs the scalar<br/>checks it against Y
 ```
 
 - **One quote for the whole set.** REPORTDATA binds a hash of every nonce the TD collected, so a single quote serves all the nodes it asks, and each node checks that its own fresh nonce is included. That's one quote per release round rather than one per node.
