@@ -2,7 +2,7 @@
 
 8 October 2026 · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
 
-How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, LMS identity, and no long-lived shared secret. This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters.
+How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, and no long-lived shared secret. Node identity uses a pluggable signature scheme (ECDSA now; LMS shown to fit, see [Identity](#identity)). This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters.
 
 ## Summary
 
@@ -10,39 +10,70 @@ How one KMS node is built and runs: what it holds, what it talks to, how it move
 | --- | --- |
 | Where a node runs | One process in a locked TEE image, built like the TD image: no shell, measured, configured by untrusted metadata. Everything the host provides (network, disk, Ethereum RPC) is untrusted I/O |
 | Epoch key | P-256. Pedersen DKG with proofs of possession (FROST's DKG, `frost-p256`); clients use standard HPKE `DHKEM(P-256, HKDF-SHA256)` |
-| What a node persists | Nothing secret on the host's disk unencrypted, and nothing it must trust: its identity key is held by its peers, sealed |
-| Node identity | Scheme 0 first: an ordinary Ethereum key (ECDSA), behind the registry's pluggable verifier. LMS (scheme 1, from the spike) is a later switch; it then needs peer-witnessed leaves |
+| What a node persists | Nothing. Its signing key and its shares live only in TD memory; after a restart it makes a new key and re-registers |
+| Node identity | A registry slot, controlled by its operator's key. The slot's signing key is made fresh at every boot inside the TD, and registered with a ticket the operator pre-signed plus an attestation. Pluggable schemes: ECDSA now, LMS shown to fit |
 | Chain view | No single node's view decides anything that grants access: grants come from the epoch announcement that 2/3+1 nodes posted identically, and block headers are accepted only when t peers report the same hash. Revocations act on any evidence; outages fail closed |
 | Release to TDs | One attestation quote per release round, binding nonces from every node asked; each node seals its share to the TD; TDs reconstruct from an agreed release set |
 | Snapshot and blinding keys | Derived per epoch from the epoch secret; no separate long-lived keys |
 | Code shape | A sans-IO state machine (`kms-node`), driven by a thin I/O shell, like `td-node` |
 
+## Identity
+
+**Who is who.** Five keys and IDs are easy to conflate:
+
+| | What it is | Lifetime | Held by | What it can do |
+| --- | --- | --- | --- | --- |
+| **Node slot** | The node's ID in the registry, with its operator's address | Until governance removes it | The registry | Nothing by itself. It is the node's long-term identity: what peers, clients and governance mean by "node 3" |
+| **Operator key** | An Ethereum account | Long | The operator, offline | Decides which attested instance speaks for the slot, by signing re-key tickets. Can't sign as the node and can't see shares |
+| **Identity key** | The slot's current signing key (ECDSA address now) | One boot | Inside the TD only | Signs the node's registry posts and its transport-key certificates: the node's voice |
+| **Transport key** | A per-epoch key, certified by the identity key | One epoch | Inside the TD | Signs every peer and TD message |
+| **Gas account** | Pays for transactions | Long | The host | Nothing: any account may submit a post or a re-key |
+
+So the long-term identity is the slot, and the operator key controls it, but narrowly. It chooses *which instance* speaks for the slot, and peers accept only an instance whose key is attested in an approved image. An operator can run, stop or move its node, but it can't get the slot's key outside a TEE. So it can't see shares or forge the node's posts. That's the point of the split: the party with long-term control has no access to secrets, and the key with access doesn't outlive the TD.
+
+**Lifecycle.**
+
+1. **Admission.** Governance adds the slot with its operator's address (`addMember`). The spike's `addMember` also takes a first key, to set up a test registry without attestation. In production, add the slot with no key and let the first boot register it like any other.
+2. **Every boot, the first included.** The TD makes a fresh key and gets a quote binding the chain, the registry, its node ID and its new address. It submits `rekey(node, key, evidence, ticket)`, retrying until the registry shows the key. The registry checks the ticket and logs the evidence; it can't check a TDX quote cheaply.
+3. **Membership.** At each snapshot, peers check every member's evidence against their policy and leave out a member whose key isn't attested. All honest nodes reach the same verdict from the same evidence and policy, which relies on them agreeing on the chain view.
+4. **Restart.** Same as boot. The node also loses its share of the current epoch's key. It observes any DKG that started before its key landed and holds a share from the next one.
+5. **Removal.** Governance.
+
+**Tickets.** A ticket is the operator's signature over the registry digest `(node, REKEY, rotation, 0)`. It names no key, so it can be signed ahead of time. The host holds the next one, or the next few. Each works once, because the registry's rotation count moves on. The operator may also call `rekey` itself, without a ticket.
+
+A stolen ticket can register a key, but peers ignore any key that isn't in an approved TD. At worst it burns a rotation and keeps the node out until the operator signs the next ticket.
+
+**Re-key and rotate.** These are two ways to change the slot's key, sharing one rotation counter:
+
+- **Re-key** is for a new instance: the operator's ticket and an attestation authorize it.
+- **Rotate** is the current key signing over to a new one, for example a change of scheme within a boot.
+
+**Why not keep the key across restarts.** TDX has no sealing key and no monotonic counter, and the host controls the disk. Keeping the key would mean trusting the host, or escrowing it with peers.
+
+The first step 2 build escrowed it (commit `77df610`), and rejoined in about 120 ms. But a fleet-wide restart, which is what an urgent security upgrade looks like, would lose every identity for good, since no node would be left to return shares. Its threshold also tolerated one fewer absent holder than the KMS itself.
+
+Re-keying costs one registry transaction per restart: about 46k gas, plus about 25 gas per byte of evidence, for an estimated 150–250k with a real quote. A restarted node may also miss one DKG.
+
+**Signature schemes.** The registry verifies through a pluggable verifier and records a scheme per member.
+
+- **Scheme 0 (ECDSA)** is built.
+- **Scheme 1 (LMS),** from the [identity spike](research-kms-identity-spike.md), verifies on chain through the same registry, at about 525k gas per signature (optimized). A post-quantum identity is therefore a re-key or rotation to scheme 1, not a redesign.
+
+Per-boot keys also make LMS simple. Each boot gets a fresh tree, and the record of used one-time leaves lives in TD memory, which the host can't roll back. Reusing a leaf would need the same tree across a restart, and that never happens.
+
+The spike's peer-witnessed leaves are needed only if an LMS key ever has to outlive a boot. An H10 tree (1,024 leaves) covers about a year of daily epochs, at one post and a couple of certificates per epoch. A node up longer than that rotates to a new tree.
+
 ## What a node holds
 
-| Item | Lifetime | Where it lives | Recovery after a restart |
+| Item | Lifetime | Where it lives | After a restart |
 | --- | --- | --- | --- |
-| Identity key (ECDSA now; an LMS seed later) | One boot | Enclave memory only | None: a fresh key, registered with the operator's pre-signed ticket and an attestation (below) |
-| Operator key (an Ethereum account) | Long | The operator's wallet, offline | Signs re-key tickets ahead of time; never in the node |
-| LMS signing records (leaf, message hash), once on LMS | Forever | Peers (witnesses); a local copy | Read back from peers; a start margin covers the rest |
-| Epoch transport key | One epoch; certified by the identity key, and the certificate travels with every message | Enclave memory | Regenerated and re-certified; the node observes the current epoch's DKG and holds a share from the next |
-| Per-node layer keys (optional layers) | One epoch, or longer for large keys | Enclave memory | Regenerated at the next epoch |
-| DKG share for epoch e | Epoch e, plus the unblinding or retention period if one is set | Enclave memory; escrowed with peers only if retention is on | Lost shares are fine while at least t nodes hold theirs |
+| Identity key | One boot | TD memory only | A fresh key, re-keyed (above) |
+| Epoch transport key | One epoch; certified by the identity key, and the certificate travels with every message | TD memory | Regenerated and re-certified; the node observes the current epoch's DKG and holds a share from the next |
+| Per-node layer keys (optional layers) | One epoch, or longer for large keys | TD memory | Regenerated at the next epoch |
+| DKG share for epoch e | Epoch e, plus the unblinding or retention period if one is set | TD memory; how to keep it through a retention period is open | Lost; fine while at least t nodes hold theirs |
 | Public DKG transcript (commitments, verifying shares) | Epoch e | Anywhere; it is public | Re-fetched from any peer |
-| Ethereum account (gas only) | Long | Host side | Carries no authority: any account may submit a post |
 
-**Identity across restarts: re-key, don't recover.** TDX has no sealing key and no monotonic counter, and the host controls the disk, so a node can't keep its identity key across restarts without trusting the host. It doesn't try: each boot makes a fresh key (built in step 2, `kms_node::rekey`).
-
-- **Ticket.** The operator signs, ahead of time, a standing ticket for the node's next rotation: the registry digest for `(node, REKEY, rotation)`, naming no key. The host holds it. The registry accepts each ticket once, since the rotation count moves on; the operator pre-signs the next one (or calls `rekey` itself).
-- **Attestation.** The new node quotes, binding the registry, its node ID and its new address. Anyone submits `rekey(node, key, evidence, ticket)`. The registry checks the ticket and logs the evidence; it can't check a TDX quote cheaply. Peers check the evidence against their policy and leave a member whose key isn't attested out of the membership snapshot.
-- **What a thief gets.** A stolen ticket registers a key, but peers ignore any key not in an approved TD; at worst the node stays out until the operator signs the next ticket. A host that restarts the node gets nothing: the key never leaves the TD.
-- **Cost.** One registry transaction per restart (about 46k gas plus the evidence as calldata and log, roughly 25 gas per byte), and the node misses any DKG that started before its key landed: it observes that epoch and holds a share from the next.
-- **Why not escrow.** The first step 2 build split the identity key among peers and recovered it after a restart (commit `77df610`). It rejoined in about 120 ms, but a fleet-wide restart, exactly what an urgent security upgrade looks like, would lose every identity for good, since no node would be left to return shares. The escrow threshold also tolerated one fewer absent holder than the KMS itself. Re-keying has neither problem.
-
-- **Witnessed leaves, once identity moves to LMS** (the spike's finding). ECDSA, the starting scheme, is stateless and needs none of this. Before signing with leaf q, the node asks peers to record `(node, q, H(message))`. A peer refuses a different message hash for the same node and leaf. The node signs only after t peers acknowledge. After any restart it asks peers for its highest recorded leaf. Two quorums of size t = floor(2n/3) + 1 overlap in more than n/3 nodes, so at least one honest peer refuses a conflicting reservation. A start margin (`kms_identity::node::START_MARGIN`) stays as a backstop.
-
-**Where peers keep what they hold for others** (on LMS). Witness records live on each peer's own disk, encrypted under a key derived from that peer's identity seed, which its own peers can restore. A host can still roll back its node's copy, which makes that peer forget a reservation; a peer whose records were rolled back counts as faulty, and the threshold tolerates fewer than n/3 faulty peers. Rollback-proof records would need hosts to collude across the set.
-
-If more than n − t nodes lose their state at once, the seeds can't be recovered; those nodes re-join through governance with new keys. That is the research doc's open question about losing more than a third of the set; this design doesn't close it, but confines it to that case.
+The operator key and the gas account live outside the TD (see [Identity](#identity)).
 
 ## Components
 
@@ -50,7 +81,7 @@ If more than n − t nodes lose their state at once, the seeds can't be recovere
 flowchart LR
   subgraph TEE["KMS node (locked TEE image)"]
     SM["kms-node<br/>sans-IO state machine"]
-    ID["Identity<br/>ECDSA now, LMS later"]
+    ID["Identity<br/>per-boot key, pluggable scheme"]
     DKG["DKG<br/>frost-p256"]
     AT["attest<br/>quote verification"]
     CV["Chain view<br/>headers + proofs"]
@@ -64,8 +95,8 @@ flowchart LR
   R["Registry contract<br/>(Ethereum)"]
   T["Order-book TDs"]
   C["Clients"]
-  SM <-->|"DKG, witnessing<br/>(TLS + transport-key auth)"| P
-  SM -->|"one identity-signed post per epoch<br/>(any gas account)"| R
+  SM <-->|"DKG<br/>(TLS + transport-key auth)"| P
+  SM -->|"re-key at boot; one identity-signed post per epoch<br/>(any gas account)"| R
   CV -->|"own Ethereum node first;<br/>headers agreed with peers;<br/>state by Merkle proof"| R
   T -->|"release request: quote + nonces"| SM
   SM -->|"sealed share, layer keys"| T
@@ -105,7 +136,7 @@ stateDiagram-v2
 | Verify | Check every received share against its sender's commitments (`part3`); derive own share, verifying shares and Y | — |
 | Complaint | A participant without a valid share from a dealer complains in public; the dealer must reveal that share in public (GJKR). A revealed share that verifies is used; otherwise the dealer is excluded and the DKG reruns. A dealer answers complaints that arrived before it dealt as soon as its shares exist. At least f + 2 attempts per epoch | Within the DKG window |
 | Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, members sorted by node ID, every member's transport and layer keys, the threshold, **the allowed measurements and TCB rules for the epoch**, Y and the hash of the DKG transcript | — |
-| Post | Sign `H(announcement)` with the identity key and post it to the registry (on LMS: after t peers witness the leaf) | Posts due by 75% |
+| Post | Sign `H(announcement)` with the identity key and post it to the registry | Posts due by 75% |
 | Ready | The announcement is valid once 2/3+1 members posted the same hash | — |
 | Serving | Release shares to attested TDs from the boundary on; serve announcement bytes to clients | Epoch N+1 |
 | Retired | Erase the share, or keep it for the retention or unblinding period, a registry parameter | After epoch N+1 |
@@ -169,7 +200,7 @@ TLS 1.3 with hybrid key exchange, self-signed certificates, and identity bound a
 
 | Channel | Messages |
 | --- | --- |
-| Peer to peer | `Dkg1`, `Dkg2`, `Complaint`; `Announcement` (exchanged to confirm agreement before posting); `WitnessLeaf(node, q, H(m))` → `Witnessed` or `Refused` |
+| Peer to peer | `Dkg1`, `Dkg2`, `Complaint`; `Announcement` (exchanged to confirm agreement before posting) |
 | TD to node | `ReleaseNonce(e)` → `Nonce`; `ReleaseRequest(evidence, nonces, wrap_pk, output_pk, e)` → `Release` or `Refused(reason)` |
 | Client to node | `GetAnnouncement(e)` → bytes, checked against the registry |
 
@@ -180,14 +211,15 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | Failure | Behaviour |
 | --- | --- |
 | Up to n − t nodes down at release | No impact; a TD needs t shares |
-| A node restarts mid-epoch | It recovers its seed and signing records from peers, regenerates its transport key, and sits out the rest of the epoch's duties; its share for the current epoch is lost, which is fine while t remain |
+| A node restarts mid-epoch | It re-keys (one registry transaction), observes the current epoch's DKG and holds a share from the next; its share of the current key is lost, which is fine while t remain |
 | A node misbehaves in the DKG | Signed evidence identifies it; the DKG reruns without it; the evidence can go to governance |
 | No 2/3+1 matching posts by the deadline | No valid announcement for N+1. Epoch N's key is extended for at most one epoch, then the system stops accepting new sessions (the research doc's proposal) |
 | The chain view goes stale | The node stops releasing keys; TDs keep running on keys they hold |
 | The chain view of fewer than t nodes is poisoned | Their announcements don't match and aren't counted; releases follow the announced set |
 | RPC providers are DoS'd | Nodes without an agreed fresh header stop releasing and posting (fail closed); TDs keep their keys; the next epoch may fail and extend the current key once |
-| A rolled-back node tries to reuse an LMS leaf (once on LMS) | Peers refuse to witness a different message for a recorded leaf; the node can't sign |
-| More than n − t nodes lose their state together | Their seeds are unrecoverable; they re-join through governance with new keys |
+| More than n − t nodes restart together (say an urgent upgrade) | The current epoch's key is lost; running TDs keep it. The nodes re-key, and governance calls an emergency epoch (below) |
+| A re-keyed node's image isn't approved | The registry takes the key (it can't check quotes); every honest peer leaves the node out of the membership |
+| An operator key is stolen | The thief can burn tickets, or run an approved image as that node on its own hardware; it can't get the node's key outside a TD or see shares. Governance replaces the operator address (not built yet) |
 
 ## Code plan
 
@@ -195,7 +227,7 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | --- | --- | --- |
 | Epoch state machine | `crates/kms-node` (new) | Sans-IO; events in, actions out; epoch, DKG and release logic |
 | DKG | `frost-p256` | `keys::dkg::{part1, part2, part3}`; identifiers from the membership snapshot |
-| Identity | `crates/kms-node` | Scheme 0: a secp256k1 ECDSA key (as an Ethereum address in the registry), fresh each boot and re-keyed with an operator ticket. LMS (`crates/kms-identity`, the spike) later, with witnessed signing |
+| Identity | `crates/kms-node` | Scheme 0: a secp256k1 ECDSA key (as an Ethereum address in the registry), fresh each boot and re-keyed with an operator ticket. LMS (`crates/kms-identity`, the spike) fits as scheme 1 through the same verifier |
 | Envelope suite | `crates/crypto` | Add HPKE `DHKEM(P-256)` beside X25519 (the `hpke` crate's `p256` feature), selected by the announcement's suite ID; session key derivation from a list of shared secrets |
 | Release, TD side | `crates/devnet/src/td_role.rs` | Release from t nodes; reconstruct and check against Y; sequence `ReleaseSet`; derive snapshot and blinding keys |
 | Registry reads | `crates/kms-node` | Header quorum plus `eth_getProof` verification |
@@ -210,7 +242,7 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 3. Release to TDs in the devnet, with the P-256 envelope suite.
 4. Registry reads against anvil, with peer-agreed headers and the announcement-bound grant rule.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
-6. Later: LMS identity (scheme 1) with witnessed leaves, and the announcement chain in the client SDK.
+6. Later: the announcement chain in the client SDK, and LMS identity (scheme 1) if a post-quantum identity is wanted.
 
 ## Parameters (not decided here)
 
@@ -218,7 +250,7 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | --- | --- | --- |
 | Epoch length | 24 hours | Registry parameter |
 | Membership snapshot, DKG start, posts due | 40%, 50%, 75% of the epoch | |
-| Threshold | floor(2n/3) + 1 | Same for release and witnessing |
+| Threshold | floor(2n/3) + 1 | Same for release |
 | DKG window | 60% of the epoch now; a fixed window (say 30 minutes) for long epochs | Each step is a lead time before the epoch starts (`Params::windowed`), so an emergency epoch takes one window, not most of a day |
 | Emergency lead | Just over the DKG window | Called by governance after an upgrade, once the upgraded nodes have re-keyed |
 | DKG attempts per epoch | f + 2 | Then the epoch extends the last key once ([step 1](../bench/results/kms-step1/results.md)) |
