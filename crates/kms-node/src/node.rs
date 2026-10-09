@@ -19,10 +19,13 @@
 //!    and the attempt reruns (FROST's DKG needs every participant's share,
 //!    so a rerun is how a participant is dropped), up to
 //!    [`Params::max_attempts`].
-//! 3. **Announce and post**: every honest node builds the same announcement
-//!    from the public transcript and posts its hash, signed by its identity
-//!    key.
-//! 4. **Ready** once t members posted the same hash; **failed** if none did
+//! 3. **Announce and link**: every honest node builds the same announcement
+//!    from the public transcript (naming the previous announcement) and
+//!    signs its hash with its identity key: a link ([`crate::chain`]). Nodes
+//!    exchange link signatures peer to peer.
+//! 4. **Ready** once t members of the previous announcement signed the same
+//!    hash; the node then publishes the link (the notaries sequence it) and
+//!    a checkpoint for the registry. **Failed** if no announcement got there
 //!    by the deadline, in which case epoch e's key is extended once.
 //!
 //! **Schedule.** Epoch e+1's DKG runs in a window that ends when e+1
@@ -39,9 +42,10 @@
 //! part; peers leave out of the membership snapshot any member whose
 //! registered key isn't attested to their policy.
 //!
-//! Safety doesn't depend on timing: an epoch is ready only on t identical
-//! posts, and the registry takes one post per node per epoch, so there is at
-//! most one valid announcement. Liveness assumes messages arrive within a
+//! Safety doesn't depend on timing: an epoch is ready only on t link
+//! signatures, and an honest member signs one announcement per (epoch,
+//! generation), so there is at most one valid announcement while at most f
+//! members are faulty. Liveness assumes messages arrive within a
 //! round ([`Params::round_ms`]) and fewer than a third of members are faulty.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,11 +55,12 @@ use frost::Identifier;
 use frost::keys::dkg::{self, round1, round2};
 use frost::keys::{KeyPackage, SecretShare};
 use frost_p256 as frost;
-use kms_identity::message::{Context, Kind};
+use kms_identity::message::Context;
 use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
-use crate::announce::Announcement;
+use crate::announce::{Announcement, Listed};
+use crate::chain::{Chain, ChainLink, Credential, LinkSig, link_digest};
 use crate::identity::Identity;
 use crate::msg::{Body, Envelope, Epoch, NodeId, TransportCert};
 use crate::rekey::{self, Ticket};
@@ -136,6 +141,13 @@ pub struct Member {
     pub evidence: Option<attest::Evidence>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub epoch: Epoch,
+    pub generation: u64,
+    pub hash: [u8; 32],
+}
+
 /// The registry's schedule: from `start`, epoch `epoch` and its successors
 /// follow every `epoch_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,9 +164,11 @@ pub struct ChainView {
     pub policy: [u8; 32],
     /// Emergency epochs, in order (none: epoch e starts at e * epoch_ms).
     pub anchors: Vec<Anchor>,
-    /// Accepted posts: epoch => node => announcement hash. An emergency
-    /// anchor voids the posts for its epoch and later.
-    pub posts: BTreeMap<Epoch, BTreeMap<NodeId, [u8; 32]>>,
+    /// Links as the notaries sequenced them (append-only, unverified: each
+    /// node verifies them itself).
+    pub archive: Vec<ChainLink>,
+    /// The registry's latest checkpoint.
+    pub checkpoint: Option<Checkpoint>,
 }
 
 #[derive(Clone, Debug)]
@@ -165,12 +179,15 @@ pub enum Action {
         to: NodeId,
         env: Envelope,
     },
-    /// Submit a post to the registry (any account may carry it).
-    Post {
-        node: NodeId,
+    /// Publish a ready link, for the notaries to sequence.
+    Publish(Box<ChainLink>),
+    /// Submit a checkpoint to the registry (any account may carry it):
+    /// signatures by members whose registered keys signed the link.
+    Checkpoint {
         epoch: Epoch,
-        announcement: [u8; 32],
-        signature: Vec<u8>,
+        generation: u64,
+        hash: [u8; 32],
+        sigs: Vec<(NodeId, Vec<u8>)>,
     },
     /// Register a fresh identity key (after a restart): any account may
     /// submit it; the ticket authorizes it, the evidence attests it.
@@ -235,7 +252,7 @@ struct Run {
     /// Messages for a later attempt, held until it starts.
     early: Vec<Envelope>,
     result: Option<(KeyPackage, Announcement, [u8; 32])>,
-    posted: bool,
+    signed: bool,
 }
 
 /// How long a node waits for its re-key to land before sending it again.
@@ -255,6 +272,8 @@ pub struct Setup {
     /// What a member's attestation must satisfy.
     pub policy: attest::Policy,
     pub ctx: Context,
+    /// The announcement the node's chain starts from (genesis).
+    pub genesis: Announcement,
     pub seed: Vec<u8>,
     pub now: u64,
 }
@@ -275,6 +294,15 @@ pub struct Node {
     quoter: Option<Box<dyn attest::Quoter>>,
     policy: attest::Policy,
     rekey_sent: Option<u64>,
+    /// The ticket and attestation for this boot's key, for signing links
+    /// from an announcement that lists an older key.
+    credential: Option<Credential>,
+    /// The verified announcement chain.
+    announcements: Chain,
+    /// How much of the archive has been read.
+    archive_seen: usize,
+    /// Link signatures heard: epoch => hash => node => signature.
+    links: BTreeMap<Epoch, BTreeMap<[u8; 32], BTreeMap<NodeId, LinkSig>>>,
     /// Members' attested keys, checked once: (node, key) => verdict.
     attested: BTreeMap<(NodeId, Vec<u8>), bool>,
     /// Transport certificates already checked against an identity.
@@ -304,6 +332,10 @@ impl Node {
             quoter: s.quoter,
             policy: s.policy,
             rekey_sent: None,
+            credential: None,
+            announcements: Chain::new(s.ctx, s.genesis),
+            archive_seen: 0,
+            links: BTreeMap::new(),
             attested: BTreeMap::new(),
             certs: BTreeSet::new(),
             ctx: s.ctx,
@@ -330,6 +362,11 @@ impl Node {
         self.chain.members.iter().any(|m| m.id == self.me && m.identity == me)
     }
 
+    /// The verified announcement chain.
+    pub fn announcements(&self) -> &Chain {
+        &self.announcements
+    }
+
     pub fn outcome(&self, epoch: Epoch) -> Option<&Outcome> {
         self.outcomes.get(&epoch)
     }
@@ -349,6 +386,15 @@ impl Node {
             self.log(format!("emergency: epoch {} starts at {}", a.epoch, a.start));
         }
         self.chain = view;
+        // Links the notaries sequenced: a restarted or late node catches up
+        // from here.
+        let fresh: Vec<ChainLink> = self.chain.archive[self.archive_seen.min(self.chain.archive.len())..].to_vec();
+        self.archive_seen = self.chain.archive.len();
+        for l in fresh {
+            if let Err(e) = self.announcements.add(&l) {
+                self.log(format!("archive: link for epoch {} refused: {e}", l.announcement.epoch));
+            }
+        }
         self.check_ready();
         std::mem::take(&mut self.out)
     }
@@ -361,21 +407,27 @@ impl Node {
         epoch_start(&self.chain.anchors, self.params.epoch_ms, e)
     }
 
+    /// How many emergency anchors apply to epoch `e`.
+    fn generation(&self, e: Epoch) -> u64 {
+        self.chain.anchors.iter().filter(|a| a.epoch <= e).count() as u64
+    }
+
     /// Start of attempt `k` of the DKG for `target` (which runs in target-1).
     fn attempt_start(&self, target: Epoch, k: u8) -> u64 {
         (self.epoch_start(target) + u64::from(k) * 3 * self.params.round_ms).saturating_sub(self.params.dkg_lead)
     }
 
-    /// Whether a member's registered key is attested (to this node's
-    /// policy, at the time it was registered).
-    fn is_attested(&mut self, m: &Member) -> bool {
+    /// Whether a member's registered key is attested to this node's policy,
+    /// appraised at `at_ms` (the start of the epoch being prepared, so every
+    /// node appraises at the same time).
+    fn is_attested(&mut self, m: &Member, at_ms: u64) -> bool {
         let Some(evidence) = &m.evidence else { return true };
         let key = (m.id, m.identity.clone());
         if let Some(v) = self.attested.get(&key) {
             return *v;
         }
         let rd = rekey::report_data(&self.ctx, m.id, &m.identity);
-        let ok = match attest::verify(evidence, &self.policy, &rd, self.now / 1000) {
+        let ok = match attest::verify(evidence, &self.policy, &rd, at_ms / 1000) {
             Ok(_) => true,
             Err(e) => {
                 self.log(format!("member {}: key not attested: {e:?}", m.id));
@@ -431,6 +483,11 @@ impl Node {
             None => return,
         };
         self.rekey_sent = Some(self.now);
+        self.credential = Some(Credential {
+            identity: address.clone(),
+            ticket: ticket.clone(),
+            evidence: evidence.clone(),
+        });
         self.log(format!("re-keying (rotation {})", ticket.rotation));
         self.out.push(Action::Rekey {
             node: self.me,
@@ -476,10 +533,22 @@ impl Node {
         }
     }
 
-    /// Signs a registry post. Public for the simulation's adversarial nodes.
-    pub fn sign_post(&self, epoch: Epoch, announcement: [u8; 32]) -> Vec<u8> {
-        let d = kms_identity::message::digest(&self.ctx, self.me, Kind::Post, epoch, &announcement);
-        self.identity.sign(&d)
+    /// Signs a link to `hash`, with a credential if the announcement it
+    /// links from lists an older key for this node. Public for the
+    /// simulation's adversarial nodes.
+    pub fn sign_link(&self, epoch: Epoch, hash: [u8; 32]) -> Option<LinkSig> {
+        let prev = self.announcements.latest_before(epoch)?;
+        let listed = prev.member(self.me)?;
+        let credential = if listed.identity == self.address() {
+            None
+        } else {
+            Some(Box::new(self.credential.clone()?))
+        };
+        Some(LinkSig {
+            node: self.me,
+            sig: self.identity.sign(&link_digest(&self.ctx, self.me, epoch, &hash)),
+            credential,
+        })
     }
 
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
@@ -504,8 +573,9 @@ impl Node {
 
     fn start_run(&mut self, target: Epoch) {
         let mut members = Vec::new();
+        let at = self.epoch_start(target);
         for m in self.chain.members.clone() {
-            if self.is_attested(&m) {
+            if self.is_attested(&m, at) {
                 members.push(m);
             }
         }
@@ -537,7 +607,7 @@ impl Node {
                 reveals: BTreeMap::new(),
                 early: Vec::new(),
                 result: None,
-                posted: false,
+                signed: false,
             },
         );
         if observer {
@@ -561,7 +631,7 @@ impl Node {
             Phase::Round1 if self.now >= start + r => self.end_round1(target),
             Phase::Round2 if self.now >= start + 2 * r => self.end_round2(target),
             Phase::Complaints if self.now >= start + 3 * r => self.end_complaints(target),
-            Phase::Done => self.maybe_post(target),
+            Phase::Done => self.maybe_sign(target),
             _ => {}
         }
     }
@@ -804,7 +874,7 @@ impl Node {
                 let run = self.runs.get_mut(&target).expect("run");
                 run.result = Some((key, a, h));
                 run.phase = Phase::Done;
-                self.maybe_post(target);
+                self.maybe_sign(target);
             }
             Err(e) => {
                 let culprits = self.culprits(target, &e);
@@ -825,10 +895,23 @@ impl Node {
             chain_id: self.ctx.chain_id,
             registry: self.ctx.registry,
             epoch: target,
-            members: run.members.iter().map(|m| (m.id, m.identity.clone())).collect(),
+            generation: self.generation(target),
+            prev: self.announcements.latest_before(target).map(|a| (a.epoch, a.hash())),
+            start_ms: self.epoch_start(target),
+            members: run
+                .members
+                .iter()
+                .map(|m| Listed {
+                    id: m.id,
+                    identity: m.identity.clone(),
+                    operator: m.operator.clone(),
+                    rotations: m.rotations,
+                })
+                .collect(),
             holders: run.eligible.iter().copied().collect(),
             threshold: run.t,
             policy: self.chain.policy,
+            custodian_policy: serde_json::to_vec(&self.policy).expect("serializable"),
             transport: run.r1.iter().map(|(id, s)| (*id, s.next.key)).collect(),
             group_key: public.verifying_key().serialize().expect("serializable"),
             verifying_shares: public
@@ -840,22 +923,41 @@ impl Node {
         }
     }
 
-    fn maybe_post(&mut self, target: Epoch) {
+    /// Signs the link to this node's announcement and sends it to peers.
+    fn maybe_sign(&mut self, target: Epoch) {
         let deadline = self.epoch_start(target).saturating_sub(self.params.post_lead);
         let run = &self.runs[&target];
-        if run.posted || self.now > deadline {
+        if run.signed || self.now > deadline {
             return;
         }
         let Some((_, _, h)) = &run.result else { return };
         let h = *h;
-        let signature = self.sign_post(target, h);
-        self.out.push(Action::Post {
-            node: self.me,
-            epoch: target,
-            announcement: h,
-            signature,
+        self.runs.get_mut(&target).expect("run").signed = true;
+        let Some(link) = self.sign_link(target, h) else {
+            self.log(format!(
+                "epoch {target}: can't sign the link (no previous announcement or credential)"
+            ));
+            return;
+        };
+        self.on_link(target, h, link.clone());
+        let env = self.envelope(Body::Link {
+            target,
+            hash: h,
+            link: Box::new(link),
         });
-        self.runs.get_mut(&target).expect("run").posted = true;
+        self.out.push(Action::Broadcast(env));
+    }
+
+    /// A link signature from a peer (or this node). Checked when the link is
+    /// assembled; one per node per announcement.
+    fn on_link(&mut self, target: Epoch, hash: [u8; 32], link: LinkSig) {
+        self.links
+            .entry(target)
+            .or_default()
+            .entry(hash)
+            .or_default()
+            .entry(link.node)
+            .or_insert(link);
     }
 
     fn check_ready(&mut self) {
@@ -864,12 +966,17 @@ impl Node {
             if self.outcomes.contains_key(&target) {
                 continue;
             }
-            let t = self.runs[&target].t as usize;
-            let mut counts: BTreeMap<[u8; 32], usize> = BTreeMap::new();
-            for h in self.chain.posts.get(&target).into_iter().flat_map(|p| p.values()) {
-                *counts.entry(*h).or_default() += 1;
+            let generation = self.generation(target);
+            // Ready from the chain (assembled here, or from the archive).
+            let mut ready = self
+                .announcements
+                .best(target)
+                .filter(|a| a.generation == generation)
+                .map(|a| a.hash());
+            if ready.is_none() {
+                ready = self.assemble(target, generation);
             }
-            if let Some((hash, _)) = counts.into_iter().find(|(_, c)| *c >= t) {
+            if let Some(hash) = ready {
                 let run = self.runs.get_mut(&target).expect("run");
                 let mine = run.result.take().filter(|(_, _, h)| *h == hash);
                 let (share, announcement) = match mine {
@@ -897,6 +1004,51 @@ impl Node {
         }
     }
 
+    /// Tries to complete the link to this node's own announcement for
+    /// `target` from the signatures heard. On success the link joins the
+    /// chain and is published, with a checkpoint for the registry.
+    fn assemble(&mut self, target: Epoch, generation: u64) -> Option<[u8; 32]> {
+        let (_, a, hash) = self.runs.get(&target)?.result.as_ref()?;
+        let (a, hash) = (a.clone(), *hash);
+        if a.generation != generation {
+            return None;
+        }
+        let prev = self.announcements.latest_before(target)?.clone();
+        let need = prev.threshold as usize;
+        let sigs: Vec<LinkSig> = self.links.get(&target)?.get(&hash)?.values().cloned().collect();
+        if sigs.len() < need {
+            return None;
+        }
+        let link = ChainLink { announcement: a, sigs };
+        if self.announcements.add(&link).is_err() {
+            return None;
+        }
+        // For the registry: only signatures by keys it has (a member that
+        // re-keyed since signing no longer counts there).
+        let registered: BTreeMap<NodeId, Vec<u8>> =
+            self.chain.members.iter().map(|m| (m.id, m.identity.clone())).collect();
+        let sigs = link
+            .sigs
+            .iter()
+            .filter(|s| {
+                let key = match &s.credential {
+                    Some(c) => Some(&c.identity),
+                    None => prev.member(s.node).map(|m| &m.identity),
+                };
+                key.is_some_and(|k| registered.get(&s.node) == Some(k))
+            })
+            .map(|s| (s.node, s.sig.clone()))
+            .collect();
+        self.out.push(Action::Checkpoint {
+            epoch: target,
+            generation,
+            hash,
+            sigs,
+        });
+        self.out.push(Action::Publish(Box::new(link)));
+        Some(hash)
+    }
+
     fn retire(&mut self) {
         let now = self.now;
         let keep = self.params.retention_ms;
@@ -922,6 +1074,13 @@ impl Node {
     pub fn handle(&mut self, env: Envelope) -> Vec<Action> {
         match env.body.clone() {
             Body::Echo(inner) => self.accept(*inner),
+            // Self-verifying: checked when the link is assembled.
+            Body::Link { target, hash, link } => {
+                if self.registered() {
+                    self.on_link(target, hash, *link);
+                    self.check_ready();
+                }
+            }
             _ => self.accept(env),
         }
         std::mem::take(&mut self.out)
@@ -958,7 +1117,7 @@ impl Node {
             | Body::Round2 { attempt, .. }
             | Body::Complaint { attempt, .. }
             | Body::Reveal { attempt, .. } => *attempt,
-            Body::Echo(_) => return,
+            Body::Echo(_) | Body::Link { .. } => return,
         };
         if attempt > run.attempt {
             self.runs.get_mut(&target).expect("run").early.push(env);

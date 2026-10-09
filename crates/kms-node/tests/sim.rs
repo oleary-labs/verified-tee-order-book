@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use frost_p256 as frost;
+use kms_node::chain::{Chain, ChainLink};
 use kms_node::msg::{Epoch, NodeId};
 use kms_node::node::Anchor;
 use kms_node::node::{Outcome, threshold};
@@ -112,12 +113,36 @@ fn check_ready(cfg: &Config, r: &Report, epochs: std::ops::RangeInclusive<Epoch>
     }
 }
 
+/// The announcement chain, as a client sees it: every sequenced link
+/// verifies from the genesis pin, and every running node has the same head.
+fn check_chain(r: &Report) -> Chain {
+    let mut c = Chain::new(sim::context(), r.genesis.clone());
+    for l in &r.archive {
+        if let Err(e) = c.add(l) {
+            panic!("epoch {}: link refused: {e}", l.announcement.epoch);
+        }
+    }
+    let head = c.head();
+    for (id, h) in &r.heads {
+        assert_eq!(*h, (head.epoch, head.generation, head.hash()), "node {id}'s head");
+    }
+    c
+}
+
 #[test]
 fn every_epoch_gets_a_key_with_all_members_holding_shares() {
     for n in [4, 7, 10] {
         let cfg = config(n, 1, 3);
         let r = sim::run(&cfg);
         check_ready(&cfg, &r, 1..=3, &[]);
+        // The last simulated epoch prepares the next one, so the chain runs
+        // to epoch 4. Each link is signed by members of the one before, and
+        // each is checkpointed.
+        let chain = check_chain(&r);
+        assert_eq!(chain.head().epoch, 4);
+        assert_eq!(chain.path().len(), 4);
+        let checkpointed: Vec<u64> = r.checkpoints.iter().map(|c| c.epoch).collect();
+        assert_eq!(checkpointed, vec![1, 2, 3, 4], "n={n}");
         let holders = check_safety(&cfg, &r);
         for e in 1..=3 {
             assert_eq!(holders[&e].len(), n as usize, "n={n} epoch {e}");
@@ -141,7 +166,7 @@ fn a_faulty_member_is_excluded_or_tolerated() {
         (Behaviour::WithholdFrom(vec![1]), false),
         (Behaviour::Equivocate, false),
         (Behaviour::FalseComplaint(2), true),
-        (Behaviour::WrongPost, true),
+        (Behaviour::WrongLink, true),
     ];
     for (b, holds) in cases {
         let mut cfg = config(n, 7, 2);
@@ -223,7 +248,7 @@ fn a_restart_mid_dkg_observes_then_rejoins() {
     let r = sim::run(&cfg);
     let holders = check_safety(&cfg, &r);
     assert!(!holders[&1].contains(&1));
-    // The restarted node still learns epoch 1 is ready (from the posts),
+    // The restarted node still learns epoch 1 is ready (from the archive),
     // without a share; it holds one from epoch 2.
     assert!(matches!(
         r.outcomes[&1].get(&1),
@@ -291,7 +316,7 @@ fn random_faults_within_the_bound() {
         3 => Behaviour::WithholdFrom(vec![(pick as u32 / 7) % n]),
         4 => Behaviour::Equivocate,
         5 => Behaviour::FalseComplaint((pick as u32 / 7) % n),
-        _ => Behaviour::WrongPost,
+        _ => Behaviour::WrongLink,
     };
     let mut runs = 0;
     for seed in 0..40u64 {
@@ -308,6 +333,7 @@ fn random_faults_within_the_bound() {
         let r = sim::run(&cfg);
         check_safety(&cfg, &r);
         check_ready(&cfg, &r, 1..=2, &[]);
+        assert_eq!(check_chain(&r).head().epoch, 3, "seed {seed}");
         runs += 1;
     }
     assert_eq!(runs, 40);
@@ -379,11 +405,17 @@ fn a_restart_rekeys_and_rejoins() {
     assert_eq!(m.rotations, 1);
     assert_eq!(m.identity, r.identities[&2], "the registry has the new key");
     assert!(m.evidence.is_some());
-    // With the new key it holds a share of the next epoch and posts (the
-    // registry checks the post against the new address).
+    // With the new key it holds a share of the next epochs, and the
+    // announcements list its new key.
     let holders = check_safety(&cfg, &r);
     assert!(holders[&2].contains(&2) && holders[&3].contains(&2));
-    assert!(r.posts[&2].contains_key(&2));
+    let a3 = &r
+        .archive
+        .iter()
+        .find(|l| l.announcement.epoch == 3)
+        .expect("epoch 3")
+        .announcement;
+    assert_eq!(a3.member(2).expect("listed").identity, r.identities[&2]);
     check_ready(&cfg, &r, 2..=3, &[]);
 }
 
@@ -407,7 +439,7 @@ fn an_unauthorized_restart_stays_out() {
                     announcement: Some(a), ..
                 }) = outs.get(&2)
                 {
-                    assert!(!a.members.iter().any(|(m, _)| *m == 2), "node {id}");
+                    assert!(!a.members.iter().any(|m| m.id == 2), "node {id}");
                     assert_eq!(a.members.len(), 6);
                 }
             }
@@ -460,6 +492,127 @@ fn a_fleet_wide_upgrade_then_an_emergency_epoch() {
     assert_eq!(holders[&2].len(), n as usize);
     // The schedule carries on from the anchor.
     check_ready(&cfg, &r, 2..=3, &[]);
+    // Nobody holds a key epoch 1's announcement lists, so every signature on
+    // the link into epoch 2 carries an operator ticket and an attestation:
+    // the chain crosses the restart without governance signing anything.
+    let chain = check_chain(&r);
+    let link2 = r.archive.iter().find(|l| l.announcement.epoch == 2).expect("epoch 2");
+    assert!(link2.sigs.iter().all(|s| s.credential.is_some()));
+    let link3 = r.archive.iter().find(|l| l.announcement.epoch == 3).expect("epoch 3");
+    assert!(link3.sigs.iter().all(|s| s.credential.is_none()));
+    assert_eq!(chain.head().epoch, 4);
+    assert!(r.checkpoints.iter().any(|c| c.epoch == 2 && c.generation == 1));
+}
+
+/// What a verifier refuses on a link: tickets from someone else, for
+/// another node or an old rotation; attestations from an unapproved
+/// attestor; a slot counted twice; fewer than t signers.
+#[test]
+fn the_chain_refuses_bad_links() {
+    use kms_node::chain::count_signers;
+    let n = 7;
+    let (mut cfg, len) = windowed(n, 34, 2);
+    cfg.crashes = (0..n)
+        .map(|id| restart(id, len + 5_000, len + 6_000, Restart::Upgrade))
+        .collect();
+    let r = sim::run(&cfg);
+    let ctx = sim::context();
+    let link = r
+        .archive
+        .iter()
+        .find(|l| l.announcement.epoch == 2)
+        .expect("epoch 2")
+        .clone();
+    let prev = r
+        .archive
+        .iter()
+        .find(|l| l.announcement.epoch == 1)
+        .expect("epoch 1")
+        .announcement
+        .clone();
+    let next = &link.announcement;
+    let good = count_signers(&ctx, &prev, next, &link.sigs);
+    assert!(good >= prev.threshold as usize);
+    let tamper = |f: &dyn Fn(&mut kms_node::chain::LinkSig)| {
+        let mut sigs = link.sigs.clone();
+        f(&mut sigs[0]);
+        count_signers(&ctx, &prev, next, &sigs)
+    };
+    // A ticket signed by another key.
+    let other = kms_identity::ecdsa::EcdsaKey::from_bytes(&[0x77; 32]).unwrap();
+    assert_eq!(
+        tamper(&|s| {
+            let c = s.credential.as_mut().unwrap();
+            c.ticket = kms_node::rekey::Ticket::issue(&other, &ctx, c.ticket.node, c.ticket.rotation);
+        }),
+        good - 1
+    );
+    // Another node's ticket, or an earlier rotation than listed.
+    let theirs = link.sigs[1].credential.as_ref().unwrap().ticket.clone();
+    assert_eq!(
+        tamper(&|s| s.credential.as_mut().unwrap().ticket = theirs.clone()),
+        good - 1
+    );
+    let mut old = prev.clone();
+    old.members[0].rotations = 5;
+    assert_eq!(count_signers(&ctx, &old, next, &link.sigs), good - 1);
+    // Evidence from an attestor the policy doesn't name.
+    let rogue = attest::MockQuoter {
+        key: crypto::sig::Keypair::from_seed([0x55; 32]),
+        measurement: attest::Measurement {
+            mrtd: [0xa2; 48],
+            rtmr: [[0; 48]; 4],
+        },
+    };
+    assert_eq!(
+        tamper(&|s| {
+            let c = s.credential.as_mut().unwrap();
+            let rd = kms_node::rekey::report_data(&ctx, s.node, &c.identity);
+            c.evidence = attest::Quoter::evidence(&rogue, rd).unwrap();
+        }),
+        good - 1
+    );
+    // A slot counted once, however often it appears.
+    let mut doubled = link.sigs.clone();
+    doubled.extend(link.sigs.clone());
+    assert_eq!(count_signers(&ctx, &prev, next, &doubled), good);
+    // Fewer than t: the chain refuses the link.
+    let mut chain = Chain::new(ctx, r.genesis.clone());
+    for l in r.archive.iter().filter(|l| l.announcement.epoch < 2) {
+        chain.add(l).unwrap();
+    }
+    let short = ChainLink {
+        announcement: next.clone(),
+        sigs: link.sigs[..prev.threshold as usize - 1].to_vec(),
+    };
+    assert!(chain.add(&short).is_err());
+    assert!(chain.add(&link).unwrap());
+}
+
+/// A client pins genesis, or the registry's latest checkpoint, and walks.
+#[test]
+fn a_client_walks_from_a_pin_or_a_checkpoint() {
+    let cfg = config(4, 35, 4);
+    let r = sim::run(&cfg);
+    let full = check_chain(&r);
+    // From the checkpoint for epoch 2: the client takes the hash from the
+    // registry and the announcement from anyone, then walks the rest.
+    let cp = r.checkpoints.iter().find(|c| c.epoch == 2).expect("checkpoint");
+    let pinned = r
+        .archive
+        .iter()
+        .find(|l| l.announcement.hash() == cp.hash)
+        .expect("announcement")
+        .announcement
+        .clone();
+    let mut client = Chain::new(sim::context(), pinned);
+    let mut added = 0;
+    for l in r.archive.iter().filter(|l| l.announcement.epoch > 2) {
+        assert!(client.add(l).unwrap());
+        added += 1;
+    }
+    assert_eq!(added, full.head().epoch - 2);
+    assert_eq!(client.head().hash(), full.head().hash());
 }
 
 #[test]
@@ -482,6 +635,18 @@ fn an_emergency_replaces_an_already_agreed_key() {
     let holders = check_safety(&cfg, &r);
     assert_eq!(holders[&2].len(), 4);
     check_ready(&cfg, &r, 2..=2, &[]);
+    // Both announcements for epoch 2 are validly linked; the later
+    // generation is the one that counts, and the registry checkpointed it.
+    let chain = check_chain(&r);
+    let gens: Vec<u64> = r
+        .archive
+        .iter()
+        .filter(|l| l.announcement.epoch == 2)
+        .map(|l| l.announcement.generation)
+        .collect();
+    assert_eq!(gens, vec![0, 1]);
+    assert_eq!(chain.best(2).unwrap().generation, 1);
+    assert_eq!(r.checkpoints.last().map(|c| (c.epoch, c.generation)), Some((2, 1)));
 }
 
 #[test]

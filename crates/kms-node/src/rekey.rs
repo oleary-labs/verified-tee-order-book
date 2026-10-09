@@ -49,7 +49,12 @@ impl Ticket {
 
     /// Signed by `operator` (an address) for this node's next rotation.
     pub fn valid(&self, ctx: &Context, operator: &[u8], rotations: u64) -> bool {
-        self.rotation == rotations && ecdsa::verify(operator, &Self::digest(ctx, self.node, self.rotation), &self.sig)
+        self.rotation == rotations && self.signed_by(ctx, operator)
+    }
+
+    /// Signed by `operator`, for whatever rotation it names.
+    pub fn signed_by(&self, ctx: &Context, operator: &[u8]) -> bool {
+        ecdsa::verify(operator, &Self::digest(ctx, self.node, self.rotation), &self.sig)
     }
 }
 

@@ -4,10 +4,12 @@ pragma solidity ^0.8.20;
 import {IIdentityVerifier} from "./IIdentityVerifier.sol";
 
 /// @title KMS registry (research spike)
-/// @notice The source of truth for who the KMS nodes are and what each has
-///         committed to per epoch. Each node posts once per epoch, signed by
-///         its identity key; anyone may submit the transaction, since
-///         authority comes from the signature, not the sender.
+/// @notice The root for who the KMS nodes are, their keys, the epoch
+///         schedule, and checkpoints of the announcement chain. Per-epoch
+///         agreement happens off chain: each epoch's announcement is valid
+///         once t members of the previous one sign it (a link). Anyone may
+///         checkpoint a link here with t signatures by members' registered
+///         keys; authority comes from the signatures, not the sender.
 ///
 ///         Identity is pluggable (scheme 0: ECDSA address; scheme 1: LMS).
 ///         For stateful schemes the registry is the counter: it records each
@@ -23,12 +25,13 @@ import {IIdentityVerifier} from "./IIdentityVerifier.sol";
 ///
 ///         Epochs are `epochLength` long from `genesis`, until an emergency
 ///         epoch (say after a security upgrade) anchors the next epoch to
-///         start sooner; posts for that epoch and later are void.
+///         start sooner, and raises that epoch's generation: a checkpoint for
+///         the new generation supersedes one for the old.
 ///
 ///         Spike scope: membership and emergencies are set by an admin (the
 ///         research doc's phase 0); member governance comes later.
 contract KmsRegistry {
-    uint8 public constant POST = 1;
+    uint8 public constant LINK = 1;
     uint8 public constant ROTATE = 2;
     uint8 public constant REKEY = 3;
 
@@ -50,10 +53,10 @@ contract KmsRegistry {
         uint64 start;
     }
 
-    struct Post {
-        bytes32 commitment;
-        /// The schedule generation it was made under (see `generation`).
+    struct Checkpoint {
+        uint64 epoch;
         uint64 generation;
+        bytes32 hash;
     }
 
     address public immutable admin;
@@ -61,14 +64,15 @@ contract KmsRegistry {
     uint64 public immutable epochLength;
     mapping(uint16 => IIdentityVerifier) public verifiers;
     mapping(uint32 => Member) internal members;
-    /// node => epoch => the node's commitment for that epoch.
-    mapping(uint32 => mapping(uint64 => Post)) internal _posts;
+    uint32 public activeCount;
+    /// The latest checkpoint of the announcement chain.
+    Checkpoint public latest;
     /// Emergency epochs, in order.
     Anchor[] public anchors;
 
     event MemberAdded(uint32 indexed node, uint16 scheme, bytes publicKey);
     event MemberRemoved(uint32 indexed node);
-    event Posted(uint32 indexed node, uint64 indexed epoch, bytes32 commitment);
+    event Checkpointed(uint64 indexed epoch, uint64 generation, bytes32 hash);
     event Rotated(uint32 indexed node, uint16 scheme, bytes publicKey);
     /// The evidence is only logged: peers read and check it.
     event Rekeyed(uint32 indexed node, uint64 rotation, uint16 scheme, bytes publicKey, bytes evidence);
@@ -80,7 +84,9 @@ contract KmsRegistry {
     error UnknownScheme();
     error BadSignature();
     error IndexNotIncreasing(uint64 last, uint64 got);
-    error AlreadyPosted();
+    error StaleCheckpoint();
+    error SignersNotIncreasing();
+    error TooFewSigners(uint256 got, uint256 need);
 
     constructor(address admin_, uint64 genesis_, uint64 epochLength_) {
         (admin, genesis, epochLength) = (admin_, genesis_, epochLength_);
@@ -103,12 +109,20 @@ contract KmsRegistry {
         // signatures and tickets stay unusable.
         (m.scheme, m.active, m.used, m.lastIndex) = (scheme, true, false, 0);
         (m.operator, m.publicKey) = (operator, publicKey);
+        activeCount += 1;
         emit MemberAdded(node, scheme, publicKey);
     }
 
     function removeMember(uint32 node) external onlyAdmin {
-        members[node].active = false;
+        Member storage m = _active(node);
+        m.active = false;
+        activeCount -= 1;
         emit MemberRemoved(node);
+    }
+
+    /// floor(2n/3) + 1 of the active members.
+    function threshold() public view returns (uint256) {
+        return (2 * uint256(activeCount)) / 3 + 1;
     }
 
     function member(uint32 node) external view returns (Member memory) {
@@ -121,23 +135,26 @@ contract KmsRegistry {
         return sha256(abi.encodePacked("KMS-REGISTRY-V1", block.chainid, address(this), node, kind, epoch, payload));
     }
 
-    /// A node's commitment for an epoch (its announcement and key hashes).
-    function post(uint32 node, uint64 epoch, bytes32 commitment, bytes calldata signature) external {
-        Member storage m = _active(node);
-        if (posts(node, epoch) != bytes32(0)) revert AlreadyPosted();
-        _authorise(m, digest(node, POST, epoch, commitment), signature);
-        _posts[node][epoch] = Post(commitment, generation(epoch));
-        emit Posted(node, epoch, commitment);
-    }
-
-    /// A node's commitment for an epoch, unless an emergency voided it.
-    function posts(uint32 node, uint64 epoch) public view returns (bytes32) {
-        Post storage p = _posts[node][epoch];
-        return p.generation == generation(epoch) ? p.commitment : bytes32(0);
+    /// Checkpoints the announcement chain: `hash` is epoch `epoch`'s
+    /// announcement, linked by `nodes` (strictly increasing) with `sigs` over
+    /// `digest(node, LINK, epoch, hash)`, checked against their registered
+    /// keys. Needs `threshold()` of them, and a later (epoch, generation)
+    /// than the last checkpoint; epochs may be skipped.
+    function checkpoint(uint64 epoch, bytes32 hash, uint32[] calldata nodes, bytes[] calldata sigs) external {
+        uint64 g = generation(epoch);
+        if (epoch < latest.epoch || (epoch == latest.epoch && g <= latest.generation)) revert StaleCheckpoint();
+        uint256 need = threshold();
+        if (nodes.length < need || sigs.length != nodes.length) revert TooFewSigners(nodes.length, need);
+        for (uint256 i = 0; i < nodes.length; i++) {
+            if (i > 0 && nodes[i] <= nodes[i - 1]) revert SignersNotIncreasing();
+            _authorise(_active(nodes[i]), digest(nodes[i], LINK, epoch, hash), sigs[i]);
+        }
+        latest = Checkpoint(epoch, g, hash);
+        emit Checkpointed(epoch, g, hash);
     }
 
     /// How many emergencies have re-anchored `epoch` (or an earlier one):
-    /// a post made under a smaller count is void.
+    /// a checkpoint for a larger count supersedes one for a smaller.
     function generation(uint64 epoch) public view returns (uint64 g) {
         for (uint256 i = 0; i < anchors.length; i++) {
             if (anchors[i].epoch <= epoch) g++;
@@ -167,8 +184,8 @@ contract KmsRegistry {
         return genesis + e * epochLength;
     }
 
-    /// The next epoch starts `lead` seconds from now, and what was posted
-    /// for it is void: nodes generate its key afresh. For a security
+    /// The next epoch starts `lead` seconds from now, at a new generation:
+    /// nodes generate its key afresh, and its new link supersedes any made. For a security
     /// upgrade, after the upgraded nodes have re-keyed.
     function emergencyEpoch(uint64 lead) external onlyAdmin {
         uint64 next = epochOf(uint64(block.timestamp)) + 1;

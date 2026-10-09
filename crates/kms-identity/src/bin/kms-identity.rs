@@ -121,10 +121,10 @@ fn run(cmd: Cmd) -> Result<Vec<u8>, String> {
             payload,
         } => {
             let kind = match kind.as_str() {
-                "post" => Kind::Post,
+                "link" => Kind::Link,
                 "rotate" => Kind::Rotate,
                 "rekey" => Kind::Rekey,
-                _ => return Err("kind: post, rotate or rekey".into()),
+                _ => return Err("kind: link, rotate or rekey".into()),
             };
             let ctx = Context {
                 chain_id,

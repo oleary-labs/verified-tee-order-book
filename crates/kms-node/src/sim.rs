@@ -2,9 +2,12 @@
 //!
 //! - **Network:** each message is delivered after a random delay within
 //!   `delay_ms`; a crashed node neither sends nor receives.
-//! - **Registry:** accepts a post only with a valid identity signature over
-//!   the registry digest, and at most one post per node per epoch; posts
-//!   become visible to every node after `block_ms`.
+//! - **Registry:** accepts a checkpoint only with t valid signatures by
+//!   members' registered keys, for a later (epoch, generation) than the last;
+//!   it becomes visible to every node after `block_ms`.
+//! - **Notaries:** sequence published links into an append-only archive,
+//!   visible to every node after `block_ms`; nodes verify each link
+//!   themselves.
 //! - **Registry:** also takes re-keys (an operator ticket for the node's
 //!   next rotation, with the new key's attestation) and emergency epochs.
 //! - **Faults:** crashes (with optional restart, which loses all in-memory
@@ -16,15 +19,17 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use frost_p256 as frost;
-use kms_identity::message::{Context, Kind};
+use kms_identity::message::Context;
 use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 
 use kms_identity::ecdsa::EcdsaKey;
 
+use crate::announce::{Announcement, Listed};
+use crate::chain::{ChainLink, link_digest};
 use crate::identity::Identity;
 use crate::msg::{Body, Envelope, Epoch, NodeId};
-use crate::node::{Action, Anchor, ChainView, Member, Node, Outcome, Params, Setup, identifier};
+use crate::node::{Action, Anchor, ChainView, Checkpoint, Member, Node, Outcome, Params, Setup, identifier, threshold};
 use crate::rekey::Ticket;
 use crate::rng::SeededRng;
 
@@ -44,8 +49,8 @@ pub enum Behaviour {
     Equivocate,
     /// Complains about an honest node, which then reveals.
     FalseComplaint(NodeId),
-    /// Posts a hash that isn't the agreed announcement.
-    WrongPost,
+    /// Signs a link to a hash that isn't the agreed announcement.
+    WrongLink,
     /// Delivers its round-1 package to one honest node, just before the
     /// deadline, and to no one else: that node includes it, the rest
     /// exclude it, so their views diverge. Outside the timing assumption;
@@ -138,8 +143,14 @@ pub struct Report {
     /// For each epoch, how many running nodes still held a share of its key
     /// just before it ended.
     pub live_holders: BTreeMap<Epoch, usize>,
-    /// Accepted posts.
-    pub posts: BTreeMap<Epoch, BTreeMap<NodeId, [u8; 32]>>,
+    /// The pinned announcement every node (and client) starts from.
+    pub genesis: Announcement,
+    /// Links the notaries sequenced, in order.
+    pub archive: Vec<ChainLink>,
+    /// Checkpoints the registry accepted, in order.
+    pub checkpoints: Vec<Checkpoint>,
+    /// Each running node's chain head at the end: (epoch, generation, hash).
+    pub heads: BTreeMap<NodeId, (Epoch, u64, [u8; 32])>,
     pub messages: u64,
     pub bytes: u64,
     pub log: Vec<String>,
@@ -221,8 +232,10 @@ pub fn run(cfg: &Config) -> Report {
         members: members.clone(),
         policy: Sha256::digest(b"policy").into(),
         anchors: Vec::new(),
-        posts: BTreeMap::new(),
+        archive: Vec::new(),
+        checkpoint: None,
     };
+    let genesis = genesis(cfg, &members);
     // First boot: the node has the key the registry was set up with. A
     // restart: it makes a fresh one and re-keys with its operator's ticket
     // for its next rotation.
@@ -260,7 +273,8 @@ pub fn run(cfg: &Config) -> Report {
             ticket,
             quoter: Some(Box::new(quoter(cfg.seed, measurement))),
             policy: policy(cfg.seed),
-            ctx: ctx.clone_ctx(),
+            ctx,
+            genesis: genesis.clone(),
             seed,
             now,
         })
@@ -284,7 +298,10 @@ pub fn run(cfg: &Config) -> Report {
         members: Vec::new(),
         anchors: Vec::new(),
         live_holders: BTreeMap::new(),
-        posts: BTreeMap::new(),
+        genesis: genesis.clone(),
+        archive: Vec::new(),
+        checkpoints: Vec::new(),
+        heads: BTreeMap::new(),
         messages: 0,
         bytes: 0,
         log: Vec::new(),
@@ -320,19 +337,33 @@ pub fn run(cfg: &Config) -> Report {
                     start: now + x.lead,
                 };
                 chain.anchors.push(a);
-                chain.posts.retain(|e, _| *e < a.epoch);
-                pending.posts.retain(|p| p.2 < a.epoch);
                 report
                     .log
                     .push(format!("{now}: emergency: epoch {} starts at {}", a.epoch, a.start));
                 changed = true;
             }
         }
-        let (landed, waiting): (Vec<_>, Vec<_>) = pending.posts.drain(..).partition(|p| p.0 <= now);
-        pending.posts = waiting;
-        for (_, node, epoch, h) in landed {
-            chain.posts.entry(epoch).or_default().entry(node).or_insert(h);
-            changed = true;
+        let (landed, waiting): (Vec<_>, Vec<_>) = pending.archive.drain(..).partition(|p| p.0 <= now);
+        pending.archive = waiting;
+        for (_, link) in landed {
+            let h = link.announcement.hash();
+            if !chain.archive.iter().any(|l| l.announcement.hash() == h) {
+                chain.archive.push(*link);
+                changed = true;
+            }
+        }
+        let (landed, waiting): (Vec<_>, Vec<_>) = pending.checkpoints.drain(..).partition(|p| p.0 <= now);
+        pending.checkpoints = waiting;
+        for (_, c) in landed {
+            // Checked again as it lands: only a later one moves forward.
+            if chain
+                .checkpoint
+                .is_none_or(|l| (c.epoch, c.generation) > (l.epoch, l.generation))
+            {
+                chain.checkpoint = Some(c);
+                report.checkpoints.push(c);
+                changed = true;
+            }
         }
         let (landed, waiting): (Vec<_>, Vec<_>) = pending.rekeys.drain(..).partition(|r| r.0 <= now);
         pending.rekeys = waiting;
@@ -420,23 +451,42 @@ pub fn run(cfg: &Config) -> Report {
     for (id, n) in &nodes {
         report.outcomes.insert(*id, n.outcomes().clone());
         report.identities.insert(*id, n.address());
+        let h = n.announcements().head();
+        report.heads.insert(*id, (h.epoch, h.generation, h.hash()));
     }
     report.members = chain.members;
     report.anchors = chain.anchors;
-    report.posts = chain.posts;
+    report.archive = chain.archive;
     report
 }
 
-trait CloneCtx {
-    fn clone_ctx(&self) -> Context;
-}
-
-impl CloneCtx for Context {
-    fn clone_ctx(&self) -> Context {
-        Context {
-            chain_id: self.chain_id,
-            registry: self.registry,
-        }
+/// The pinned genesis announcement: the registry's initial members, no key.
+fn genesis(cfg: &Config, members: &[Member]) -> Announcement {
+    let ctx = context();
+    Announcement {
+        chain_id: ctx.chain_id,
+        registry: ctx.registry,
+        epoch: 0,
+        generation: 0,
+        prev: None,
+        start_ms: 0,
+        members: members
+            .iter()
+            .map(|m| Listed {
+                id: m.id,
+                identity: m.identity.clone(),
+                operator: m.operator.clone(),
+                rotations: m.rotations,
+            })
+            .collect(),
+        holders: Vec::new(),
+        threshold: threshold(members.len()),
+        policy: Sha256::digest(b"policy").into(),
+        custodian_policy: serde_json::to_vec(&policy(cfg.seed)).expect("serializable"),
+        transport: Vec::new(),
+        group_key: Vec::new(),
+        verifying_shares: Vec::new(),
+        transcript: [0; 32],
     }
 }
 
@@ -448,8 +498,10 @@ fn delay(cfg: &Config, rng: &mut SeededRng) -> u64 {
 /// What the registry has accepted but not yet included in a block.
 #[derive(Default)]
 struct Pending {
-    /// (lands at, node, epoch, announcement hash)
-    posts: Vec<(u64, NodeId, Epoch, [u8; 32])>,
+    /// (lands at, link)
+    archive: Vec<(u64, Box<ChainLink>)>,
+    /// (lands at, checkpoint)
+    checkpoints: Vec<(u64, Checkpoint)>,
     rekeys: Vec<PendingRekey>,
 }
 
@@ -504,32 +556,64 @@ fn route(
                         .push(format!("{now}: registry: node {node}'s ticket refused"));
                 }
             }
-            Action::Post {
-                node,
+            Action::Publish(link) => {
+                // The notaries sequence it.
+                pending.archive.push((now + cfg.block_ms, link));
+            }
+            Action::Checkpoint {
                 epoch,
-                announcement,
-                signature,
+                generation,
+                hash,
+                sigs,
             } => {
-                let (announcement, signature) = if behaviour == Behaviour::WrongPost {
-                    let wrong: [u8; 32] = rng.bytes32();
-                    let n = nodes.get(&from).expect("node");
-                    (wrong, n.sign_post(epoch, wrong))
-                } else {
-                    (announcement, signature)
-                };
-                // The registry: identity signature over its digest, one post
-                // per node per epoch.
-                let Some(m) = chain.members.iter().find(|m| m.id == node) else {
-                    continue;
-                };
-                let d = kms_identity::message::digest(&context(), node, Kind::Post, epoch, &announcement);
-                let already = chain.posts.get(&epoch).is_some_and(|p| p.contains_key(&node))
-                    || pending.posts.iter().any(|p| p.1 == node && p.2 == epoch);
-                if Identity::verify(&m.identity, &d, &signature) && !already {
-                    pending.posts.push((now + cfg.block_ms, node, epoch, announcement));
+                // The registry: the schedule's generation for the epoch,
+                // later than the last, and t distinct members whose
+                // registered keys signed it.
+                let current = chain.anchors.iter().filter(|a| a.epoch <= epoch).count() as u64;
+                let later = chain
+                    .checkpoint
+                    .is_none_or(|l| (epoch, generation) > (l.epoch, l.generation));
+                let mut signers = std::collections::BTreeSet::new();
+                for (node, sig) in &sigs {
+                    let Some(m) = chain.members.iter().find(|m| m.id == *node) else {
+                        continue;
+                    };
+                    if Identity::verify(&m.identity, &link_digest(&context(), *node, epoch, &hash), sig) {
+                        signers.insert(*node);
+                    }
+                }
+                let t = threshold(chain.members.len()) as usize;
+                let queued = pending
+                    .checkpoints
+                    .iter()
+                    .any(|(_, c)| (c.epoch, c.generation) >= (epoch, generation));
+                if generation == current && later && !queued && signers.len() >= t {
+                    pending.checkpoints.push((
+                        now + cfg.block_ms,
+                        Checkpoint {
+                            epoch,
+                            generation,
+                            hash,
+                        },
+                    ));
                 }
             }
             Action::Broadcast(env) => {
+                let mut env = env;
+                if let Body::Link { target, .. } = env.body
+                    && env.from == from
+                    && behaviour == Behaviour::WrongLink
+                {
+                    let wrong: [u8; 32] = rng.bytes32();
+                    let n = nodes.get_mut(&from).expect("node");
+                    if let Some(link) = n.sign_link(target, wrong) {
+                        env = n.envelope(Body::Link {
+                            target,
+                            hash: wrong,
+                            link: Box::new(link),
+                        });
+                    }
+                }
                 let reveal_of_mine = matches!(env.body, Body::Reveal { .. }) && env.from == from;
                 let refuses_reveal = matches!(behaviour, Behaviour::BadShareTo(_) | Behaviour::WithholdFrom(_));
                 if reveal_of_mine && refuses_reveal {

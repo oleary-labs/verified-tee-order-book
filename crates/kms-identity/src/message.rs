@@ -18,9 +18,10 @@ pub const DOMAIN: &[u8] = b"KMS-REGISTRY-V1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
-    /// The node's commitment for an epoch (its announcement hash, transport
-    /// and layer keys). `epoch` is the epoch it is for.
-    Post = 1,
+    /// A link: the node's signature over an epoch's announcement hash
+    /// (which commits to its transport and layer keys). `epoch` is the epoch
+    /// it is for. Checkpoints carry t of these.
+    Link = 1,
     /// Replacing the node's identity key. `epoch` carries the node's
     /// rotation count, and `payload` the hash of the new (scheme, key).
     Rotate = 2,
@@ -33,6 +34,7 @@ pub enum Kind {
     Rekey = 3,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Context {
     pub chain_id: u64,
     pub registry: [u8; 20],

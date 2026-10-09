@@ -186,7 +186,7 @@ The new image's measurement must be in the policy before any node restarts on it
 
 ## The announcement chain
 
-Proposed in review round 3; not built. Step 2's code still uses the spike's per-node posts: each node posts `H(announcement)` to the registry, and an epoch is ready on t matching posts. That costs n transactions per epoch and makes readiness depend on every node's Ethereum view. The chain moves per-epoch agreement off chain and keeps Ethereum as the root for governance, re-keys and recovery.
+Built in simulation, with checkpoints in the registry contract ([results](../bench/results/kms-chain/results.md)). It replaces step 2's per-node posts, which cost n transactions per epoch and made readiness depend on every node's Ethereum view. The chain moves per-epoch agreement off chain and keeps Ethereum as the root for governance, re-keys and recovery. In the simulation the notaries' role is an archive: custodians publish each ready link there, and every node verifies what it reads.
 
 - **Links.** Each announcement A(e) carries `H(A(e-1))`. A(e+1) is valid when t members listed in A(e) sign `H(A(e+1))`. Nodes exchange these signatures peer to peer; a node is ready once it holds t valid ones. There's no per-epoch transaction and no per-epoch Ethereum read.
 - **Who may sign for a slot.** Either the identity key that A(e) lists for it, or a new key for that slot carrying both:
@@ -196,7 +196,7 @@ Proposed in review round 3; not built. Step 2's code still uses the spike's per-
   The second form covers a node that restarted since A(e). It also covers a fleet-wide restart, after which nobody holds A(e)'s keys at all. The ticket is essential: anyone can launch an approved image, so an attestation alone would let anyone stand up a fake set. Everything here is checkable from A(e) alone, without reading Ethereum.
 - **No forks unless more than f members are faulty.** Two sets of t signers overlap in an honest member, and an honest member signs once per epoch. Keys last one boot, so a past member set can't later sign an alternative history: its keys no longer exist, short of a TEE break.
 - **Checkpoints.** Anyone may submit `checkpoint(e, H(A(e)), signatures)` to the registry at any time. The registry accepts it if t members' current registered keys signed it and e is later than the last checkpoint. The authority comes from the signatures; the submitter needs only gas. Epochs may be skipped.
-  - **Costs.** About 3k gas per ECDSA signature plus calldata, so roughly 250k at t = 67. LMS signatures, at about 525k gas each, would need aggregation or a separate checkpoint key.
+  - **Costs.** Measured at about 24k gas per ECDSA signer (123k for five), because each signature goes through the pluggable verifier contract. That's roughly 1.6M gas at t = 67. Verifying scheme-0 signatures inline with `ecrecover` would cut it to a few thousand per signer. LMS signatures, at about 525k gas each, would need aggregation or a separate checkpoint key.
   - **Timing.** The registry checks signatures against current keys, so a checkpoint should be posted promptly: keys re-registered before it lands no longer count.
 - **What stays on chain:**
   - membership and policy, read at the snapshot when they change;
@@ -308,7 +308,7 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 1. The state machine and DKG in simulation, with faults. **Done** ([results](../bench/results/kms-step1/results.md)).
 2. ECDSA identity (scheme 0), re-keyed on restart, and emergency epochs. **Done** ([results](../bench/results/kms-step2/results.md)).
 3. Release to TDs in the devnet, with the P-256 envelope suite.
-4. The announcement chain and checkpoints, sequenced through the notaries with the round-1 set; registry reads against anvil with peer-agreed headers.
+4. The announcement chain and checkpoints in simulation. **Done** ([results](../bench/results/kms-chain/results.md)). Then: sequencing links and the round-1 set through the notaries, and registry reads against anvil with peer-agreed headers.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
 6. Later: the chain verifier in the client SDK, and LMS identity (scheme 1) if a post-quantum identity is wanted.
 

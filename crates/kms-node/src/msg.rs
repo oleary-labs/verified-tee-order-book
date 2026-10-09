@@ -75,6 +75,13 @@ pub enum Body {
     /// A relayed copy of another node's broadcast (round 1, complaint or
     /// reveal), so that what one honest node saw in time, all do.
     Echo(Box<Envelope>),
+    /// The sender's signature linking `hash`, its announcement for
+    /// `target`, to the chain.
+    Link {
+        target: Epoch,
+        hash: [u8; 32],
+        link: Box<crate::chain::LinkSig>,
+    },
 }
 
 impl Body {
@@ -85,6 +92,7 @@ impl Body {
             | Body::Complaint { target, .. }
             | Body::Reveal { target, .. } => *target,
             Body::Echo(e) => e.body.target(),
+            Body::Link { target, .. } => *target,
         }
     }
 }
