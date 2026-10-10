@@ -495,6 +495,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 **Build** (remaining, in order)
 
 - Release to TDs in the devnet, with the P-256 HPKE envelope, t-of-n output-key registration, and snapshot and blinding keys derived per epoch.
+- TD operator slots (a release needs a listed operator's ticket for the TD's output key), and accepted providers in the policy, starting with GCP host provenance.
 - Sequencing links and DKG round-1 packages through the notaries; TDs learning the current epoch from the notaries' chain.
 - The `kms-node` binary: TLS between custodians, registry reads with peer-agreed headers and storage proofs, the policy in the registry contract.
 - A locked custodian TEE image, reusing `deploy/image`.
@@ -506,7 +507,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 - **Simulation** (passing): every epoch gets a key that t holders reconstruct; honest custodians agree; faulty members are excluded or tolerated; restarts re-key; unauthorized re-keys stay out; a fleet-wide upgrade crosses into an emergency epoch; every link verifies from the genesis pin.
 - **Simulation soak:** thousands of epochs of random faults, restarts, upgrades and emergencies.
 - **Custodian soak testnet:** seven production custodians on Sepolia for about four days with compressed epochs, driven by a harness that plays TDs, clients and notaries and runs a chaos schedule. No safety violations; every epoch ready or extended by the rules; recovery from each chaos event within a set number of epochs.
-- **Devnet:** TDs boot and serve from released shares; a TD failing policy gets nothing; replicas accept outputs only from t-registered keys.
+- **Devnet:** TDs boot and serve from released shares; a TD failing policy gets nothing; a TD without a valid operator ticket gets nothing; replicas accept outputs only from t-registered keys.
 
 **Measurements**
 

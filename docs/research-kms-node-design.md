@@ -1,6 +1,6 @@
 # KMS Node Design
 
-8 October 2026, revised 9 October (rounds 4–7) · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
+8 October 2026, revised 10 October (rounds 4–8) · Paul O'Leary · **Design draft**, following [KMS design research](research-kms-design.md) and the [identity spike](research-kms-identity-spike.md)
 
 How one KMS node is built and runs: what it holds, what it talks to, how it moves through an epoch, and how order-book TDs get keys from the set. Decisions in the research doc stand: per-epoch keys, a 2/3+1 threshold, a registry on Ethereum, and no long-lived shared secret. Node identity uses a pluggable signature scheme (ECDSA now; LMS shown to fit, see [Identity](#identity)). This doc turns them into components, state and messages. Product-level decisions (epoch length, unblinding versus retention) stay parameters. KMS nodes are the **custodians** of the [custody doc](verified-tee-order-book-custody.md), and the set is the **custody set**; this doc uses both names.
 
@@ -252,7 +252,8 @@ To add, so an epoch needs no registry read:
 - **the TD policy in full,** not only its hash, as for the custodian policy;
 - **a suite ID** for the client envelope (HPKE `DHKEM(P-256, HKDF-SHA256)` and its AEAD);
 - **the epoch length,** so clients and TDs know when it ends and can switch without the registry's schedule (an emergency still overrides it, through a later generation);
-- **per-node layer keys,** as an optional list, if layers stay in scope.
+- **per-node layer keys,** as an optional list, if layers stay in scope;
+- **the TD operator list** (or its hash, with the list in registry storage), so a release check needs no registry read.
 
 **How TDs learn the current epoch** (open). A TD pins a trusted announcement, gets newer announcements and their links, checks every link, and takes the newest valid one. Release then proceeds as below. The question is where the TD gets announcements and its pin:
 
@@ -289,7 +290,13 @@ sequenceDiagram
 - **The agreed release set.** For the DKG key, any t valid shares reconstruct the same scalar, and each share is checked against its public verifying share, so the release set doesn't matter there. It matters for per-node layer keys, where a client's shares might be valid for some nodes and not others. The first TD to collect t releases sequences a `ReleaseSet` through the notaries, and every TD uses the lowest t IDs in it (the research doc's determinism rule).
 - **Continuing TDs.** A TD that already holds epoch e's secret can authenticate its request for e+1 with a key derived from e (`HKDF(secret_e, "release e+1")`, each node checking it against the same derivation from its share), instead of a new quote. Attestation, which is curve-based (TDX quotes are ECDSA P-256), is then needed only when a TD first boots. Proposed as an option, off by default.
 - **Registering the TD's output key.** Today the KMS signs each TD's output-key registration, and replicas and clients accept a TD's signed outputs only from a registered key (`td_role.rs`). With a custody set, each releasing custodian signs `(output key, measurement, epoch)` with its transport key, and a registration with t such signatures is valid, checkable against the epoch's announcement. Proposed; not built.
-- **What a node checks before releasing:** the quote under `attest::verify`, with the policy from the epoch's announcement (measurements, TCB rules); that its nonce is fresh and included; that the epoch is the current or next one; and that its chain view is fresh.
+- **Who may run a TD.** Attestation proves what code runs, not who runs it: anyone who boots the reproducible image on an accepted platform passes the policy. The system isn't meant to be fully permissionless, so TDs get operator slots like custodians. The registry lists approved TD operators. A release needs a **TD ticket**: a listed operator's signature over the TD's output key, so it can't be reused by another instance, alongside the attestation. This reuses the custodian ticket machinery. Removing an operator acts at once, like a policy revocation. Proposed; not built. Open: tickets per TD or standing per operator, and how many TDs an operator may run.
+- **What a node checks before releasing:**
+  - the quote under `attest::verify`, with the policy from the epoch's announcement (measurements, TCB rules, accepted providers);
+  - a TD ticket from a listed TD operator, bound to the quoted output key;
+  - that its nonce is fresh and included;
+  - that the epoch is the current or next one;
+  - that its chain view is fresh.
 
 ## Keys derived from the epoch secret
 
@@ -329,6 +336,12 @@ The node must not trust its host's view of the registry (requirement S6): a host
   - in the devnet, the Ansible deploy writes it from `deploy/ansible/approved.json` (filled by the `approve` tool) and TCB rules in `group_vars`;
   - in the simulation, each node gets it in its configuration.
 
+  **Accepted providers.** The policy accepts TDX only from vetted providers, without binding the system to one. It lists each accepted provider with its own check that a quote comes from that provider's hosts:
+  - **GCP**, first: Google's launch endorsements of the firmware (checked today), plus host provenance (Google Cloud Attestation against Google's host registry) or pinned platform identifiers (FMSPC, PPID).
+  - **Others** are added the same way, through policy governance: the provider's own evidence, or a reproducible firmware build plus platform identifiers for vetted bare metal.
+
+  That check is what closes the forged-quote hole: an attacker who extracts an attestation key from any recent Xeon can forge a quote with our measurements. It closes only as far as each provider's check is strong, so the policy records that strength per provider. Not built: today's policy checks Google's firmware endorsement but not host provenance.
+
   In the design, governance defines it in the registry contract (the admin, for now), in contract storage so custodians can read it with storage proofs. It's a few KB, roughly 1–2M gas per change, and changes are rare. Each custodian reads it at the snapshot. The announcement then carries it, signed by t, which is what keeps it consistent: a custodian with a different or poisoned view builds a different announcement, which isn't counted. Not built: the contract has no policy storage yet.
 - **Independence is a membership rule.** Each KMS operator runs its own Ethereum node (execution and consensus clients) as its primary source, with at least one third-party provider not shared with another operator as a secondary. Governance admits members on that basis.
 - **Clients don't depend on RPC for the epoch key.** They follow the announcement chain from a pin and verify the links themselves ([Clients](#clients)), so a poisoned client RPC can't hand them an attacker's key. They read Ethereum only to fall back to a checkpoint.
@@ -360,6 +373,8 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | More than n − t nodes restart together (say an urgent upgrade) | The current epoch's key is lost; running TDs keep it. The nodes re-key, governance calls an emergency epoch, and the link into it uses tickets and attestations |
 | The notaries withhold announcements | TDs can't learn a newer epoch: they keep the key they hold, and new TDs wait. Liveness only; a TD never accepts an unsigned link |
 | A re-keyed node's image isn't approved | The registry takes the key (it can't check quotes); every honest peer leaves the node out of the membership |
+| Someone runs the approved image themselves | They get no keys without a TD ticket from a listed TD operator, and no quote passes unless it comes from an accepted provider |
+| A TD operator is removed | Custodians stop releasing to its TDs at once; its TDs keep the keys they hold until the epoch ends |
 | An operator key is stolen | The thief can burn tickets, or run an approved image as that node on hardware of its choosing. It gets no shares unless it can also break TDX on that hardware. Governance replaces the operator address (not built yet) |
 
 ## Code plan
@@ -372,7 +387,8 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 | Envelope suite | `crates/crypto` | Add HPKE `DHKEM(P-256)` beside X25519 (the `hpke` crate's `p256` feature), selected by the announcement's suite ID; session key derivation from a list of shared secrets |
 | Release, TD side | `crates/devnet/src/td_role.rs` | Release from t nodes; reconstruct and check against Y; sequence `ReleaseSet`; derive snapshot and blinding keys |
 | Registry reads | `crates/kms-node` | Header quorum plus `eth_getProof` verification |
-| Registry contract | `contracts/` (spike) | Add member governance, measurements, parameters; `setOperator` and EIP-1271 tickets; `checkpoint` in place of per-node `post` |
+| Registry contract | `contracts/` (spike) | Add member governance, the TD policy (measurements, TCB rules, accepted providers), parameters, TD operators; `setOperator` and EIP-1271 tickets; `checkpoint` in place of per-node `post` |
+| Provider checks | `crates/attest` | Per-provider provenance (GCP host provenance or platform identifiers first) |
 | Announcement chain | `crates/kms-node`, plus a verifier shared with TDs and the client SDK | Links, the re-key rule for signers, sequencing through the notaries |
 | Simulation | `crates/sim` or `kms-node` tests | Many nodes, faults, restarts, rollbacks, a stale chain |
 | Devnet | `crates/devnet` | n KMS processes instead of one; anvil for the registry |

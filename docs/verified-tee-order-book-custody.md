@@ -42,8 +42,8 @@ Clients and TDs pin a **genesis announcement**, not a key. Each later announceme
 
 **Release to a TD** (at boot, and for each new epoch):
 
-1. The TD sends each custodian it contacts the same evidence it sends today: a quote binding its output key, TLS certificate, a one-time wrapping key and the custodians' nonces, plus collateral, Google's firmware endorsement and its event log.
-2. Each custodian verifies it independently with `attest::verify`, under the policy the epoch's announcement commits to.
+1. The TD sends each custodian it contacts the same evidence it sends today: a quote binding its output key, TLS certificate, a one-time wrapping key and the custodians' nonces, plus collateral, Google's firmware endorsement and its event log. It adds a **TD ticket**: a listed TD operator's signature over its output key. Running the approved image isn't enough; TDs, like custodians, have operator slots.
+2. Each custodian verifies it independently with `attest::verify`, under the policy the epoch's announcement commits to. That policy accepts only vetted providers (GCP first), each with its own provenance check, so a quote forged with an attestation key extracted from some other Xeon fails. Each custodian also checks the ticket against the registry's TD operators.
 3. If it passes, the custodian seals its share to the wrapping key, and signs `(output key, measurement, epoch)` with its transport key. A registration with t such signatures is valid, checkable against the announcement.
 
 **Replay of history** (validating state, audits, regulatory requests):
