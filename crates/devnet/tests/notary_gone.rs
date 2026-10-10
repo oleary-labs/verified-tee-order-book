@@ -24,6 +24,9 @@ fn tds_catch_up_with_a_notary_gone_for_good() {
         base_port: 28_300,
         data_dir: std::env::temp_dir().join(format!("vtob-devnet-gone-{}", std::process::id())),
         snapshot_every: 25,
+        // The single KMS, as the GCP deploy still runs it: keeps that path
+        // covered while the custody set replaces it.
+        custodians: 0,
         ..Devnet::default()
     };
     let _ = std::fs::remove_dir_all(&d.data_dir);

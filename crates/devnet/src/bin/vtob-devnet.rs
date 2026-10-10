@@ -32,6 +32,10 @@ struct Common {
     /// deployments across machines. Without it, everything is localhost.
     #[arg(long)]
     hosts: Option<PathBuf>,
+    /// Custodians in the custody set (0: the single KMS). Defaults to 4
+    /// locally, and to 0 across machines until custodians run on GCP.
+    #[arg(long)]
+    custodians: Option<u16>,
 }
 
 impl Common {
@@ -45,6 +49,10 @@ impl Common {
         };
         if let Some(h) = &self.hosts {
             d.load_hosts(h).map_err(std::io::Error::other)?;
+            d.custodians = 0;
+        }
+        if let Some(n) = self.custodians {
+            d.custodians = n;
         }
         Ok(d)
     }

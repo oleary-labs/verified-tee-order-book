@@ -146,24 +146,10 @@ impl Gateway {
             chain: d.chain(),
             attestation: d.load_policy()?,
         };
-        // The epoch key orders are encrypted to, signed by the KMS.
-        let kms = d.kms_public()?;
-        let epoch = loop {
-            net.send(Node::Kms, &Msg::KmsEpoch);
-            let end = Instant::now() + Duration::from_secs(1);
-            let mut got = None;
-            while let Some(ev) = next_event(&rx, Some(end)) {
-                if let Event::Msg(_, m) = ev
-                    && let Msg::KmsEpochPublic { epoch, pk, sig } = *m
-                    && crypto::sig::verify(&kms, &crate::net::epoch_message(epoch, &pk), &sig)
-                {
-                    got = Some(EpochPublic { epoch, pk });
-                    break;
-                }
-            }
-            if let Some(e) = got {
-                break e;
-            }
+        let epoch = if d.custodians > 0 {
+            custody_epoch(&d, &net, &rx)?
+        } else {
+            kms_epoch(&d, &net, &rx)?
         };
         let humans = (0..HUMANS)
             .map(|a| {
@@ -684,5 +670,58 @@ impl Gateway {
 
     pub fn market_name(m: MarketId) -> String {
         MARKET_NAMES.get(m as usize).map_or(format!("M{m}"), |s| s.to_string())
+    }
+}
+
+/// The epoch key orders are encrypted to, signed by the single KMS.
+fn kms_epoch(d: &Devnet, net: &Net, rx: &std::sync::mpsc::Receiver<Event>) -> std::io::Result<EpochPublic> {
+    let kms = d.kms_public()?;
+    loop {
+        net.send(Node::Kms, &Msg::KmsEpoch);
+        let end = Instant::now() + Duration::from_secs(1);
+        while let Some(ev) = next_event(rx, Some(end)) {
+            if let Event::Msg(_, m) = ev
+                && let Msg::KmsEpochPublic { epoch, pk, sig } = *m
+                && crypto::sig::verify(&kms, &crate::net::epoch_message(epoch, &pk), &sig)
+            {
+                return Ok(EpochPublic { epoch, pk });
+            }
+        }
+    }
+}
+
+/// The epoch key from the custody set, as a client finds it: walk the
+/// announcement chain from the pinned genesis, checking every link, and take
+/// the current epoch's group key. Custodians only serve the links; they
+/// can withhold but not forge.
+fn custody_epoch(d: &Devnet, net: &Net, rx: &std::sync::mpsc::Receiver<Event>) -> std::io::Result<EpochPublic> {
+    let origin = d.custody_origin()?;
+    let mut chain = kms_node::chain::Chain::new(d.custody_ctx(), d.custody_genesis());
+    loop {
+        for i in 0..d.custodians {
+            net.send(Node::Custodian(i), &Msg::GetLinks);
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        while let Some(ev) = next_event(rx, Some(end)) {
+            if let Event::Msg(_, m) = ev
+                && let Msg::Links(ls) = *m
+            {
+                let mut links: Vec<kms_node::chain::ChainLink> =
+                    ls.iter().filter_map(|b| borsh::from_slice(b).ok()).collect();
+                links.sort_by_key(|l| (l.announcement.epoch, l.announcement.generation));
+                for l in &links {
+                    let _ = chain.add(l);
+                }
+            }
+        }
+        let current = kms_node::node::epoch_of(&[], d.epoch_ms, d.custody_now(origin));
+        if let Some(a) = chain.best(current).filter(|a| !a.group_key.is_empty())
+            && let Some(pk) = kms_node::release::group_key_uncompressed(a)
+        {
+            return Ok(EpochPublic {
+                epoch: current as u16,
+                pk,
+            });
+        }
     }
 }

@@ -20,8 +20,12 @@ pub enum Node {
     Notary(u16),
     Td(u16),
     Relay,
-    /// Key management: attests TDs and releases keys to them.
+    /// Key management: attests TDs and releases keys to them. The single
+    /// KMS, still used by the GCP deploy until custodians run there.
     Kms,
+    /// A custodian: one of the custody set that generates each epoch's key
+    /// by DKG and releases shares to attested TDs (`kms-node`).
+    Custodian(u16),
     /// A client connection (gateway, bots); never dialed.
     Client(u64),
 }
@@ -34,6 +38,7 @@ impl std::fmt::Display for Node {
             Node::Td(j) => write!(f, "td-{j}"),
             Node::Relay => write!(f, "relay"),
             Node::Kms => write!(f, "kms"),
+            Node::Custodian(i) => write!(f, "custodian-{i}"),
             Node::Client(c) => write!(f, "client-{c}"),
         }
     }
@@ -49,6 +54,7 @@ impl std::str::FromStr for Node {
             "kms" => Ok(Node::Kms),
             _ if s.starts_with("notary-") => Ok(Node::Notary(num("notary-")?)),
             _ if s.starts_with("td-") => Ok(Node::Td(num("td-")?)),
+            _ if s.starts_with("custodian-") => Ok(Node::Custodian(num("custodian-")?)),
             _ => Err(format!("unknown node {s}")),
         }
     }
@@ -80,6 +86,11 @@ pub struct Devnet {
     /// TDs run from the locked image (`deploy/image`): the image's boot
     /// chain measures the binary, so RTMR3 stays zero.
     pub measured_image: bool,
+    /// Custodians in the custody set; 0 runs the single KMS instead.
+    pub custodians: u16,
+    /// Epoch length and the DKG window before each epoch, in ms.
+    pub epoch_ms: u64,
+    pub custody_window_ms: u64,
 }
 
 impl Default for Devnet {
@@ -97,6 +108,11 @@ impl Default for Devnet {
             snapshot_every: 150,
             hosts: BTreeMap::new(),
             measured_image: false,
+            custodians: 4,
+            // One long epoch: rollover (deterministic boundaries through the
+            // notaries) comes next.
+            epoch_ms: 3_600_000,
+            custody_window_ms: 12_000,
         }
     }
 }
@@ -122,6 +138,8 @@ impl Devnet {
                     Node::Td(j) => 20 + j,
                     Node::Relay => 30,
                     Node::Kms => 32,
+                    // 40s are TD sessions, 50 the gateway.
+                    Node::Custodian(i) => 60 + i,
                     Node::Client(_) => return None,
                 },
         )
@@ -188,7 +206,12 @@ impl Devnet {
     }
 
     pub fn nodes(&self) -> Vec<Node> {
-        let mut v = vec![Node::Kms, Node::Sequencer];
+        let mut v = if self.custodians == 0 {
+            vec![Node::Kms]
+        } else {
+            (0..self.custodians).map(Node::Custodian).collect()
+        };
+        v.push(Node::Sequencer);
         v.extend((0..self.notaries).map(Node::Notary));
         v.extend((0..self.tds).map(Node::Td));
         v.push(Node::Relay);
@@ -220,6 +243,111 @@ impl Devnet {
                 rtmr: [[0; 48]; 4],
             },
         }
+    }
+
+    /// The custody set's registry context.
+    pub fn custody_ctx(&self) -> kms_identity::message::Context {
+        let c = self.chain();
+        kms_identity::message::Context {
+            chain_id: u64::from_le_bytes(c[..8].try_into().expect("8 bytes")),
+            registry: c[8..28].try_into().expect("20 bytes"),
+        }
+    }
+
+    /// Custodian `i`'s identity. Devnet custodians keep it across restarts
+    /// (there's no registry to re-key against yet).
+    pub fn custodian_identity(&self, i: u16) -> kms_node::identity::Identity {
+        kms_node::identity::Identity::from_seed(seed_bytes(self.seed, b"custodian", i as u64))
+    }
+
+    fn ecdsa_key(&self, what: &[u8], i: u64) -> kms_identity::ecdsa::EcdsaKey {
+        let id = kms_node::identity::Identity::from_seed(seed_bytes(self.seed, what, i));
+        kms_identity::ecdsa::EcdsaKey::from_bytes(&id.key().to_bytes()).expect("valid")
+    }
+
+    /// The TD operator every devnet TD's ticket comes from.
+    pub fn td_operator(&self) -> kms_identity::ecdsa::EcdsaKey {
+        self.ecdsa_key(b"td-operator", 0)
+    }
+
+    /// The custody set's registry view: static in the devnet.
+    pub fn custody_view(&self) -> kms_node::node::ChainView {
+        kms_node::node::ChainView {
+            members: (0..self.custodians)
+                .map(|i| kms_node::node::Member {
+                    id: u32::from(i),
+                    identity: self.custodian_identity(i).public(),
+                    operator: self.ecdsa_key(b"custodian-operator", i as u64).address().to_vec(),
+                    rotations: 0,
+                    evidence: None,
+                })
+                .collect(),
+            policy: seed_bytes(self.seed, b"td-policy", 0),
+            anchors: Vec::new(),
+            archive: Vec::new(),
+            checkpoint: None,
+            td_operators: vec![self.td_operator().address().to_vec()],
+        }
+    }
+
+    /// The pinned genesis announcement every custodian, TD and client
+    /// starts the chain from.
+    pub fn custody_genesis(&self) -> kms_node::announce::Announcement {
+        let v = self.custody_view();
+        kms_node::announce::Announcement::genesis(
+            &self.custody_ctx(),
+            v.members
+                .iter()
+                .map(|m| kms_node::announce::Listed {
+                    id: m.id,
+                    identity: m.identity.clone(),
+                    operator: m.operator.clone(),
+                    rotations: m.rotations,
+                })
+                .collect(),
+            v.policy,
+            &self.local_policy(),
+        )
+    }
+
+    pub fn custody_params(&self) -> kms_node::node::Params {
+        kms_node::node::Params::windowed(self.epoch_ms, 300, self.custody_window_ms)
+    }
+
+    /// When epoch 0 started (unix ms): written by the launcher so the first
+    /// key is ready a few seconds after start.
+    pub fn custody_origin_path(&self) -> PathBuf {
+        self.data_dir.join("custody-origin")
+    }
+
+    pub fn custody_origin(&self) -> std::io::Result<u64> {
+        for _ in 0..600 {
+            if let Ok(t) = std::fs::read_to_string(self.custody_origin_path())
+                && let Ok(v) = t.trim().parse()
+            {
+                return Ok(v);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(std::io::Error::other("no custody origin"))
+    }
+
+    /// Milliseconds since epoch 0 started: the custody set's clock.
+    pub fn custody_now(&self, origin: u64) -> u64 {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        unix.saturating_sub(origin)
+    }
+
+    /// The blinding and snapshot keys, still fixed for the chain's lifetime
+    /// (deriving them per epoch needs re-blinding at a boundary height;
+    /// that step comes later).
+    pub fn state_keys(&self) -> ([u8; 32], [u8; 32]) {
+        (
+            seed_bytes(self.seed, b"blinding", 0),
+            seed_bytes(self.seed, b"snapshot", 0),
+        )
     }
 
     /// The local devnet's attestation policy: mock evidence only.

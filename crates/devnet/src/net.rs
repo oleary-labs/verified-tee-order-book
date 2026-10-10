@@ -86,11 +86,11 @@ pub enum Msg {
     FetchBlock(Height),
     Status,
     NodeStatus(NodeStatus),
-    /// TD to TD: a signed commitment, with the KMS's registration of the
+    /// TD to TD: a signed commitment, with the registration of the
     /// signer's output key.
     Commitment {
         replica: u16,
-        registration: Box<attest::Registration>,
+        registration: Box<TdReg>,
         sc: SignedCommitment,
     },
     /// TD to relay, relay to subscriber.
@@ -113,6 +113,50 @@ pub enum Msg {
         pk: [u8; crypto::envelope::EPOCH_PK],
         sig: Signature,
     },
+    /// Custodian to custodian: a `kms_node::msg::Envelope` (borsh).
+    Custody(Vec<u8>),
+    /// Ready links of the announcement chain (borsh `ChainLink`s): from a
+    /// custodian to its peers, and to anyone who asks. Self-verifying.
+    Links(Vec<Vec<u8>>),
+    /// Ask a custodian for every link it has.
+    GetLinks,
+    /// TD to custodian: a fresh nonce for a release request.
+    ReleaseNonce,
+    ReleaseNonceIs {
+        node: u16,
+        nonce: [u8; 32],
+    },
+    /// TD to custodian: a `kms_node::release::ReleaseRequest` (borsh).
+    ReleaseRequest(Vec<u8>),
+    /// Custodian to TD: `Vec<kms_node::release::Release>` (borsh).
+    Released(Vec<u8>),
+    ReleaseRefused {
+        node: u16,
+        reason: String,
+    },
+}
+
+/// A TD's output-key registration: by the single KMS, or by t custodians.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug)]
+pub enum TdReg {
+    Kms(attest::Registration),
+    Custody(kms_node::release::TdRegistration),
+}
+
+impl TdReg {
+    pub fn output_key(&self) -> [u8; 32] {
+        match self {
+            TdReg::Kms(r) => r.output_key,
+            TdReg::Custody(r) => r.output_key,
+        }
+    }
+
+    pub fn measurement(&self) -> &attest::Measurement {
+        match self {
+            TdReg::Kms(r) => &r.measurement,
+            TdReg::Custody(r) => &r.measurement,
+        }
+    }
 }
 
 /// A TD asking for keys: its evidence and everything the evidence binds.

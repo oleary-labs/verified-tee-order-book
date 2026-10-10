@@ -1,6 +1,8 @@
 //! Gates (chunk 8.5), on real processes: the network comes up and trades;
 //! replicas agree under load; and SIGKILLing the sequencer, a notary, the
-//! serving TD or the relay loses nothing, with every role recovering.
+//! serving TD, the relay or a custodian loses nothing, with every role
+//! recovering. TDs get their keys from four custodians (step 3a): the last
+//! TD restarts after a custodian has lost its share, from the other three.
 
 mod common;
 
@@ -53,12 +55,20 @@ fn devnet_trades_agrees_and_survives_kills() {
 
     // Kill each role in turn under load, then restart it.
     let mut report = Vec::new();
-    for victim in [Node::Sequencer, Node::Notary(2), Node::Td(0), Node::Relay, Node::Td(1)] {
+    for victim in [
+        Node::Sequencer,
+        Node::Notary(2),
+        Node::Td(0),
+        Node::Relay,
+        Node::Custodian(1),
+        Node::Td(1),
+    ] {
         let before = notary_height(&gw, &d);
         sup.kill(victim).unwrap();
         std::thread::sleep(Duration::from_secs(3));
         // Three of four notaries are enough; blocks keep finalizing throughout.
         let after = notary_height(&gw, &d);
+        // (A custodian down doesn't touch ordering at all.)
         assert!(
             after > before + 3,
             "{victim}: finality stalled while it was down ({before} -> {after}): {:?}",

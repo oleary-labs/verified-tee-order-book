@@ -1006,6 +1006,8 @@ dependencies = [
  "faults",
  "feed",
  "ingress",
+ "kms-identity",
+ "kms-node",
  "lightclient",
  "notary",
  "sequencer",

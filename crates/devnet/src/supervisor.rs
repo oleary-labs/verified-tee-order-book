@@ -49,6 +49,8 @@ impl Supervisor {
                 &self.d.seed.to_string(),
                 "--snapshot-every",
                 &self.d.snapshot_every.to_string(),
+                "--custodians",
+                &self.d.custodians.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)

@@ -23,7 +23,7 @@ use types::block::FinalizedBlock;
 use types::hash::Hash32;
 
 use crate::config::{Devnet, Node, random32};
-use crate::net::{Event, KeyRequest, Msg, Net, NodeStatus, RELEASE_INFO, ReleasedKeys, next_event};
+use crate::net::{Event, KeyRequest, Msg, Net, NodeStatus, RELEASE_INFO, ReleasedKeys, TdReg, next_event};
 
 const RETRY: Duration = Duration::from_millis(250);
 /// How many blocks ahead a catching-up TD fetches batches for.
@@ -34,8 +34,12 @@ struct Td {
     j: u16,
     net: Net,
     view: Arc<NodeView<Crypto>>,
-    registration: attest::Registration,
-    kms_public: [u8; 32],
+    registration: TdReg,
+    /// The single KMS's key, or the custody set's announcement chain:
+    /// what peers' registrations are checked against.
+    kms_public: Option<[u8; 32]>,
+    custody: Option<kms_node::chain::Chain>,
+    last_links: Instant,
     snapshots: FileStore,
     checker: Checker,
     blocks: BTreeMap<Height, FinalizedBlock>,
@@ -143,7 +147,7 @@ impl Td {
             self.last_progress = Instant::now();
             let sc = applied.commitment;
             self.last_agreement = Some(agreement(&sc.commitment));
-            let reg = self.registration;
+            let reg = self.registration.clone();
             self.observe(self.j, &reg, &sc);
             let msg = Msg::Commitment {
                 replica: self.j,
@@ -168,16 +172,29 @@ impl Td {
         }
     }
 
-    fn observe(&mut self, from: u16, reg: &attest::Registration, sc: &types::commitment::SignedCommitment) {
-        // Only output keys the KMS registered after attesting their TD.
-        if !reg.verify(&self.kms_public) {
+    /// Whether `reg` registers its output key: signed by the KMS, or by t
+    /// custodians of its epoch (checked against the announcement chain).
+    fn registered(&self, reg: &TdReg) -> bool {
+        match reg {
+            TdReg::Kms(r) => self.kms_public.is_some_and(|k| r.verify(&k)),
+            TdReg::Custody(r) => self
+                .custody
+                .as_ref()
+                .and_then(|c| c.best(r.epoch))
+                .is_some_and(|a| r.verify(&self.d.custody_ctx(), a)),
+        }
+    }
+
+    fn observe(&mut self, from: u16, reg: &TdReg, sc: &types::commitment::SignedCommitment) {
+        // Only output keys registered after attesting their TD.
+        if !self.registered(reg) {
             eprintln!(
                 "td-{}: commitment from td-{from} with an unregistered key; ignored",
                 self.j
             );
             return;
         }
-        self.checker.set_key(from, reg.output_key);
+        self.checker.set_key(from, reg.output_key());
         if let Ok(Some(d)) = self.checker.observe(from, sc) {
             let height = d.height;
             eprintln!("td-{}: DIVERGENCE at height {height}: {:?}", self.j, d.results);
@@ -201,6 +218,13 @@ impl Td {
         }
         if self.subscribed.len() < self.d.notaries as usize {
             self.subscribe();
+        }
+        // Keep the announcement chain current, to check peers' registrations.
+        if self.custody.is_some() && self.last_links.elapsed() >= Duration::from_secs(5) {
+            self.last_links = Instant::now();
+            for i in 0..self.d.custodians {
+                self.net.send(Node::Custodian(i), &Msg::GetLinks);
+            }
         }
         let next = self.height() + 1;
         // Behind: say how catch-up is going every few seconds.
@@ -266,6 +290,11 @@ impl Td {
                 registration,
                 sc,
             } => self.observe(replica, &registration, &sc),
+            Msg::Links(links) => {
+                if let Some(c) = self.custody.as_mut() {
+                    add_links(c, &links);
+                }
+            }
             Msg::Status => {
                 let latest = self.latest_seen;
                 let (height, halted, serving) = self.view.with_replica(|r| {
@@ -291,13 +320,238 @@ impl Td {
     }
 }
 
-/// What a TD boot obtained from the KMS.
+/// What a TD boot obtained from the KMS or the custody set.
 struct Booted {
     output: crypto::sig::Keypair,
     tls: TlsKey,
     hello: Hello,
-    registration: attest::Registration,
-    keys: ReleasedKeys,
+    registration: TdReg,
+    epochs: BTreeMap<u16, EpochSecret>,
+    blinding: [u8; 32],
+    snapshot: [u8; 32],
+    custody: Option<kms_node::chain::Chain>,
+}
+
+/// Adds sequenced links to a chain, oldest first; ones that don't verify
+/// are ignored.
+fn add_links(c: &mut kms_node::chain::Chain, links: &[Vec<u8>]) {
+    let mut ls: Vec<kms_node::chain::ChainLink> = links.iter().filter_map(|b| borsh::from_slice(b).ok()).collect();
+    ls.sort_by_key(|l| (l.announcement.epoch, l.announcement.generation));
+    for l in &ls {
+        let _ = c.add(l);
+    }
+}
+
+/// Collects messages matching `f` until `done` says enough or the timeout.
+fn collect<T>(
+    rx: &std::sync::mpsc::Receiver<Event>,
+    timeout: Duration,
+    f: impl Fn(&Msg) -> Option<T>,
+    done: impl Fn(&[T]) -> bool,
+) -> Vec<T> {
+    let end = Instant::now() + timeout;
+    let mut out = Vec::new();
+    while !done(&out) {
+        match next_event(rx, Some(end)) {
+            Some(Event::Msg(_, m)) => {
+                if let Some(v) = f(&m) {
+                    out.push(v);
+                }
+            }
+            Some(_) => {}
+            None => break,
+        }
+        if Instant::now() >= end {
+            break;
+        }
+    }
+    out
+}
+
+/// Boots from the custody set: learns the current epoch from the
+/// announcement chain, collects a nonce from every custodian, quotes once
+/// over all of them, and combines the shares t custodians release.
+fn boot_custody(
+    d: &Devnet,
+    j: u16,
+    net: &Net,
+    rx: &std::sync::mpsc::Receiver<Event>,
+    quoter: &dyn attest::Quoter,
+    timings: &mut Vec<(&'static str, u128)>,
+) -> io::Result<Booted> {
+    use kms_node::release::{
+        RELEASE_INFO, Release, ReleaseRequest, TdRegistration, TdTicket, reconstruct, report_data, seal_aad,
+    };
+    let ctx = d.custody_ctx();
+    let origin = d.custody_origin()?;
+    let output = crypto::sig::Keypair::from_seed(random32());
+    let tls = TlsKey::generate();
+    let wrap = crypto::wrap::WrapKey::from_seed(&random32());
+    let mut chain = kms_node::chain::Chain::new(ctx, d.custody_genesis());
+    let custodians: Vec<Node> = (0..d.custodians).map(Node::Custodian).collect();
+    loop {
+        let t = Instant::now();
+        for c in &custodians {
+            net.send(*c, &Msg::GetLinks);
+        }
+        let got = collect(
+            rx,
+            Duration::from_secs(1),
+            |m| match m {
+                Msg::Links(ls) => Some(ls.clone()),
+                _ => None,
+            },
+            |v| v.len() == custodians.len(),
+        );
+        for ls in &got {
+            add_links(&mut chain, ls);
+        }
+        let current = kms_node::node::epoch_of(&[], d.epoch_ms, d.custody_now(origin));
+        // Genesis (epoch 0) has no key: the first is epoch 1's.
+        let Some(ann) = chain.best(current).filter(|a| !a.group_key.is_empty()).cloned() else {
+            eprintln!("td-{j}: no key for epoch {current} yet; waiting");
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        timings.push(("announcement chain", t.elapsed().as_millis()));
+        let t = Instant::now();
+        for c in &custodians {
+            net.send(*c, &Msg::ReleaseNonce);
+        }
+        let mut nonces = collect(
+            rx,
+            Duration::from_secs(2),
+            |m| match m {
+                Msg::ReleaseNonceIs { node, nonce } => Some((u32::from(*node), *nonce)),
+                _ => None,
+            },
+            |v| v.len() == custodians.len(),
+        );
+        nonces.sort();
+        if nonces.len() < ann.threshold as usize {
+            eprintln!(
+                "td-{j}: {} custodians answered, need {}; retrying",
+                nonces.len(),
+                ann.threshold
+            );
+            continue;
+        }
+        timings.push(("nonces", t.elapsed().as_millis()));
+        let t = Instant::now();
+        let mut req = ReleaseRequest {
+            epochs: vec![current, current + 1],
+            evidence: quoter.evidence([0; 64])?,
+            output_key: output.public(),
+            tls_cert: tls.cert.to_vec(),
+            wrap_key: wrap.public(),
+            nonces: nonces.clone(),
+            ticket: TdTicket::issue(&d.td_operator(), 0, &ctx, &output.public()),
+        };
+        let evidence = match quoter.evidence(report_data(&req)) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("td-{j}: quoting failed: {e}; retrying");
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        req.evidence = evidence.clone();
+        timings.push(("quote and collateral", t.elapsed().as_millis()));
+        let t = Instant::now();
+        let bytes = borsh::to_vec(&req)?;
+        for (node, _) in &nonces {
+            net.send(Node::Custodian(*node as u16), &Msg::ReleaseRequest(bytes.clone()));
+        }
+        let answers = collect(
+            rx,
+            Duration::from_secs(5),
+            |m| match m {
+                Msg::Released(b) => Some(borsh::from_slice::<Vec<Release>>(b).map_err(|e| e.to_string())),
+                Msg::ReleaseRefused { node, reason } => Some(Err(format!("custodian-{node}: {reason}"))),
+                _ => None,
+            },
+            |v| v.len() == nonces.len(),
+        );
+        let mut shares: BTreeMap<u64, Vec<(u32, [u8; 32])>> = BTreeMap::new();
+        let mut sigs: BTreeMap<u64, Vec<(u32, types::Signature)>> = BTreeMap::new();
+        let mut appraised = None;
+        for a in answers {
+            match a {
+                Ok(rels) => {
+                    for r in rels {
+                        let Ok(pt) = wrap.open(RELEASE_INFO, &seal_aad(r.epoch, r.node), &r.enc, &r.sealed) else {
+                            continue;
+                        };
+                        let Ok(s) = <[u8; 32]>::try_from(pt.as_slice()) else {
+                            continue;
+                        };
+                        shares.entry(r.epoch).or_default().push((r.node, s));
+                        sigs.entry(r.epoch).or_default().push((r.node, r.reg_sig));
+                        appraised = Some((r.measurement, r.mock));
+                    }
+                }
+                Err(why) => eprintln!("td-{j}: refused: {why}"),
+            }
+        }
+        let mut epochs = BTreeMap::new();
+        let mut registration = None;
+        for (e, s) in &shares {
+            let Some(a) = chain.best(*e) else { continue };
+            let scalar = match reconstruct(a, s) {
+                Ok(x) => x,
+                Err(why) => {
+                    eprintln!("td-{j}: epoch {e}: {why}");
+                    continue;
+                }
+            };
+            let Some(secret) = EpochSecret::from_scalar(*e as u16, &scalar) else {
+                continue;
+            };
+            if Some(secret.public().pk) != kms_node::release::group_key_uncompressed(a) {
+                eprintln!("td-{j}: epoch {e}: the secret doesn't match the announced key");
+                continue;
+            }
+            epochs.insert(*e as u16, secret);
+            if *e == current {
+                let (measurement, mock) = appraised.expect("a release");
+                registration = Some(TdRegistration {
+                    epoch: *e,
+                    output_key: output.public(),
+                    measurement,
+                    mock,
+                    sigs: sigs[e].clone(),
+                });
+            }
+        }
+        let Some(registration) = registration.filter(|r| r.verify(&ctx, &ann)) else {
+            eprintln!("td-{j}: no key for epoch {current} from the custodians; retrying in 2 s");
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        timings.push(("custodians verify and release", t.elapsed().as_millis()));
+        eprintln!(
+            "td-{j}: keys for epochs {:?} from {} custodians",
+            epochs.keys().collect::<Vec<_>>(),
+            shares.get(&current).map_or(0, Vec::len)
+        );
+        let (blinding, snapshot) = d.state_keys();
+        let hello = Hello {
+            evidence,
+            output_key: output.public(),
+            wrap_key: wrap.public(),
+            nonce: kms_node::release::nonce_digest(&nonces),
+        };
+        return Ok(Booted {
+            output,
+            tls,
+            hello,
+            registration: TdReg::Custody(registration),
+            epochs,
+            blinding,
+            snapshot,
+            custody: Some(chain),
+        });
+    }
 }
 
 /// Attests to the KMS and receives the keys. Retries until it succeeds: a
@@ -332,6 +586,9 @@ fn boot(
         Box::new(d.mock_quoter())
     };
     timings.push(("measure", t.elapsed().as_millis()));
+    if d.custodians > 0 {
+        return boot_custody(d, j, net, rx, quoter.as_ref(), timings);
+    }
     let output = crypto::sig::Keypair::from_seed(random32());
     let tls = TlsKey::generate();
     let wrap = crypto::wrap::WrapKey::from_seed(&random32());
@@ -388,8 +645,11 @@ fn boot(
                     output,
                     tls,
                     hello,
-                    registration: rel.registration,
-                    keys,
+                    registration: TdReg::Kms(rel.registration),
+                    epochs: BTreeMap::from([(keys.epoch, EpochSecret::derive(keys.epoch, &keys.epoch_ikm))]),
+                    blinding: keys.blinding,
+                    snapshot: keys.snapshot,
+                    custody: None,
                 });
             }
             Some(Err(why)) => {
@@ -424,10 +684,14 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let dir = d.dir(me);
     std::fs::create_dir_all(&dir)?;
     let snapshots = FileStore::open(&dir.join("snapshots"), Arc::new(Injector::disabled()))?;
-    let kms_public = d.kms_public()?;
+    let kms_public = if d.custodians == 0 { Some(d.kms_public()?) } else { None };
     let mut addrs = BTreeMap::new();
     for n in d.nodes() {
-        if matches!(n, Node::Notary(_) | Node::Td(_) | Node::Relay | Node::Kms) && n != me {
+        if matches!(
+            n,
+            Node::Notary(_) | Node::Td(_) | Node::Relay | Node::Kms | Node::Custodian(_)
+        ) && n != me
+        {
             addrs.insert(n, d.addr(n).expect("addr"));
         }
     }
@@ -436,13 +700,13 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let b = boot(d, j, &net, &rx, &mut timings)?;
     let keys = Keys {
         output: b.output,
-        blinding: b.keys.blinding,
-        snapshot: b.keys.snapshot,
-        measurement: attest::measurement_digest(&b.registration.measurement),
+        blinding: b.blinding,
+        snapshot: b.snapshot,
+        measurement: attest::measurement_digest(b.registration.measurement()),
     };
     let crypto = Crypto {
         chain: d.chain(),
-        epochs: BTreeMap::from([(b.keys.epoch, EpochSecret::derive(b.keys.epoch, &b.keys.epoch_ikm))]),
+        epochs: b.epochs,
         pinned: Pinned::default(),
         threads: 4,
     };
@@ -465,6 +729,8 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
         view,
         registration: b.registration,
         kms_public,
+        custody: b.custody,
+        last_links: Instant::now(),
         snapshots,
         checker: Checker::new(d.chain(), BTreeMap::new()),
         blocks: BTreeMap::new(),
