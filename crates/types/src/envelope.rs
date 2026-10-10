@@ -26,7 +26,7 @@ pub const ENVELOPE_CIPHERTEXT: usize = SIGNED_ORDER_SIZE + AEAD_TAG;
 pub const CHANNEL_CIPHERTEXT: usize = CHANNEL_ORDER_SIZE + AEAD_TAG;
 pub const ACCOUNT_OP_CIPHERTEXT: usize = ACCOUNT_OP_SIZE + AEAD_TAG;
 
-/// Per-order HPKE envelope: the fallback path. 150 bytes.
+/// Per-order HPKE envelope: the fallback path. 183 bytes.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Envelope {
     pub key_epoch: KeyEpoch,
