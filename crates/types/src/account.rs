@@ -59,7 +59,7 @@ pub struct AccountOp {
 #[derive(BorshSerialize)]
 struct AccountOpPayload<'a> {
     key_epoch: KeyEpoch,
-    enc: &'a [u8; 32],
+    enc: &'a [u8; crate::envelope::HPKE_ENC],
     account: AccountId,
     nonce: u64,
     body: AccountOpBody,
@@ -75,7 +75,12 @@ struct RotateKeyPayload {
 impl AccountOp {
     /// The account key signs the operation bound to its envelope's HPKE
     /// exchange, so an `OpenChannel` authorizes exactly the key derived from it.
-    pub fn signing_message(&self, chain: &ChainId, key_epoch: KeyEpoch, enc: &[u8; 32]) -> Vec<u8> {
+    pub fn signing_message(
+        &self,
+        chain: &ChainId,
+        key_epoch: KeyEpoch,
+        enc: &[u8; crate::envelope::HPKE_ENC],
+    ) -> Vec<u8> {
         let payload = AccountOpPayload {
             key_epoch,
             enc,

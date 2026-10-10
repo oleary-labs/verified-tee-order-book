@@ -8,10 +8,11 @@ use types::{encode, samples};
 
 #[test]
 fn envelope_sizes_match_the_design() {
-    assert_eq!(encode(&samples::envelope()).len(), 150);
+    // A 65-byte P-256 encapsulated key (chunk 13: threshold epoch keys).
+    assert_eq!(encode(&samples::envelope()).len(), 183);
     assert_eq!(
         encode(&Tx::Order(samples::envelope())).len(),
-        151,
+        184,
         "per-order HPKE, in a block"
     );
     assert_eq!(encode(&samples::channel_envelope()).len(), 112);
@@ -20,7 +21,7 @@ fn envelope_sizes_match_the_design() {
         113,
         "order channel, in a block"
     );
-    assert_eq!(encode(&samples::account_op_envelope()).len(), 226);
+    assert_eq!(encode(&samples::account_op_envelope()).len(), 259);
 }
 
 #[test]

@@ -1,8 +1,12 @@
 //! HPKE envelopes: per-order (the fallback path) and account operations.
+//!
+//! The KEM is `DHKEM(P-256, HKDF-SHA256)`: the epoch key is a P-256 scalar,
+//! which custodians generate by DKG and TDs reconstruct from shares
+//! (X25519's clamping breaks threshold scalars).
 
 use hpke::aead::ChaCha20Poly1305;
 use hpke::kdf::HkdfSha256;
-use hpke::kem::X25519HkdfSha256;
+use hpke::kem::DhP256HkdfSha256;
 use hpke::rand_core::CryptoRng;
 use hpke::{Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable};
 use types::account::AccountOp;
@@ -13,7 +17,7 @@ use types::envelope::{
 use types::order::SignedOrder;
 use types::{ChainId, KeyEpoch};
 
-pub type Kem = X25519HkdfSha256;
+pub type Kem = DhP256HkdfSha256;
 pub type Kdf = HkdfSha256;
 pub type Aead = ChaCha20Poly1305;
 
@@ -30,18 +34,29 @@ pub struct EpochSecret {
     pk: <Kem as KemTrait>::PublicKey,
 }
 
-/// What clients encrypt to.
+/// What clients encrypt to: an uncompressed SEC1 P-256 point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EpochPublic {
     pub epoch: KeyEpoch,
-    pub pk: [u8; 32],
+    pub pk: [u8; EPOCH_PK],
 }
+
+pub const EPOCH_PK: usize = 65;
 
 impl EpochSecret {
     /// Derives the epoch key pair from 32 bytes of keying material (RFC 9180 DeriveKeyPair).
     pub fn derive(epoch: KeyEpoch, ikm: &[u8; 32]) -> Self {
         let (sk, pk) = Kem::derive_keypair(ikm);
         EpochSecret { epoch, sk, pk }
+    }
+
+    /// The key pair for a reconstructed epoch secret: a big-endian P-256
+    /// scalar (what custodians' shares reconstruct to). `None` if it isn't a
+    /// valid non-zero scalar.
+    pub fn from_scalar(epoch: KeyEpoch, scalar: &[u8; 32]) -> Option<Self> {
+        let sk = <Kem as KemTrait>::PrivateKey::from_bytes(scalar).ok()?;
+        let pk = Kem::sk_to_pk(&sk);
+        Some(EpochSecret { epoch, sk, pk })
     }
 
     pub fn public(&self) -> EpochPublic {
@@ -100,7 +115,7 @@ pub fn open_order(chain: &ChainId, key: &EpochSecret, env: &Envelope) -> Result<
 /// operation is signed, because the signature covers `enc`.
 pub struct AccountOpSender {
     pub key_epoch: KeyEpoch,
-    pub enc: [u8; 32],
+    pub enc: [u8; types::envelope::HPKE_ENC],
     ctx: hpke::aead::AeadCtxS<Aead, Kdf, Kem>,
     chain: ChainId,
 }

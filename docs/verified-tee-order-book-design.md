@@ -108,7 +108,7 @@ struct Envelope {                       // 150 bytes
 }
 ```
 
-Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM X25519, HKDF-SHA256, ChaCha20-Poly1305). The envelope header (`key_epoch`) and the chain ID are the AAD, so they are authenticated. Every order type pads to the same 100-byte plaintext, so size does not leak the order type. With the 1-byte `Tx` tag, an order costs **151 bytes** in a block, before anti-spam.
+Clients encrypt a `SignedOrder` to the epoch public key using HPKE (DHKEM P-256, HKDF-SHA256, ChaCha20-Poly1305). The KEM is P-256, not X25519, because the epoch key is a threshold scalar that custodians generate by DKG and TDs reconstruct from shares, and X25519's clamping breaks that ([custody](verified-tee-order-book-custody.md)). The envelope header (`key_epoch`) and the chain ID are the AAD, so they are authenticated. Every order type pads to the same 100-byte plaintext, so size does not leak the order type. With the 1-byte `Tx` tag and a 65-byte encapsulated key, an order costs **184 bytes** in a block, before anti-spam (151 with X25519).
 
 > **Review:**
 > - Put the envelope header (`key_epoch`, chain ID) in the HPKE AAD or info so the outer fields are authenticated, not only the inner `Order.key_epoch`.
@@ -124,7 +124,7 @@ Every byte per order is paid for in block size, leader bandwidth, propagation ti
 | Option | Bytes per order in a block | Per-order crypto in the TD | Anti-spam | What notaries learn |
 | --- | --- | --- | --- | --- |
 | Original draft (32-byte keys, `u64` fields, separate `client_id`) | ~300–400 | X25519 + Ed25519 | Open | Depends on the anti-spam choice |
-| **Per-order HPKE** (above): the fallback path | 151 | X25519 + Ed25519 | Per-IP limits at notary endpoints | Nothing beyond arrival metadata |
+| **Per-order HPKE** (above): the fallback path | 184 | P-256 + Ed25519 | Per-IP limits at notary endpoints | Nothing beyond arrival metadata |
 | **Order channel, signed orders**: the primary path | 113 | ChaCha20-Poly1305 + Ed25519 | Per-channel limits at the sequencer | Nothing, if headers are blinded; otherwise which orders share a channel |
 | Order channel, unsigned orders: an option | 49 | ChaCha20-Poly1305 only | Per-channel limits at the sequencer | As above |
 
@@ -154,7 +154,7 @@ Lifecycle:
 
 ```rust
 // Account operations travel in their own envelope class: 176-byte padded
-// plaintext, 226-byte envelope. They are rare, so size matters little, and
+// plaintext, 259-byte envelope. They are rare, so size matters little, and
 // notaries learn only that some account operation happened.
 struct AccountOpEnvelope { key_epoch: u16, enc: [u8; 32], ciphertext: [u8; 192] }
 struct AccountOp {                      // at most 173 bytes; only ever seen inside a TD
@@ -189,7 +189,7 @@ The AEAD uses the channel key, `seq` as its nonce, and the chain ID, `channel` a
 
 **What channels change:**
 
-- **Size and cost.** 113 bytes instead of 151, and no X25519 decapsulation per order. Measured in chunk 5 (Apple M4, one core): opening a per-order HPKE envelope costs 57 µs and a channel envelope 0.6 µs, with signatures at about 7–8 µs each when batch-verified. Pre-validation runs at 156k channel orders/s per core against 15k per-order HPKE envelopes: about 10× cheaper per order in the TD, not the 2× this section first estimated.
+- **Size and cost.** 113 bytes instead of 184, and no HPKE decapsulation per order. Measured in chunk 5 (Apple M4, one core): opening a per-order HPKE envelope cost 57 µs with X25519, and costs 171 µs with P-256 (chunk 13); a channel envelope costs 0.6 µs, with signatures at about 7–8 µs each when batch-verified. Pre-validation runs at about 157k channel orders/s per core against 5k per-order P-256 envelopes (15k with X25519). A faster P-256 implementation than RustCrypto's (aws-lc-rs, say) would narrow the gap on the fallback path.
 - **Anti-spam.** Per-channel limits at the sequencer, on authenticated connections. Only `OpenChannel` needs a fee or rate token, and it is a low-frequency tx.
 - **Key lifetime.** A leaked channel key exposes that channel's orders, not an epoch's, and only until the channel ends (see Channel lifecycle and collection).
 - **Fallback.** Per-order HPKE envelopes remain valid everywhere, for clients without a channel and on the notary path.
@@ -231,7 +231,7 @@ Mechanics:
 
 **Cryptographic construction** (the `crypto` crate, chunk 5)
 
-- **HPKE:** RFC 9180 base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, checked against the RFC's §A.2.1 test vector. The `info` string names the envelope class and chain (`vtob/v1/hpke/order` or `vtob/v1/hpke/account-op`, followed by the chain ID). The AAD is the key epoch and chain ID.
+- **HPKE:** RFC 9180 base mode with DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, checked against the RFC's §A.5.1 test vector. (Chunk 5 used X25519, §A.2.1; TDs' one-time wrapping keys still do.) The `info` string names the envelope class and chain (`vtob/v1/hpke/order` or `vtob/v1/hpke/account-op`, followed by the chain ID). The AAD is the key epoch and chain ID.
 - **Channel key:** exported from an `OpenChannel` envelope's HPKE context under `vtob/v1/channel-key`, so client and TD derive it independently.
 - **Channel envelopes:** ChaCha20-Poly1305 under the channel key, with nonce = `seq`, and the chain ID, channel and `seq` as AAD. A ciphertext can't be moved to another channel or position.
 - **Signatures:** Ed25519 with ZIP-215 rules (`ed25519-consensus`), including its edge cases: small-order and non-canonically encoded points are accepted, and non-canonical scalars are rejected, identically in single and batch verification.
@@ -375,7 +375,7 @@ The fallback path gets a later position. That is acceptable, because it exists f
 
 **Bandwidth**
 
-Every batch reaches every notary and every TD replica. The sequencer pushes to notaries; TD replicas fetch from notaries, so sequencer egress is the notary count times the data rate. At 150k tx/s of 151-byte envelopes that is about 23 MB/s (181 Mbps) per notary. On a 1 Gbps link the sequencer would top out at about 207k tx/s with 4 notaries and 118k with 7; with 113-byte channel envelopes, about a third more. Instances in production should have far more than 1 Gbps, so in practice bandwidth is unlikely to bind, but it is the first limit the ordering layer hits (see Throughput limits) and should be measured on real NICs. If sequencer egress ever becomes the limit, erasure-coding the fan-out is the known next step.
+Every batch reaches every notary and every TD replica. The sequencer pushes to notaries; TD replicas fetch from notaries, so sequencer egress is the notary count times the data rate. At 150k tx/s of 184-byte per-order envelopes that is about 28 MB/s (221 Mbps) per notary. On a 1 Gbps link the sequencer would top out at about 170k tx/s with 4 notaries and 97k with 7; with 113-byte channel envelopes, about 60% more. Instances in production should have far more than 1 Gbps, so in practice bandwidth is unlikely to bind, but it is the first limit the ordering layer hits (see Throughput limits) and should be measured on real NICs. If sequencer egress ever becomes the limit, erasure-coding the fan-out is the known next step.
 
 **Durability and retention**
 
@@ -470,11 +470,11 @@ A second round on the batch design: 4 notaries plus the sequencer on one laptop,
 - **Latency composition:** about half a block interval waiting for the next proposal, then about 1.5 round trips of consensus (proposal, prevote, precommit) plus a few milliseconds. Every block after startup decided in round 0.
 - **500 ms target (estimated):** about 320 ms p50 and 600 ms p99 co-located. Longer blocks only buy throughput, which isn't the bottleneck.
 - **Batch interval:** adds about half its length on average and its full length in the worst case (estimated: 10 ms saves about 5 ms on average against 20 ms).
-- **Not yet measured:** p99.9; latency from batch arrival; 113-byte, 226-byte and mixed streams; 7 notaries; a bandwidth cap; failure behavior.
+- **Not yet measured:** p99.9; latency from batch arrival; 113-byte, 184-byte, 259-byte and mixed streams; 7 notaries; a bandwidth cap; failure behavior.
 
 **What the measurements mean for this design**
 
-- **Transaction size is the most important variable.** The runs used 100-byte transactions. The compact envelope is 151 bytes plus anti-spam, and order channels are 113 bytes, or 49 unsigned (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
+- **Transaction size is the most important variable.** The runs used 100-byte transactions. The per-order envelope is 184 bytes plus anti-spam, and order channels are 113 bytes, or 49 unsigned (see Envelope size). Whether throughput holds at those sizes depends on whether the build and check costs scale per transaction or per byte. The next runs should sweep 50–400 bytes.
 - **Block-time target: 200 ms.** The batch-design measurements give about 200–300 ms p50 and 380–700 ms p99 submit-to-decision at a 200 ms target, co-located or in one region. Adding the TD's share (pre-validation overlaps batch arrival; `apply` of a ~30k-transaction block takes about 20–40 ms; the commit is off the critical path), order-to-final should be about 250–350 ms p50. A 500 ms target costs about 120 ms of median latency for throughput we don't need.
 - **Latency matters more than throughput.** A rough order-to-final estimate at the 500 ms target is half an interval waiting for the next block (about 290 ms), plus block build, propagation and consensus, plus the TD's pre-validation and apply. If the build and check costs are sequential rather than pipelined, that exceeds a second. The 200 ms target trades about a third of throughput for a much shorter wait, and is likely the better fit for an order book. Choose the block-time target from measured submit-to-commit p50 and p99, not from throughput.
 - **Latency levers on our side:** ordering batch digests instead of transactions (consensus carries kilobytes, not megabytes), compact envelopes, order channels (cheaper per-order crypto), and pre-validation as batches stream in. Together these remove most of the block build and check cost and most of the TD's contribution after finality.
@@ -540,7 +540,7 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 
 **Pre-validation**
 
-Crypto, not matching, bounds throughput. With per-order HPKE, each envelope costs an X25519 decapsulation plus an Ed25519 verification, together tens of microseconds, while a match costs well under a microsecond. Order channels remove the decapsulation (see Order channels). So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
+Crypto, not matching, bounds throughput. With per-order HPKE, each envelope costs a P-256 decapsulation plus an Ed25519 verification, together about 200 microseconds, while a match costs well under a microsecond. Order channels remove the decapsulation (see Order channels). So the per-tx cryptographic work is split out of `apply` into a separate stage that runs in parallel.
 
 - **Stateless by construction.** Pre-validation of a tx reads only the tx bytes and the block's key context: the set of accepted epoch keys, the account registry, the channel table, and the pinned oracle and attestor keys. It never reads or writes book, balance or nonce state.
 - **Key context is fixed per block.** Changes to epoch keys, account keys, channels, oracle keys or attestor keys take effect at the next block, never partway through one. So every tx in a block is pre-validated against the same context, whatever other txs the block contains.
@@ -935,7 +935,7 @@ verified-tee-order-book/
 | Encoding | `borsh` or `bincode` | Pick one, freeze the format, never use serde_json on the hot path |
 | Hashing | `sha2`, `blake3` | SHA-2 where hardware or quotes require it |
 | Signatures | `ed25519-dalek` | Batch verification for certificates |
-| Envelope encryption | `hpke` | X25519 + ChaCha20-Poly1305 |
+| Envelope encryption | `hpke` | P-256 + ChaCha20-Poly1305 (X25519 for one-time wrapping keys) |
 | Quote verification | `dcap-qvl` | Pure Rust, SGX and TDX |
 | Consensus (later) | Malachite | Reuse its certificate verification in `lightclient` |
 | Async I/O (outside `state`) | `tokio` | Never inside `apply` |
@@ -960,7 +960,7 @@ Build outside the TEE first, behind traits for quote generation and key release,
 
 ## Open questions
 
-- [x] Envelope format: order channels with signed orders (113 bytes) as the primary path; per-order HPKE (151 bytes) as the fallback.
+- [x] Envelope format: order channels with signed orders (113 bytes) as the primary path; per-order HPKE (184 bytes with P-256) as the fallback.
 - [ ] Anti-spam for `OpenChannel` and for per-order HPKE on notary endpoints: fee proof, anonymous rate-limit tokens, or per-IP limits?
 - [ ] Header blinding: worth having the sequencer hold a KMS-issued header key, so notaries can't link a channel's orders?
 - [ ] Order channel collection defaults: 24-hour max lifetime, 1-hour idle timeout and 16 channels per account are proposed; confirm against expected client behavior.

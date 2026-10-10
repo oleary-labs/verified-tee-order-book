@@ -110,7 +110,7 @@ pub enum Msg {
     KmsEpoch,
     KmsEpochPublic {
         epoch: u16,
-        pk: [u8; 32],
+        pk: [u8; crypto::envelope::EPOCH_PK],
         sig: Signature,
     },
 }
@@ -144,7 +144,7 @@ pub struct ReleasedKeys {
 
 pub const RELEASE_INFO: &[u8] = b"vtob/v1/kms-release";
 
-pub fn epoch_message(epoch: u16, pk: &[u8; 32]) -> Vec<u8> {
+pub fn epoch_message(epoch: u16, pk: &[u8]) -> Vec<u8> {
     let mut m = b"vtob/v1/epoch-public".to_vec();
     m.extend_from_slice(&epoch.to_le_bytes());
     m.extend_from_slice(pk);

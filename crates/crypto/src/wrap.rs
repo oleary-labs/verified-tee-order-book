@@ -5,7 +5,11 @@
 use hpke::rand_core::CryptoRng;
 use hpke::{Deserializable, Kem as KemTrait, OpModeR, OpModeS, Serializable};
 
-use crate::envelope::{Aead, Kdf, Kem};
+use crate::envelope::{Aead, Kdf};
+
+/// Wrapping keys stay X25519: they're one-time keys a TD makes for itself,
+/// never threshold-shared.
+type Kem = hpke::kem::X25519HkdfSha256;
 
 pub struct WrapKey {
     sk: <Kem as KemTrait>::PrivateKey,

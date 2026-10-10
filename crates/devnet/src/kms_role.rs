@@ -93,7 +93,7 @@ impl Kms {
         self.signing.public()
     }
 
-    pub fn epoch_public(&self) -> [u8; 32] {
+    pub fn epoch_public(&self) -> [u8; crypto::envelope::EPOCH_PK] {
         EpochSecret::derive(EPOCH, &self.secrets.epoch_ikm).public().pk
     }
 

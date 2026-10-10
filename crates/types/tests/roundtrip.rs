@@ -330,8 +330,8 @@ fn signing_messages_are_domain_separated() {
     assert_ne!(c.signing_message(&chain, 1, 3), m2, "channel header is bound");
     let a = samples::account_op_open();
     assert_ne!(
-        a.signing_message(&chain, 3, &[1; 32]),
-        a.signing_message(&chain, 3, &[2; 32]),
+        a.signing_message(&chain, 3, &[1; 65]),
+        a.signing_message(&chain, 3, &[2; 65]),
         "enc is bound"
     );
     assert!(samples::account_op_rotate().rotate_possession_message(&chain).is_some());

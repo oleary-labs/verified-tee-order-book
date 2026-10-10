@@ -152,7 +152,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 **Gates**
 
 - Golden vectors for every type: encode, decode and hash, under both protocol hashes.
-- Byte sizes match the design: 151 bytes per per-order HPKE tx, 113 per channel tx, 100 for a padded `SignedOrder`, 142 per batch header.
+- Byte sizes match the design: 151 bytes per per-order HPKE tx (184 since chunk 13's P-256 KEM), 113 per channel tx, 100 for a padded `SignedOrder`, 142 per batch header.
 - Round-trip property test: `decode(encode(x)) == x`, and every successful decode re-encodes to the same bytes.
 - Decoder fuzzing: no panics, and no input accepted that doesn't re-encode identically.
 
@@ -241,7 +241,7 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Build**
 
-- `crypto` crate: HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305) with the envelope header in the AAD, and Ed25519 using ZIP-215 via `ed25519-consensus`.
+- `crypto` crate: HPKE (X25519, HKDF-SHA256, ChaCha20-Poly1305; the KEM became P-256 in chunk 13) with the envelope header in the AAD, and Ed25519 using ZIP-215 via `ed25519-consensus`.
 - The parallel pre-validation stage: a thread pool whose results are indexed by position in the block and consumed in order by `apply`.
 - A client SDK for encrypting and signing orders.
 

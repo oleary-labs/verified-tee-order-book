@@ -11,7 +11,9 @@ use crate::order::{ChannelOrder, SignedOrder};
 use crate::{ChannelId, KeyEpoch};
 
 pub const AEAD_TAG: usize = 16;
-pub const HPKE_ENC: usize = 32;
+/// An HPKE `DHKEM(P-256, HKDF-SHA256)` encapsulated key: an uncompressed
+/// SEC1 point.
+pub const HPKE_ENC: usize = 65;
 
 /// Padded plaintext of an order on the per-order HPKE path.
 pub const SIGNED_ORDER_SIZE: usize = 100;
@@ -42,7 +44,7 @@ pub struct ChannelEnvelope {
 }
 
 /// Account operation envelope (open or close a channel, rotate a key,
-/// withdraw). 226 bytes. Notaries learn that an account operation happened,
+/// withdraw). 259 bytes. Notaries learn that an account operation happened,
 /// but not which one or whose.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AccountOpEnvelope {
