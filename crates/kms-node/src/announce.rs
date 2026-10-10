@@ -62,6 +62,34 @@ pub struct Announcement {
 }
 
 impl Announcement {
+    /// The pinned genesis announcement: the registry's initial members, and
+    /// no key.
+    pub fn genesis(
+        ctx: &kms_identity::message::Context,
+        members: Vec<Listed>,
+        policy: [u8; 32],
+        custodian_policy: &attest::Policy,
+    ) -> Announcement {
+        let threshold = crate::node::threshold(members.len());
+        Announcement {
+            chain_id: ctx.chain_id,
+            registry: ctx.registry,
+            epoch: 0,
+            generation: 0,
+            prev: None,
+            start_ms: 0,
+            members,
+            holders: Vec::new(),
+            threshold,
+            policy,
+            custodian_policy: serde_json::to_vec(custodian_policy).expect("serializable"),
+            transport: Vec::new(),
+            group_key: Vec::new(),
+            verifying_shares: Vec::new(),
+            transcript: [0; 32],
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         borsh::to_vec(self).expect("encodable")
     }

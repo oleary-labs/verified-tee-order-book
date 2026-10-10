@@ -673,3 +673,49 @@ fn a_rolling_upgrade_keeps_every_key_alive() {
     assert_eq!(holders[&5].len(), n as usize);
     check_ready(&cfg, &r, 5..=5, &[]);
 }
+
+/// Step 3: release to a TD. A TD with a listed operator's ticket gets the
+/// current epoch's secret (and the next one's, once ready), reconstructed
+/// from t shares and matched to Y, with a registration t custodians signed.
+/// Without a valid ticket it gets nothing.
+#[test]
+fn a_td_gets_keys_only_with_a_listed_operators_ticket() {
+    use kms_node::sim::{TdRelease, TdTicketKind};
+    let mut cfg = config(4, 41, 2);
+    let mid = E + 5_000;
+    let late = 2 * E - 500; // epoch 2's key is ready by now
+    cfg.td_releases = vec![
+        TdRelease {
+            at: mid,
+            ticket: TdTicketKind::Listed,
+        },
+        TdRelease {
+            at: late,
+            ticket: TdTicketKind::Listed,
+        },
+        TdRelease {
+            at: late,
+            ticket: TdTicketKind::Unlisted,
+        },
+        TdRelease {
+            at: late,
+            ticket: TdTicketKind::OtherKey,
+        },
+    ];
+    // One custodian down: three of four still hold t = 3 shares.
+    cfg.crashes = vec![Crash {
+        node: 3,
+        at: E + 1_000,
+        restart: None,
+        how: Restart::Rekey,
+    }];
+    let r = sim::run(&cfg);
+    let got: Vec<Vec<(u64, bool)>> = r.releases.iter().map(|o| o.epochs.clone()).collect();
+    assert_eq!(got[0], vec![(1, true)], "{:?}", r.releases[0]);
+    assert_eq!(got[1], vec![(1, true), (2, true)], "{:?}", r.releases[1]);
+    for o in &r.releases[2..] {
+        assert!(o.epochs.is_empty());
+        assert_eq!(o.refused.len(), 3);
+        assert!(o.refused.iter().all(|(_, why)| why.contains("ticket")), "{o:?}");
+    }
+}

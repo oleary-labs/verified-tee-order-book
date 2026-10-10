@@ -169,6 +169,8 @@ pub struct ChainView {
     pub archive: Vec<ChainLink>,
     /// The registry's latest checkpoint.
     pub checkpoint: Option<Checkpoint>,
+    /// Approved TD operators' addresses: a TD needs a ticket from one.
+    pub td_operators: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +257,9 @@ struct Run {
     signed: bool,
 }
 
+/// How long a release nonce stays valid.
+const RELEASE_NONCE_MS: u64 = 60_000;
+
 /// How long a node waits for its re-key to land before sending it again.
 const REKEY_RETRY_MS: u64 = 5_000;
 
@@ -271,6 +276,8 @@ pub struct Setup {
     pub quoter: Option<Box<dyn attest::Quoter>>,
     /// What a member's attestation must satisfy.
     pub policy: attest::Policy,
+    /// What a TD's attestation must satisfy to receive shares.
+    pub td_policy: attest::Policy,
     pub ctx: Context,
     /// The announcement the node's chain starts from (genesis).
     pub genesis: Announcement,
@@ -293,6 +300,9 @@ pub struct Node {
     ticket: Option<Ticket>,
     quoter: Option<Box<dyn attest::Quoter>>,
     policy: attest::Policy,
+    td_policy: attest::Policy,
+    /// Release nonces issued: nonce => when.
+    nonces: BTreeMap<[u8; 32], u64>,
     rekey_sent: Option<u64>,
     /// The ticket and attestation for this boot's key, for signing links
     /// from an announcement that lists an older key.
@@ -331,6 +341,8 @@ impl Node {
             ticket: s.ticket,
             quoter: s.quoter,
             policy: s.policy,
+            td_policy: s.td_policy,
+            nonces: BTreeMap::new(),
             rekey_sent: None,
             credential: None,
             announcements: Chain::new(s.ctx, s.genesis),
@@ -360,6 +372,87 @@ impl Node {
     pub fn registered(&self) -> bool {
         let me = self.address();
         self.chain.members.iter().any(|m| m.id == self.me && m.identity == me)
+    }
+
+    /// A fresh, single-use nonce for a TD's release request. Expires after
+    /// a minute.
+    pub fn release_nonce(&mut self, now: u64) -> [u8; 32] {
+        self.nonces.retain(|_, t| now < *t + RELEASE_NONCE_MS);
+        let n = self.rng.bytes32();
+        self.nonces.insert(n, now);
+        n
+    }
+
+    /// A TD's release request: checks this node's nonce, the TD operator's
+    /// ticket and the quote (against the TD policy, at `unix_secs`), then
+    /// seals this node's share of each requested epoch it holds (current or
+    /// next) to the TD's wrapping key, with its registration signature.
+    pub fn release(
+        &mut self,
+        req: &crate::release::ReleaseRequest,
+        now: u64,
+        unix_secs: u64,
+        rng: &mut crypto::rng::TestRng,
+    ) -> Result<Vec<crate::release::Release>, String> {
+        use crate::release::{RELEASE_INFO, Release, registration_message, report_data, seal_aad};
+        let mine = req
+            .nonces
+            .iter()
+            .find(|(n, _)| *n == self.me)
+            .map(|(_, v)| *v)
+            .ok_or("no nonce of ours in the request")?;
+        let issued = self
+            .nonces
+            .remove(&mine)
+            .ok_or("unknown, expired or already used nonce")?;
+        if now >= issued + RELEASE_NONCE_MS {
+            return Err("expired nonce".into());
+        }
+        if !req.ticket.valid(&self.ctx, &self.chain.td_operators, &req.output_key) {
+            return Err("no valid ticket from a listed TD operator".into());
+        }
+        let a = attest::verify(&req.evidence, &self.td_policy, &report_data(req), unix_secs)
+            .map_err(|e| format!("attestation: {e:?}"))?;
+        let current = self.epoch_of(now);
+        let mut out = Vec::new();
+        for &e in &req.epochs {
+            if e != current && e != current + 1 {
+                continue;
+            }
+            let Some(Outcome::Ready {
+                hash, share: Some(kp), ..
+            }) = self.outcomes.get(&e)
+            else {
+                continue;
+            };
+            let Some(ann) = self.announcements.best(e).filter(|x| x.hash() == *hash) else {
+                continue;
+            };
+            // Sign with the transport key the announcement lists for us.
+            let Some((seed, cert)) = self.keys.get(&e) else {
+                continue;
+            };
+            if !ann.transport.iter().any(|(n, k)| *n == self.me && *k == cert.key) {
+                continue;
+            }
+            let share = kp.signing_share().serialize();
+            let (enc, sealed) = crypto::wrap::seal(&req.wrap_key, RELEASE_INFO, &seal_aad(e, self.me), &share, rng)
+                .map_err(|_| "bad wrapping key")?;
+            let reg = registration_message(&self.ctx, e, &req.output_key, &a.measurement, a.mock);
+            out.push(Release {
+                epoch: e,
+                node: self.me,
+                enc,
+                sealed,
+                measurement: a.measurement,
+                mock: a.mock,
+                reg_sig: Keypair::from_seed(*seed).sign(&reg),
+            });
+        }
+        if out.is_empty() {
+            return Err(format!("no share of epochs {:?} (current {current})", req.epochs));
+        }
+        Ok(out)
     }
 
     /// The verified announcement chain.

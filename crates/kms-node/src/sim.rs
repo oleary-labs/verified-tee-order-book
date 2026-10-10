@@ -104,6 +104,38 @@ pub struct Config {
     pub behaviours: BTreeMap<NodeId, Behaviour>,
     pub crashes: Vec<Crash>,
     pub emergencies: Vec<Emergency>,
+    /// A TD asking the live custodians for keys, at these times.
+    pub td_releases: Vec<TdRelease>,
+}
+
+/// A simulated TD's release round: it collects a nonce from every live
+/// custodian, quotes once, asks for the current and next epochs, and
+/// combines what comes back.
+#[derive(Clone, Copy, Debug)]
+pub struct TdRelease {
+    pub at: u64,
+    pub ticket: TdTicketKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TdTicketKind {
+    /// From the listed TD operator.
+    Listed,
+    /// From a key that isn't listed.
+    Unlisted,
+    /// A listed operator's ticket for another output key.
+    OtherKey,
+}
+
+/// What a TD release round got.
+#[derive(Clone, Debug)]
+pub struct ReleaseOutcome {
+    pub at: u64,
+    /// Epochs whose secret the TD reconstructed and matched to Y, with
+    /// whether its registration for that epoch verifies.
+    pub epochs: Vec<(Epoch, bool)>,
+    /// Refusals, by custodian.
+    pub refused: Vec<(NodeId, String)>,
 }
 
 impl Config {
@@ -119,6 +151,7 @@ impl Config {
             behaviours: BTreeMap::new(),
             crashes: Vec::new(),
             emergencies: Vec::new(),
+            td_releases: Vec::new(),
         }
     }
 
@@ -149,11 +182,105 @@ pub struct Report {
     pub archive: Vec<ChainLink>,
     /// Checkpoints the registry accepted, in order.
     pub checkpoints: Vec<Checkpoint>,
+    /// TD release rounds, in order.
+    pub releases: Vec<ReleaseOutcome>,
     /// Each running node's chain head at the end: (epoch, generation, hash).
     pub heads: BTreeMap<NodeId, (Epoch, u64, [u8; 32])>,
     pub messages: u64,
     pub bytes: u64,
     pub log: Vec<String>,
+}
+
+fn td_operator(seed: u64) -> EcdsaKey {
+    let mut h = Sha256::new();
+    h.update(b"sim td operator");
+    h.update(seed.to_le_bytes());
+    let id = Identity::from_seed(h.finalize().into());
+    EcdsaKey::from_bytes(&id.key().to_bytes()).expect("valid")
+}
+
+/// One TD release round against the running custodians.
+fn td_release_round(
+    cfg: &Config,
+    x: &TdRelease,
+    nodes: &mut BTreeMap<NodeId, Node>,
+    now: u64,
+    ctx: &Context,
+    rng: &mut SeededRng,
+) -> ReleaseOutcome {
+    use crate::release::{RELEASE_INFO, ReleaseRequest, TdRegistration, TdTicket, reconstruct, report_data, seal_aad};
+    let output = crypto::sig::Keypair::from_seed(rng.bytes32()).public();
+    let wrap = crypto::wrap::WrapKey::from_seed(&rng.bytes32());
+    let nonces: Vec<(NodeId, [u8; 32])> = nodes.iter_mut().map(|(id, n)| (*id, n.release_nonce(now))).collect();
+    let ticket = match x.ticket {
+        TdTicketKind::Listed => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &output),
+        TdTicketKind::Unlisted => TdTicket::issue(&EcdsaKey::from_bytes(&[0x42; 32]).expect("valid"), 0, ctx, &output),
+        TdTicketKind::OtherKey => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &[0x99; 32]),
+    };
+    let epoch = crate::node::epoch_of(&[], cfg.params.epoch_ms, now);
+    let mut req = ReleaseRequest {
+        epochs: vec![epoch, epoch + 1],
+        evidence: attest::Quoter::evidence(&quoter(cfg.seed, APPROVED), [0; 64]).expect("mock quote"),
+        output_key: output,
+        tls_cert: b"cert".to_vec(),
+        wrap_key: wrap.public(),
+        nonces,
+        ticket,
+    };
+    req.evidence = attest::Quoter::evidence(&quoter(cfg.seed, APPROVED), report_data(&req)).expect("mock quote");
+    let mut tdrng = crypto::rng::TestRng::new(&rng.bytes32());
+    let mut shares: BTreeMap<Epoch, Vec<(NodeId, [u8; 32])>> = BTreeMap::new();
+    let mut sigs: BTreeMap<Epoch, Vec<(NodeId, types::Signature)>> = BTreeMap::new();
+    let mut measured = None;
+    let mut refused = Vec::new();
+    for (id, n) in nodes.iter_mut() {
+        match n.release(&req, now, 0, &mut tdrng) {
+            Ok(rels) => {
+                for r in rels {
+                    let Ok(pt) = wrap.open(RELEASE_INFO, &seal_aad(r.epoch, r.node), &r.enc, &r.sealed) else {
+                        continue;
+                    };
+                    let Ok(s) = <[u8; 32]>::try_from(pt.as_slice()) else {
+                        continue;
+                    };
+                    shares.entry(r.epoch).or_default().push((r.node, s));
+                    sigs.entry(r.epoch).or_default().push((r.node, r.reg_sig));
+                    measured = Some((r.measurement, r.mock));
+                }
+            }
+            Err(e) => refused.push((*id, e)),
+        }
+    }
+    // The TD checks against the announcement it learned from the chain.
+    let chain = nodes.values().next().map(|n| n.announcements().clone());
+    let mut epochs = Vec::new();
+    for (e, s) in &shares {
+        let Some(a) = chain.as_ref().and_then(|c| c.best(*e)) else {
+            continue;
+        };
+        let Ok(scalar) = reconstruct(a, s) else { continue };
+        let Some(es) = crypto::envelope::EpochSecret::from_scalar(*e as u16, &scalar) else {
+            continue;
+        };
+        let y = crate::release::group_key_uncompressed(a).expect("valid group key");
+        if es.public().pk != y {
+            continue;
+        }
+        let (measurement, mock) = measured.expect("a release");
+        let reg = TdRegistration {
+            epoch: *e,
+            output_key: output,
+            measurement,
+            mock,
+            sigs: sigs[e].clone(),
+        };
+        epochs.push((*e, reg.verify(ctx, a)));
+    }
+    ReleaseOutcome {
+        at: now,
+        epochs,
+        refused,
+    }
 }
 
 fn operator(seed: u64, id: NodeId) -> EcdsaKey {
@@ -234,6 +361,7 @@ pub fn run(cfg: &Config) -> Report {
         anchors: Vec::new(),
         archive: Vec::new(),
         checkpoint: None,
+        td_operators: vec![td_operator(cfg.seed).address().to_vec()],
     };
     let genesis = genesis(cfg, &members);
     // First boot: the node has the key the registry was set up with. A
@@ -273,6 +401,7 @@ pub fn run(cfg: &Config) -> Report {
             ticket,
             quoter: Some(Box::new(quoter(cfg.seed, measurement))),
             policy: policy(cfg.seed),
+            td_policy: policy(cfg.seed),
             ctx,
             genesis: genesis.clone(),
             seed,
@@ -302,6 +431,7 @@ pub fn run(cfg: &Config) -> Report {
         archive: Vec::new(),
         checkpoints: Vec::new(),
         heads: BTreeMap::new(),
+        releases: Vec::new(),
         messages: 0,
         bytes: 0,
         log: Vec::new(),
@@ -398,6 +528,14 @@ pub fn run(cfg: &Config) -> Report {
                 );
             }
         }
+        // TD release rounds (direct calls: the TD's network isn't simulated).
+        for x in &cfg.td_releases {
+            if x.at == now {
+                let out = td_release_round(cfg, x, &mut nodes, now, &ctx, &mut rng);
+                report.log.push(format!("{now}: td release: {out:?}"));
+                report.releases.push(out);
+            }
+        }
         // Messages due.
         while let Some(Reverse((at, _, to, bytes))) = q.heap.peek().cloned() {
             if at > now {
@@ -462,15 +600,9 @@ pub fn run(cfg: &Config) -> Report {
 
 /// The pinned genesis announcement: the registry's initial members, no key.
 fn genesis(cfg: &Config, members: &[Member]) -> Announcement {
-    let ctx = context();
-    Announcement {
-        chain_id: ctx.chain_id,
-        registry: ctx.registry,
-        epoch: 0,
-        generation: 0,
-        prev: None,
-        start_ms: 0,
-        members: members
+    Announcement::genesis(
+        &context(),
+        members
             .iter()
             .map(|m| Listed {
                 id: m.id,
@@ -479,15 +611,9 @@ fn genesis(cfg: &Config, members: &[Member]) -> Announcement {
                 rotations: m.rotations,
             })
             .collect(),
-        holders: Vec::new(),
-        threshold: threshold(members.len()),
-        policy: Sha256::digest(b"policy").into(),
-        custodian_policy: serde_json::to_vec(&policy(cfg.seed)).expect("serializable"),
-        transport: Vec::new(),
-        group_key: Vec::new(),
-        verifying_shares: Vec::new(),
-        transcript: [0; 32],
-    }
+        Sha256::digest(b"policy").into(),
+        &policy(cfg.seed),
+    )
 }
 
 fn delay(cfg: &Config, rng: &mut SeededRng) -> u64 {

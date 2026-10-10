@@ -16,6 +16,7 @@ frost-p256 = "3"
 rand_core = "0.6"
 attest.workspace = true
 serde_json = "1"
+p256 = "0.13"
 
 [lints]
 workspace = true
