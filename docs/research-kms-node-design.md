@@ -255,15 +255,15 @@ To add, so an epoch needs no registry read:
 - **per-node layer keys,** as an optional list, if layers stay in scope;
 - **the TD operator list** (or its hash, with the list in registry storage), so a release check needs no registry read.
 
-**How TDs learn the current epoch** (open). A TD pins a trusted announcement, gets newer announcements and their links, checks every link, and takes the newest valid one. Release then proceeds as below. The question is where the TD gets announcements and its pin:
+**How TDs learn the current epoch: through blocks** (built in step 3a, [results](../bench/results/kms-step3a/results.md)). Custodians submit each ready link as a `Tx::Custody` transaction, and it lands in a block like any other input. Pre-validation checks the link against the chain head kept in replica state (genesis at first), so every replica accepts the same links. State then keeps a **key schedule**: each epoch, and when it starts in block (BFT) time. Its hash is committed in the global state leaf, and the schedule travels in snapshots.
 
-- **Leaning: the notaries.** They would sequence announcements, and checkpoints, as system inputs on the order-book chain, with a genesis pin baked into the TD image as a backstop. The TD already trusts and replays that chain, so this adds no new trust and no Ethereum read inside the TD.
-  - The notaries are then trusted only for liveness. They can't forge a link, because the TD checks every signature itself.
-  - The worst they can do is withhold or delay announcements. The TD then has no current key and can't serve, but it never has a wrong one, because KMS nodes release keys only for the current or next epoch.
-  - It also settles which epoch is current, which a TD can't tell from its clock: TDX has no trusted time, and emergencies move the schedule.
-- **Alternatives:**
-  - a pin baked into the image only, which grows stale;
-  - the latest checkpoint on Ethereum, which means reading Ethereum through an untrusted host, so the TD needs a header quorum and proofs inside it.
+- **Allowed epochs are deterministic.** At a block with BFT time t, an envelope may use the epoch in force at t, or the previous one within a grace window (5 s in the devnet). Any other epoch is rejected the same way on every replica.
+- **A missing key stalls; it doesn't reject.** If an envelope uses an allowed epoch whose key a replica doesn't hold, the replica stops applying blocks and fetches the key, rather than rejecting what other replicas accept.
+- **TDs fetch ahead.** When a link lands, each TD fetches that epoch's shares, so in practice no block waits.
+- **The notaries are trusted only for liveness.** They can't forge a link, because every replica checks t signatures itself. They can withhold or delay links; TDs then keep the keys they hold, and envelopes to an epoch not yet scheduled are rejected.
+- **Block time also settles which epoch is current,** which a TD can't tell from its own clock: TDX has no trusted time, and emergencies move the schedule.
+
+Alternatives considered: a pin baked into the image only, which grows stale; or the latest checkpoint on Ethereum, read through an untrusted host, which needs a header quorum and proofs inside the TD.
 
 **Operator changes must be in the chain too** (open). The re-key rule trusts the operator that A(e) lists for each slot. So `setOperator` (not built) has to take effect through a later announcement, and the new operator's first ticket must be valid under the old listing or through a governance-signed link.
 
@@ -280,7 +280,7 @@ sequenceDiagram
   K-->>T: nonce_i
   Note over T: one quote, REPORTDATA = H("vtob/v1/kms-release", e, wrap_pk, output_pk, sorted nonces)
   T->>K: evidence + every nonce + wrap_pk
-  Note over K: check own nonce is in the list<br/>attest::verify against the announced measurements<br/>check e is current or next
+  Note over K: check own nonce is in the list<br/>attest::verify against the announced measurements<br/>check e is previous, current or next
   K-->>T: HPKE(wrap_pk, share_i, layer keys_i), signed with K's transport key
   T->>N: ReleaseSet(e, node IDs that answered), as a system input
   Note over T: every TD uses the lowest t node IDs in the sequenced ReleaseSet<br/>verifies each share against its verifying share<br/>reconstructs the scalar<br/>checks it against Y
@@ -295,7 +295,7 @@ sequenceDiagram
   - the quote under `attest::verify`, with the policy from the epoch's announcement (measurements, TCB rules, accepted providers);
   - a TD ticket from a listed TD operator, bound to the quoted output key;
   - that its nonce is fresh and included;
-  - that the epoch is the current or next one;
+  - that the epoch is the current or next one, or the previous one while its share is retained (for a TD replaying recent blocks);
   - that its chain view is fresh.
 
 ## Keys derived from the epoch secret
@@ -397,8 +397,8 @@ Every peer and TD message carries the epoch and the sender's node ID, and is sig
 
 1. The state machine and DKG in simulation, with faults. **Done** ([results](../bench/results/kms-step1/results.md)).
 2. ECDSA identity (scheme 0), re-keyed on restart, and emergency epochs. **Done** ([results](../bench/results/kms-step2/results.md)).
-3. Release to TDs in the devnet, with the P-256 envelope suite.
-4. The announcement chain and checkpoints in simulation. **Done** ([results](../bench/results/kms-chain/results.md)). Then: sequencing links and the round-1 set through the notaries, and registry reads against anvil with peer-agreed headers.
+3. Release to TDs, with the P-256 envelope suite. **3a done in the local devnet** ([results](../bench/results/kms-step3a/results.md)): custodian processes, release with TD tickets, links sequenced through blocks and a key schedule in state, epochs rolling over. 3b: the same on GCP TDX.
+4. The announcement chain and checkpoints in simulation. **Done** ([results](../bench/results/kms-chain/results.md)). Links are now also sequenced through blocks (3a). Remaining: the round-1 set through the notaries, and registry reads against anvil with peer-agreed headers.
 5. Packaging the node as a locked TEE image, reusing `deploy/image`.
 6. Later: the chain verifier in the client SDK, and LMS identity (scheme 1) if a post-quantum identity is wanted.
 7. **A simulation soak,** as soon as practical: thousands of epochs of random faults, restarts, upgrades and emergencies, in minutes.

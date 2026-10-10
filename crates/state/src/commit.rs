@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use merkle::{Blinding, ChangeSet, Namespace, Tree, state_key};
 use types::hash::{Domain, Hash32, HashFunction, ProtocolHash, hash_parts_with};
-use types::system::NotarySetChange;
+use types::system::{KeySchedule, NotarySetChange};
 use types::{ChannelId, Height};
 
 /// Leaf changes from one block, keyed by `(namespace, entity id)`. The
@@ -20,6 +20,7 @@ pub struct StateChanges {
     /// A channel's key, or `None` once the channel is gone.
     pub(crate) channel_keys: BTreeMap<ChannelId, Option<[u8; 32]>>,
     pub(crate) notary_set: Option<NotarySetChange>,
+    pub(crate) key_schedule: Option<KeySchedule>,
 }
 
 impl StateChanges {

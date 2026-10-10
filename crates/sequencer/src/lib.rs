@@ -127,7 +127,8 @@ pub struct Config {
     /// Cut a batch this long after its first transaction arrived.
     pub interval_ns: u64,
     pub max_txs: usize,
-    /// Key epochs envelopes may be encrypted to.
+    /// Key epochs envelopes may be encrypted to. Empty: any (with a custody
+    /// set, TDs enforce the schedule; the sequencer only screens spam).
     pub epochs: BTreeSet<KeyEpoch>,
     pub per_source: RateLimit,
 }
@@ -205,11 +206,15 @@ impl<L: BatchLog> Producer<L> {
         self.channel_auth.insert(channel, source);
     }
 
+    fn epoch_known(&self, e: KeyEpoch) -> bool {
+        self.cfg.epochs.is_empty() || self.cfg.epochs.contains(&e)
+    }
+
     /// Admits a transaction after stateless checks only.
     pub fn submit(&mut self, tx: Tx, source: Source, now: u64) -> Result<(), Reject> {
         match &tx {
-            Tx::Order(e) if !self.cfg.epochs.contains(&e.key_epoch) => return Err(Reject::UnknownEpoch),
-            Tx::AccountOp(e) if !self.cfg.epochs.contains(&e.key_epoch) => return Err(Reject::UnknownEpoch),
+            Tx::Order(e) if !self.epoch_known(e.key_epoch) => return Err(Reject::UnknownEpoch),
+            Tx::AccountOp(e) if !self.epoch_known(e.key_epoch) => return Err(Reject::UnknownEpoch),
             Tx::ChannelOrder(e) if self.channel_auth.get(&e.channel) != Some(&source) => {
                 return Err(Reject::NotAuthenticated);
             }

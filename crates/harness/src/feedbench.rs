@@ -505,6 +505,7 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
         epochs: BTreeMap::from([(1, adapter::epoch_secret())]),
         pinned: ingress::Pinned::default(),
         threads: 8,
+        custody: None,
     };
     let replica = Replica::genesis(
         config(TEST_CHAIN, 4, 4),

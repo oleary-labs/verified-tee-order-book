@@ -46,8 +46,11 @@ use crate::store::SnapshotStore;
 /// Turns a block's transactions into state machine inputs.
 pub trait Prevalidate {
     /// `state` is the state after the previous block; `height` is the state
-    /// height the inputs will be applied at.
-    fn prevalidate(&self, state: &State, height: Height, txs: &[Tx]) -> Vec<Input>;
+    /// height the inputs will be applied at, and `time_ns` the block's BFT
+    /// time. Errs with an epoch the block needs a key for that this replica
+    /// doesn't hold yet: the replica waits for it rather than reject
+    /// envelopes other replicas would accept.
+    fn prevalidate(&self, state: &State, height: Height, time_ns: u64, txs: &[Tx]) -> Result<Vec<Input>, KeyEpoch>;
 }
 
 /// Real pre-validation: decryption and signature checks (chunk 5).
@@ -56,18 +59,35 @@ pub struct Crypto {
     pub epochs: BTreeMap<KeyEpoch, EpochSecret>,
     pub pinned: Pinned,
     pub threads: usize,
+    /// The custody set (chunk 13); `None` with the single KMS.
+    pub custody: Option<ingress::Custody>,
 }
 
 impl Prevalidate for Crypto {
-    fn prevalidate(&self, state: &State, height: Height, txs: &[Tx]) -> Vec<Input> {
+    fn prevalidate(&self, state: &State, height: Height, time_ns: u64, txs: &[Tx]) -> Result<Vec<Input>, KeyEpoch> {
+        if let Some(c) = &self.custody {
+            let allowed = c.allowed(state.key_schedule(), time_ns);
+            for tx in txs {
+                let e = match tx {
+                    Tx::Order(env) => env.key_epoch,
+                    Tx::AccountOp(env) => env.key_epoch,
+                    _ => continue,
+                };
+                if allowed.contains(&e) && !self.epochs.contains_key(&e) {
+                    return Err(e);
+                }
+            }
+        }
         let ctx = KeyContext {
             chain: self.chain,
             height,
+            time_ns,
             epochs: &self.epochs,
+            custody: self.custody.as_ref(),
             pinned: &self.pinned,
             keys: state,
         };
-        ingress::prevalidate(&ctx, txs, self.threads)
+        Ok(ingress::prevalidate(&ctx, txs, self.threads))
     }
 }
 
@@ -106,6 +126,9 @@ pub enum StepError {
     /// The block or its batches failed verification; wait for a valid one.
     Rejected(Rejection),
     Halted(Halt),
+    /// The block needs this key epoch's secret, which the replica doesn't
+    /// hold yet: fetch it, then apply the block again.
+    MissingKey(KeyEpoch),
 }
 
 /// What applying one block produced.
@@ -290,6 +313,11 @@ impl<P: Prevalidate> Replica<P> {
         &self.state
     }
 
+    /// The pre-validator, to add key epochs as they're released.
+    pub fn prevalidator_mut(&mut self) -> &mut P {
+        &mut self.pre
+    }
+
     pub fn output_key(&self) -> PublicKey {
         self.keys.output.public()
     }
@@ -339,7 +367,10 @@ impl<P: Prevalidate> Replica<P> {
             .iter()
             .flat_map(|b| b.expect("verified").txs.iter().cloned())
             .collect();
-        let inputs = self.pre.prevalidate(&self.state, h + 1, &txs);
+        let inputs = self
+            .pre
+            .prevalidate(&self.state, h + 1, fb.block.time_ns, &txs)
+            .map_err(StepError::MissingKey)?;
         let block = InputBlock {
             height: h + 1,
             time_ns: fb.block.time_ns,

@@ -1953,7 +1953,10 @@ name = "ingress"
 version = "0.1.0"
 dependencies = [
  "adapter",
+ "borsh",
  "crypto",
+ "kms-identity",
+ "kms-node",
  "merkle",
  "replay",
  "state",

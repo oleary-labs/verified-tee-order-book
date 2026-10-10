@@ -79,11 +79,11 @@ It is a development network:
 | `crates/lightclient` | TD-side verification of blocks, certificates, notary-set changes and batch data |
 | `crates/td-node` | The TD replica: verify, pre-validate, apply, commit and sign; encrypted snapshots and recovery; divergence checks |
 | `crates/feed` | Market-data feed outside the TD: verification against commitments, client book rebuilding, relay with history and gap fill |
-| `crates/kms-node` | KMS node (in progress): the epoch state machine and DKG (P-256), the ECDSA identity (re-keyed on restart), emergency epochs and the announcement chain, with a multi-node simulation under faults |
+| `crates/kms-node` | KMS node (in progress): the epoch state machine and DKG (P-256), the ECDSA identity (re-keyed on restart), emergency epochs, the announcement chain and release to TDs, with a multi-node simulation under faults |
 | `crates/kms-identity` | KMS node identity (spike): an RFC 8554 LMS signer, the registry message format, the chain-as-counter signing state |
 | `crates/attest` | TDX attestation: configfs-tsm quotes, `dcap-qvl` verification against a policy, Google firmware endorsements, event-log replay, a mock for local runs |
 | `crates/session` | Per-account sessions over TLS 1.3, attested: balances, open orders, fills |
-| `crates/devnet` | Devnet roles as processes over TCP (local or on GCP), the KMS, a launcher, a gateway with a web UI, bots, and the image approval tool |
+| `crates/devnet` | Devnet roles as processes over TCP (local or on GCP), custodians (locally) or the single KMS (on GCP), a launcher, a gateway with a web UI, bots, and the image approval tool |
 | `contracts` | Foundry: the LMS verifier and KMS registry (spike), tested against the Rust signer through ffi |
 | `deploy/image` | The locked TD guest image (mkosi): a UKI with a dm-verity root and no way in |
 | `deploy/ansible` | GCP deployment: provisioning, reproducible image builds, deploys, approvals, TDX overhead runs |

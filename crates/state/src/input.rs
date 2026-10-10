@@ -9,7 +9,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use types::account::{AccountOp, RegisterAccount};
 use types::order::{ChannelOrder, Order};
 use types::system::{AdminTx, Deposit, NotarySetChange, OracleUpdate};
-use types::{ChannelId, Height};
+use types::{ChannelId, Height, KeyEpoch};
 
 use crate::outcome::Code;
 
@@ -37,6 +37,14 @@ pub enum Input {
     Admin(AdminTx),
     Oracle(OracleUpdate),
     NotarySetChange(NotarySetChange),
+    /// A custody link that verified against the chain head in state
+    /// (pre-validation checks it): the next key epoch, when it starts, and
+    /// the new head.
+    KeyEpoch {
+        epoch: KeyEpoch,
+        start_ns: u64,
+        head: Vec<u8>,
+    },
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]

@@ -135,6 +135,7 @@ fn crypto() -> Crypto {
         epochs: BTreeMap::from([(1, adapter::epoch_secret())]),
         pinned: Pinned::default(),
         threads: 2,
+        custody: None,
     }
 }
 
@@ -400,14 +401,14 @@ struct Buggy {
 }
 
 impl Prevalidate for Buggy {
-    fn prevalidate(&self, state: &State, height: u64, txs: &[Tx]) -> Vec<Input> {
-        let mut v = self.inner.prevalidate(state, height, txs);
+    fn prevalidate(&self, state: &State, height: u64, time_ns: u64, txs: &[Tx]) -> Result<Vec<Input>, u16> {
+        let mut v = self.inner.prevalidate(state, height, time_ns, txs)?;
         if height == self.at + 1
             && let Some(i) = v.iter().position(|x| !matches!(x, Input::Rejected(_)))
         {
             v[i] = Input::Rejected(Code::Sig);
         }
-        v
+        Ok(v)
     }
 }
 
@@ -497,6 +498,7 @@ fn snapshot_segments_cannot_be_reordered_or_dropped() {
             leaves,
             channel_keys: vec![],
             notary_set: None,
+            key_schedule: None,
         },
     };
     let c = fixture().reference[0];

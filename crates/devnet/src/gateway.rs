@@ -100,7 +100,10 @@ pub struct Gateway {
     verifier: Mutex<Verifier>,
     humans: Mutex<BTreeMap<AccountId, Account>>,
     rng: Mutex<TestRng>,
-    epoch: EpochPublic,
+    /// The key orders are sealed to; with a custody set, it switches as
+    /// epochs roll over.
+    epoch: Mutex<EpochPublic>,
+    custody_chain: Mutex<Option<kms_node::chain::Chain>>,
     policy: Policy,
     next_tag: AtomicU64,
 }
@@ -158,8 +161,11 @@ impl Gateway {
                 (a, acc)
             })
             .collect();
+        let custody_chain =
+            (d.custodians > 0).then(|| kms_node::chain::Chain::new(d.custody_ctx(), d.custody_genesis()));
         let gw = Arc::new(Gateway {
-            epoch,
+            epoch: Mutex::new(epoch),
+            custody_chain: Mutex::new(custody_chain),
             policy,
             verifier: Mutex::new(Verifier::new(d.chain(), BTreeMap::new())),
             d,
@@ -196,6 +202,54 @@ impl Gateway {
         self.policy.clone()
     }
 
+    /// The key orders are sealed to now.
+    pub fn epoch(&self) -> EpochPublic {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Custody mode: switches to the new epoch's key a moment after it
+    /// starts (blocks carry BFT time, which may lag; the grace window covers
+    /// the old key), walking the announcement chain for it.
+    fn roll_epoch(&self) {
+        let Ok(origin) = self.d.custody_origin() else { return };
+        let now = self.d.custody_now(origin).saturating_sub(1_000);
+        let current = kms_node::node::epoch_of(&[], self.d.epoch_ms, now);
+        if u64::from(self.epoch().epoch) >= current {
+            return;
+        }
+        let next = self
+            .custody_chain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|c| c.best(current).and_then(kms_node::release::group_key_uncompressed));
+        match next {
+            Some(pk) => {
+                *self.epoch.lock().unwrap_or_else(|e| e.into_inner()) = EpochPublic {
+                    epoch: current as u16,
+                    pk,
+                };
+                eprintln!("gateway: sealing to epoch {current}");
+            }
+            None => {
+                for i in 0..self.d.custodians {
+                    self.net.send(Node::Custodian(i), &Msg::GetLinks);
+                }
+            }
+        }
+    }
+
+    fn on_links(&self, links: &[Vec<u8>]) {
+        if let Some(c) = self.custody_chain.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let mut ls: Vec<kms_node::chain::ChainLink> =
+                links.iter().filter_map(|b| borsh::from_slice(b).ok()).collect();
+            ls.sort_by_key(|l| (l.announcement.epoch, l.announcement.generation));
+            for l in &ls {
+                let _ = c.add(l);
+            }
+        }
+    }
+
     /// Submits a transaction; `tag` tracks it to receipt and finality.
     pub fn submit(&self, tx: Tx) -> u64 {
         let tag = self.next_tag.fetch_add(1, Ordering::Relaxed);
@@ -223,7 +277,7 @@ impl Gateway {
             let acc = humans.get_mut(&account).ok_or("not a UI account")?;
             let mut rng = self.rng.lock().unwrap_or_else(|e| e.into_inner());
             let nonce = acc.next_nonce;
-            let tx = acc.order(&self.d.chain(), &self.epoch, u32::MAX, body, &mut *rng);
+            let tx = acc.order(&self.d.chain(), &self.epoch(), u32::MAX, body, &mut *rng);
             (tx, nonce)
         };
         self.submit(tx.0);
@@ -329,6 +383,7 @@ impl Gateway {
                         s.stats.last_refusal = Some(reason);
                     }
                     Msg::Finalized(fb) => self.on_finalized(&fb),
+                    Msg::Links(ls) => self.on_links(&ls),
                     Msg::Frame(f) => {
                         last_feed = Instant::now();
                         let h = f.height();
@@ -357,6 +412,9 @@ impl Gateway {
                 continue;
             }
             next_tick = Instant::now() + Duration::from_millis(250);
+            if self.d.custodians > 0 {
+                self.roll_epoch();
+            }
             for n in self.d.nodes() {
                 self.net.send(n, &Msg::Status);
             }
@@ -663,7 +721,7 @@ impl Gateway {
             };
             let last = accounts.len() - 1;
             let acc = &mut accounts[acct.min(last)];
-            let tx = acc.order(&d.chain(), &self.epoch, u32::MAX, body, &mut rng);
+            let tx = acc.order(&d.chain(), &self.epoch(), u32::MAX, body, &mut rng);
             self.submit(tx);
         }
     }

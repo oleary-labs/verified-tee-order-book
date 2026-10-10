@@ -50,7 +50,9 @@ pub fn corpus() -> &'static Corpus {
         let ctx = KeyContext {
             chain: adapter::TEST_CHAIN,
             height: 2,
+            time_ns: 0,
             epochs: &epochs,
+            custody: None,
             pinned: &pinned,
             keys: &s,
         };

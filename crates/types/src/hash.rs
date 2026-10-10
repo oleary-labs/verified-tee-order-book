@@ -118,6 +118,8 @@ pub enum Domain {
     MarketData,
     /// Session attestation and authentication (chunk 8).
     Attestation,
+    /// The custody set's key schedule in state (chunk 13).
+    KeySchedule,
 }
 
 impl Domain {
@@ -153,10 +155,11 @@ impl Domain {
             Domain::Agreement => b"vtob/v1/agreement",
             Domain::MarketData => b"vtob/v1/market-data",
             Domain::Attestation => b"vtob/v1/attestation",
+            Domain::KeySchedule => b"vtob/v1/key-schedule",
         }
     }
 
-    pub const ALL: [Domain; 30] = [
+    pub const ALL: [Domain; 31] = [
         Domain::Order,
         Domain::ChannelOrder,
         Domain::AccountOp,
@@ -187,6 +190,7 @@ impl Domain {
         Domain::Agreement,
         Domain::MarketData,
         Domain::Attestation,
+        Domain::KeySchedule,
     ];
 }
 

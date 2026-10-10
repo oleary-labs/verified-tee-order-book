@@ -36,6 +36,14 @@ struct Common {
     /// locally, and to 0 across machines until custodians run on GCP.
     #[arg(long)]
     custodians: Option<u16>,
+    /// Key epoch length, the custodians' DKG window before each epoch, and
+    /// how long envelopes to the previous epoch stay valid, in ms.
+    #[arg(long, default_value_t = 3_600_000)]
+    epoch_ms: u64,
+    #[arg(long, default_value_t = 12_000)]
+    custody_window_ms: u64,
+    #[arg(long, default_value_t = 5_000)]
+    grace_ms: u64,
 }
 
 impl Common {
@@ -45,6 +53,9 @@ impl Common {
             base_port: self.base_port,
             data_dir: self.data.clone(),
             snapshot_every: self.snapshot_every,
+            epoch_ms: self.epoch_ms,
+            custody_window_ms: self.custody_window_ms,
+            grace_ms: self.grace_ms,
             ..Devnet::default()
         };
         if let Some(h) = &self.hosts {

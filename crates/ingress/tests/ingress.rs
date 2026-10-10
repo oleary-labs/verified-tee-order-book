@@ -37,7 +37,9 @@ fn ctx<'a>(s: &'a State, height: u64, e: &'a BTreeMap<u16, EpochSecret>, p: &'a 
     KeyContext {
         chain: TEST_CHAIN,
         height,
+        time_ns: 0,
         epochs: e,
+        custody: None,
         pinned: p,
         keys: s,
     }

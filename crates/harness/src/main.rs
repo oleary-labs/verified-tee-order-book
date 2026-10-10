@@ -857,7 +857,9 @@ fn ingress_bench(block: usize) -> Result<()> {
     let ctx2 = KeyContext {
         chain,
         height: 2,
+        time_ns: 0,
         epochs: &epochs,
+        custody: None,
         pinned: &pinned,
         keys: &s,
     };
@@ -901,7 +903,9 @@ fn ingress_bench(block: usize) -> Result<()> {
     let ctx = KeyContext {
         chain,
         height: 3,
+        time_ns: 0,
         epochs: &epochs,
+        custody: None,
         pinned: &pinned,
         keys: &s,
     };

@@ -40,6 +40,7 @@ fn crypto() -> Crypto {
         epochs: BTreeMap::from([(1, adapter::epoch_secret())]),
         pinned: Pinned::default(),
         threads: 4,
+        custody: None,
     }
 }
 

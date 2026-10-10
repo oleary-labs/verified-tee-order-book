@@ -317,7 +317,7 @@ struct Memo {
 }
 
 impl Prevalidate for Memo {
-    fn prevalidate(&self, _: &State, height: Height, txs: &[Tx]) -> Vec<Input> {
+    fn prevalidate(&self, _: &State, height: Height, _: u64, txs: &[Tx]) -> Result<Vec<Input>, types::KeyEpoch> {
         let c = corpus::corpus();
         let mut v: Vec<Input> = txs.iter().map(|t| c.memo[&t.leaf_hash()].clone()).collect();
         // State height `h + 1` applies chain block `h`.
@@ -326,7 +326,7 @@ impl Prevalidate for Memo {
         {
             v[i] = Input::Rejected(Code::Sig);
         }
-        v
+        Ok(v)
     }
 }
 
@@ -1409,7 +1409,7 @@ impl World {
                     self.report.td_rejections.push(format!("td {j} height {h}: {why:?}"));
                     return;
                 }
-                Err(StepError::Halted(_)) => return,
+                Err(StepError::Halted(_) | StepError::MissingKey(_)) => return,
             }
             let now = self.now;
             let missing: Vec<Hash32> = fb
@@ -1444,7 +1444,7 @@ impl World {
                     self.report.td_rejections.push(format!("td {j} height {h}: {why:?}"));
                     return;
                 }
-                Err(StepError::Halted(_)) => return,
+                Err(StepError::Halted(_) | StepError::MissingKey(_)) => return,
             };
             td.blocks.remove(&h);
             // Applied batches are never needed again.

@@ -3,9 +3,13 @@
 //!
 //! - With its peers it runs each epoch's DKG and signs the announcement
 //!   chain's links (`Custody` messages carry `kms-node` envelopes).
-//! - Ready links are published to every peer and served to anyone who asks
-//!   (`GetLinks`). This stands in for sequencing them through the notaries,
-//!   which comes next; links verify themselves either way.
+//! - Ready links go to every peer, to anyone who asks (`GetLinks`), and to
+//!   the sequencer as `Tx::Custody` transactions, so they land in blocks:
+//!   every TD verifies them against the chain head in its state, which is
+//!   how all replicas agree on the key schedule. The last few links are
+//!   resubmitted every few seconds, in case a submission was lost (a link
+//!   checks against the previous one, so a lost one would block the rest);
+//!   duplicates are rejected harmlessly.
 //! - TDs get a nonce, then send one request to every custodian; each
 //!   custodian checks it and releases its shares (`kms_node::release`).
 //!
@@ -38,7 +42,14 @@ struct Role {
     rng: crypto::rng::TestRng,
     released: u64,
     refused: u64,
+    /// The last few links we published, by epoch, and when they were last
+    /// submitted.
+    recent: BTreeMap<u64, Vec<u8>>,
+    submitted: Instant,
+    tag: u64,
 }
+
+const RESUBMIT: Duration = Duration::from_secs(5);
 
 impl Role {
     fn now(&self) -> u64 {
@@ -68,6 +79,13 @@ impl Role {
                 }
                 Action::Publish(link) => {
                     let bytes = borsh::to_vec(&*link).expect("encodable");
+                    let epoch = link.announcement.epoch;
+                    if self.recent.insert(epoch, bytes.clone()).is_none() {
+                        while self.recent.len() > 3 {
+                            self.recent.pop_first();
+                        }
+                        self.submit_recent();
+                    }
                     let peers: Vec<Node> = self.peers().collect();
                     for p in peers {
                         self.net.send(p, &Msg::Links(vec![bytes.clone()]));
@@ -81,6 +99,17 @@ impl Role {
                 Action::Checkpoint { .. } | Action::Rekey { .. } => {}
             }
         }
+    }
+
+    /// Submits the recent links to the sequencer, oldest first, for blocks.
+    fn submit_recent(&mut self) {
+        let links: Vec<Vec<u8>> = self.recent.values().cloned().collect();
+        for b in links {
+            self.tag += 1;
+            let tx = types::tx::Tx::Custody(types::system::CustodyTx::Link(b));
+            self.net.send(Node::Sequencer, &Msg::Submit { tag: self.tag, tx });
+        }
+        self.submitted = Instant::now();
     }
 
     fn add_link(&mut self, link: ChainLink) -> bool {
@@ -162,6 +191,7 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
             addrs.insert(Node::Custodian(k), d.addr(Node::Custodian(k)).expect("addr"));
         }
     }
+    addrs.insert(Node::Sequencer, d.addr(Node::Sequencer).expect("addr"));
     let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
     let view = d.custody_view();
     let node = Custodian::new(Setup {
@@ -187,6 +217,9 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
         rng: crypto::rng::TestRng::new(&random32()),
         released: 0,
         refused: 0,
+        recent: BTreeMap::new(),
+        submitted: Instant::now(),
+        tag: 0,
     };
     let acts = role.node.set_chain(role.view.clone());
     role.route(acts);
@@ -221,6 +254,9 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
             let now = role.now();
             let acts = role.node.tick(now);
             role.route(acts);
+            if role.submitted.elapsed() >= RESUBMIT {
+                role.submit_recent();
+            }
             next_tick = Instant::now() + TICK;
         }
     }

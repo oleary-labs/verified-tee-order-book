@@ -416,7 +416,9 @@ impl Node {
         let current = self.epoch_of(now);
         let mut out = Vec::new();
         for &e in &req.epochs {
-            if e != current && e != current + 1 {
+            // The current and next epochs, and the previous one while its
+            // shares are retained (a TD replaying from a recent snapshot).
+            if e + 1 < current || e > current + 1 {
                 continue;
             }
             let Some(Outcome::Ready {

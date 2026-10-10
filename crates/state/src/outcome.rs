@@ -4,7 +4,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use types::hash::Hash32;
 use types::merkle::{OUTCOMES, leaf_hash, root};
 use types::order::OrderId;
-use types::{AccountId, AssetId, ChannelId, MarketId, PublicKey};
+use types::{AccountId, AssetId, ChannelId, KeyEpoch, MarketId, PublicKey};
 
 /// Rejection codes. Replicas must agree on the code at every position.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -119,6 +119,10 @@ pub enum Effect {
         price_ticks: u64,
     },
     NotarySetChanged,
+    /// A custody link scheduled the next key epoch.
+    KeyEpochScheduled {
+        epoch: KeyEpoch,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of the block-level

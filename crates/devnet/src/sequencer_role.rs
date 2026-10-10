@@ -20,7 +20,11 @@ pub fn producer_config(d: &Devnet, producer: u16) -> ProducerConfig {
         chain: d.chain(),
         interval_ns: 20_000_000,
         max_txs: 5_000,
-        epochs: BTreeSet::from([1]),
+        epochs: if d.custodians > 0 {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([1])
+        },
         // Per submission source; the devnet gives each submission its own
         // source, so this only bounds a single burst.
         per_source: RateLimit {

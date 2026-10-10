@@ -27,7 +27,7 @@ use merkle::Namespace;
 use types::account::{AccountOpBody, RegisterAccount};
 use types::market_data::{self, BookImage, Level, LevelUpdate, MarketData, MarketUpdate, Trade};
 use types::order::{OrderBody, OrderId, Side};
-use types::system::{AdminAction, ChannelPolicy, Deposit, MarketConfig, MarketStatus, NotarySetChange};
+use types::system::{AdminAction, ChannelPolicy, Deposit, KeySchedule, MarketConfig, MarketStatus, NotarySetChange};
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 pub use commit::{Committer, StateChanges, StateRoots};
@@ -130,6 +130,9 @@ pub struct State {
     admin_seq: u64,
     deposits: BTreeSet<u64>,
     notary_set: Option<NotarySetChange>,
+    /// The custody set's key schedule (only its hash is committed, in the
+    /// global leaf, once there is one).
+    key_schedule: Option<KeySchedule>,
     dirty: BTreeSet<Leaf>,
     /// Trades in the current block, by market, in execution order.
     trades: BTreeMap<MarketId, Vec<Trade>>,
@@ -168,6 +171,7 @@ impl State {
             admin_seq: 0,
             deposits: BTreeSet::new(),
             notary_set: None,
+            key_schedule: None,
             // The global leaf exists from the first block, so the set of
             // leaves is a function of the state alone (see `snapshot`).
             dirty: BTreeSet::from([Leaf::Global]),
@@ -393,6 +397,15 @@ impl State {
                 self.notary_set = Some(n.clone());
                 self.dirty.insert(Leaf::Global);
                 fx.push(Effect::NotarySetChanged);
+                Ok(())
+            }
+            Input::KeyEpoch { epoch, start_ns, head } => {
+                let s = self.key_schedule.get_or_insert_with(KeySchedule::default);
+                if !s.schedule(*epoch, *start_ns, head.clone()) {
+                    return Err(Code::Context);
+                }
+                self.dirty.insert(Leaf::Global);
+                fx.push(Effect::KeyEpochScheduled { epoch: *epoch });
                 Ok(())
             }
         }
@@ -858,7 +871,10 @@ impl State {
                 Leaf::Channel(c) => {
                     out.channel_keys.insert(c, self.channels.get(&c).map(|c| c.key));
                 }
-                Leaf::Global => out.notary_set.clone_from(&self.notary_set),
+                Leaf::Global => {
+                    out.notary_set.clone_from(&self.notary_set);
+                    out.key_schedule.clone_from(&self.key_schedule);
+                }
                 _ => {}
             }
         }
@@ -924,14 +940,21 @@ impl State {
             }
             Leaf::Global => {
                 let notary_hash = self.notary_set.as_ref().map(|n| n.set_hash());
-                (
-                    Namespace::Global,
-                    Vec::new(),
-                    Some(enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash))),
-                )
+                // The schedule's hash joins the leaf only once there is one,
+                // so chains without a custody set encode as before.
+                let v = match &self.key_schedule {
+                    None => enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash)),
+                    Some(k) => enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash, k.hash())),
+                };
+                (Namespace::Global, Vec::new(), Some(v))
             }
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
         }
+    }
+
+    /// The custody set's key schedule, once links have arrived.
+    pub fn key_schedule(&self) -> Option<&KeySchedule> {
+        self.key_schedule.as_ref()
     }
 
     /// Checks the accounting invariants; for tests. `supply` is deposits

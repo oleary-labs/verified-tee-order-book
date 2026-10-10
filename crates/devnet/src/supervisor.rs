@@ -51,6 +51,12 @@ impl Supervisor {
                 &self.d.snapshot_every.to_string(),
                 "--custodians",
                 &self.d.custodians.to_string(),
+                "--epoch-ms",
+                &self.d.epoch_ms.to_string(),
+                "--custody-window-ms",
+                &self.d.custody_window_ms.to_string(),
+                "--grace-ms",
+                &self.d.grace_ms.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)

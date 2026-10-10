@@ -16,6 +16,7 @@ use crypto::envelope::{EpochSecret, open_account_op, open_order};
 use crypto::sig::Batch;
 use state::{Code, Input};
 use types::account::AccountOpBody;
+use types::system::{CustodyTx, KeySchedule};
 use types::tx::Tx;
 use types::{AccountId, ChainId, ChannelId, Height, KeyEpoch, PublicKey};
 
@@ -24,6 +25,10 @@ pub trait KeyLookup: Sync {
     fn account_key(&self, account: AccountId) -> Option<PublicKey>;
     /// The key and owner of a channel usable at `height`.
     fn channel(&self, channel: ChannelId, height: Height) -> Option<([u8; 32], AccountId)>;
+    /// The custody set's key schedule, if links have arrived.
+    fn key_schedule(&self) -> Option<&KeySchedule> {
+        None
+    }
 }
 
 impl KeyLookup for state::State {
@@ -33,6 +38,55 @@ impl KeyLookup for state::State {
 
     fn channel(&self, channel: ChannelId, height: Height) -> Option<([u8; 32], AccountId)> {
         self.channel_key(channel, height)
+    }
+
+    fn key_schedule(&self) -> Option<&KeySchedule> {
+        state::State::key_schedule(self)
+    }
+}
+
+/// The custody set, as every replica configures it (chunk 13).
+#[derive(Clone, Debug)]
+pub struct Custody {
+    pub ctx: kms_identity::message::Context,
+    /// The pinned genesis announcement: what the first link is checked
+    /// against.
+    pub genesis: kms_node::announce::Announcement,
+    /// When the custody schedule's epoch 0 started (unix ms): maps an
+    /// announcement's start to BFT time.
+    pub origin_ms: u64,
+    /// How long after an epoch starts envelopes to the previous one are
+    /// still accepted.
+    pub grace_ns: u64,
+}
+
+impl Custody {
+    /// The epochs envelopes may use at `time_ns` (empty before the first
+    /// link): the same on every replica, since the schedule comes from
+    /// blocks.
+    pub fn allowed(&self, schedule: Option<&KeySchedule>, time_ns: u64) -> Vec<KeyEpoch> {
+        schedule.map_or_else(Vec::new, |s| s.allowed(time_ns, self.grace_ns))
+    }
+
+    /// Checks a link against the chain head in state (or genesis). The
+    /// result depends only on the link and the state, so every replica
+    /// agrees.
+    pub fn check_link(&self, schedule: Option<&KeySchedule>, bytes: &[u8]) -> Option<Input> {
+        let head = match schedule {
+            Some(s) => borsh::from_slice(&s.head).ok()?,
+            None => self.genesis.clone(),
+        };
+        let link: kms_node::chain::ChainLink = borsh::from_slice(bytes).ok()?;
+        let mut chain = kms_node::chain::Chain::new(self.ctx, head);
+        if !chain.add(&link).ok()? {
+            return None;
+        }
+        let a = &link.announcement;
+        Some(Input::KeyEpoch {
+            epoch: KeyEpoch::try_from(a.epoch).ok()?,
+            start_ns: self.origin_ms.checked_add(a.start_ms)?.checked_mul(1_000_000)?,
+            head: a.encode(),
+        })
     }
 }
 
@@ -51,8 +105,13 @@ pub struct KeyContext<'a, K: KeyLookup> {
     pub chain: ChainId,
     /// The block being pre-validated.
     pub height: Height,
-    /// Accepted key epochs (current, plus any grace epoch).
+    /// Its BFT time.
+    pub time_ns: u64,
+    /// Key epochs this replica holds keys for. With a custody set, an
+    /// envelope must also use an epoch the schedule allows at `time_ns`.
     pub epochs: &'a BTreeMap<KeyEpoch, EpochSecret>,
+    /// The custody set; `None` runs the single KMS (any epoch with a key).
+    pub custody: Option<&'a Custody>,
     pub pinned: &'a Pinned,
     pub keys: &'a K,
 }
@@ -96,9 +155,17 @@ fn slice<K: KeyLookup>(ctx: &KeyContext<'_, K>, txs: &[Tx]) -> Vec<Input> {
 fn decode<K: KeyLookup>(ctx: &KeyContext<'_, K>, tx: &Tx, batch: &mut Batch) -> Result<Pending, Code> {
     let chain = &ctx.chain;
     let account_key = |a| ctx.keys.account_key(a).ok_or(Code::Context);
+    let epoch_key = |e: KeyEpoch| {
+        if let Some(c) = ctx.custody
+            && !c.allowed(ctx.keys.key_schedule(), ctx.time_ns).contains(&e)
+        {
+            return Err(Code::Context);
+        }
+        ctx.epochs.get(&e).ok_or(Code::Context)
+    };
     match tx {
         Tx::Order(env) => {
-            let epoch = ctx.epochs.get(&env.key_epoch).ok_or(Code::Context)?;
+            let epoch = epoch_key(env.key_epoch)?;
             let so = open_order(chain, epoch, env).map_err(|_| Code::Decrypt)?;
             let pk = account_key(so.order.account)?;
             let check = batch.push(&pk, &so.order.signing_message(chain), &so.sig);
@@ -122,7 +189,7 @@ fn decode<K: KeyLookup>(ctx: &KeyContext<'_, K>, tx: &Tx, batch: &mut Batch) -> 
             })
         }
         Tx::AccountOp(env) => {
-            let epoch = ctx.epochs.get(&env.key_epoch).ok_or(Code::Context)?;
+            let epoch = epoch_key(env.key_epoch)?;
             let (op, channel_key) = open_account_op(chain, epoch, env).map_err(|_| Code::Decrypt)?;
             let pk = account_key(op.account)?;
             let mut checks = vec![batch.push(&pk, &op.signing_message(chain, env.key_epoch, &env.enc), &op.sig)];
@@ -179,5 +246,12 @@ fn decode<K: KeyLookup>(ctx: &KeyContext<'_, K>, tx: &Tx, batch: &mut Batch) -> 
             input: Input::NotarySetChange(n.clone()),
             checks: vec![],
         }),
+        // Authorized by t custodians' signatures, checked against the chain
+        // head in state.
+        Tx::Custody(CustodyTx::Link(bytes)) => {
+            let c = ctx.custody.ok_or(Code::Context)?;
+            let input = c.check_link(ctx.keys.key_schedule(), bytes).ok_or(Code::Sig)?;
+            Ok(Pending { input, checks: vec![] })
+        }
     }
 }

@@ -10,6 +10,9 @@ license.workspace = true
 types.workspace = true
 crypto.workspace = true
 state.workspace = true
+kms-node.workspace = true
+kms-identity.workspace = true
+borsh.workspace = true
 
 [dev-dependencies]
 workload.workspace = true

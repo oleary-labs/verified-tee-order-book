@@ -4,7 +4,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::canonical::{Canonical, Error, strictly_increasing};
 use crate::hash::{Domain, signing_message};
-use crate::{AccountId, AssetId, ChainId, MarketId, PublicKey, Signature};
+use crate::{AccountId, AssetId, ChainId, KeyEpoch, MarketId, PublicKey, Signature};
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Attestation {
@@ -187,3 +187,105 @@ impl Canonical for NotarySetChange {
 
 impl Canonical for AdminTx {}
 impl Canonical for OracleUpdate {}
+
+/// Custody-set data carried in blocks (chunk 13).
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CustodyTx {
+    /// A link of the custodians' announcement chain (a borsh
+    /// `kms_node::chain::ChainLink`). Anyone may submit one; every TD
+    /// verifies it against the chain head in state, so the key schedule is
+    /// the same on every replica.
+    Link(Vec<u8>),
+}
+
+/// The largest link accepted: an announcement plus a credential per member.
+pub const MAX_LINK_BYTES: usize = 1 << 20;
+
+impl Canonical for CustodyTx {
+    fn validate(&self) -> Result<(), Error> {
+        match self {
+            CustodyTx::Link(b) if b.is_empty() || b.len() > MAX_LINK_BYTES => {
+                Err(Error::NonCanonical("custody link size out of range"))
+            }
+            CustodyTx::Link(_) => Ok(()),
+        }
+    }
+}
+
+/// Which key epochs are valid when, as every replica derives it from the
+/// links in blocks.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct KeySchedule {
+    /// The chain head: the encoded latest announcement, which the next link
+    /// is verified against. Opaque to the state machine.
+    pub head: Vec<u8>,
+    /// Recent epochs and when each starts (BFT time, ns), ascending.
+    pub epochs: Vec<(KeyEpoch, u64)>,
+}
+
+/// Epochs a schedule remembers: enough for the grace window and replay
+/// from a recent snapshot.
+pub const SCHEDULE_KEEP: usize = 4;
+
+impl KeySchedule {
+    pub fn hash(&self) -> crate::Hash32 {
+        crate::hash::hash_value(Domain::KeySchedule, self)
+    }
+
+    /// The epoch in force at `time_ns`: the latest one that has started.
+    pub fn active(&self, time_ns: u64) -> Option<KeyEpoch> {
+        self.epochs.iter().rev().find(|(_, s)| *s <= time_ns).map(|(e, _)| *e)
+    }
+
+    /// Epochs an envelope may use at `time_ns`: the active one, and the one
+    /// before it for `grace_ns` after the switch.
+    pub fn allowed(&self, time_ns: u64, grace_ns: u64) -> Vec<KeyEpoch> {
+        let Some(i) = self.epochs.iter().rposition(|(_, s)| *s <= time_ns) else {
+            return Vec::new();
+        };
+        let (e, start) = self.epochs[i];
+        let mut v = vec![e];
+        if i > 0 && time_ns < start.saturating_add(grace_ns) {
+            v.push(self.epochs[i - 1].0);
+        }
+        v
+    }
+
+    /// Adds the next epoch (later than every known one).
+    pub fn schedule(&mut self, epoch: KeyEpoch, start_ns: u64, head: Vec<u8>) -> bool {
+        if self.epochs.last().is_some_and(|(e, _)| *e >= epoch) {
+            return false;
+        }
+        self.epochs.push((epoch, start_ns));
+        if self.epochs.len() > SCHEDULE_KEEP {
+            self.epochs.remove(0);
+        }
+        self.head = head;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_schedule_grace_and_order() {
+        let mut s = KeySchedule::default();
+        assert!(s.allowed(5, 10).is_empty(), "nothing before the first link");
+        assert!(s.schedule(1, 100, vec![1]));
+        assert!(s.schedule(2, 200, vec![2]));
+        assert!(!s.schedule(2, 300, vec![3]), "epochs only move forward");
+        assert_eq!(s.head, vec![2]);
+        assert!(s.allowed(99, 10).is_empty());
+        assert_eq!(s.allowed(150, 10), vec![1]);
+        // Epoch 2 starts at 200; epoch 1 stays valid for the 10 ns grace.
+        assert_eq!(s.allowed(205, 10), vec![2, 1]);
+        assert_eq!(s.allowed(210, 10), vec![2]);
+        for e in 3..10 {
+            assert!(s.schedule(e, u64::from(e) * 100, vec![]));
+        }
+        assert_eq!(s.epochs.len(), SCHEDULE_KEEP);
+        assert_eq!(s.active(950), Some(9));
+    }
+}

@@ -5,7 +5,7 @@ use crate::canonical::{Canonical, Error};
 use crate::envelope::{AccountOpEnvelope, ChannelEnvelope, Envelope};
 use crate::hash::Hash32;
 use crate::merkle::{DATA, leaf_hash};
-use crate::system::{AdminTx, Deposit, NotarySetChange, OracleUpdate};
+use crate::system::{AdminTx, CustodyTx, Deposit, NotarySetChange, OracleUpdate};
 
 /// Everything that can appear in a batch. Variants may be added at the end
 /// without changing existing encodings.
@@ -22,6 +22,8 @@ pub enum Tx {
     Admin(AdminTx),
     OracleUpdate(OracleUpdate),
     NotarySetChange(NotarySetChange),
+    /// Custody-set data: links of the announcement chain (chunk 13).
+    Custody(CustodyTx),
 }
 
 impl Tx {
@@ -36,6 +38,7 @@ impl Canonical for Tx {
         match self {
             Tx::Deposit(d) => d.validate(),
             Tx::NotarySetChange(n) => n.validate(),
+            Tx::Custody(c) => c.validate(),
             _ => Ok(()),
         }
     }

@@ -21,7 +21,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use merkle::{Blinding, Namespace, Tree, state_key};
 use types::hash::{Hash32, ProtocolHash};
 use types::order::Side;
-use types::system::{ChannelPolicy, MarketConfig, NotarySetChange};
+use types::system::{ChannelPolicy, KeySchedule, MarketConfig, NotarySetChange};
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 use crate::commit::{Committer, StateChanges, namespace, subtree};
@@ -44,6 +44,7 @@ pub struct StateImage {
     pub leaves: Vec<ImageLeaf>,
     pub channel_keys: Vec<(ChannelId, [u8; 32])>,
     pub notary_set: Option<NotarySetChange>,
+    pub key_schedule: Option<KeySchedule>,
 }
 
 /// The state in committed form, maintained from change sets.
@@ -53,6 +54,7 @@ pub struct Image {
     leaves: BTreeMap<(u8, Vec<u8>), (Vec<u8>, Height)>,
     channel_keys: BTreeMap<ChannelId, [u8; 32]>,
     notary_set: Option<NotarySetChange>,
+    key_schedule: Option<KeySchedule>,
 }
 
 impl Image {
@@ -95,6 +97,9 @@ impl Image {
         if let Some(n) = &changes.notary_set {
             self.notary_set = Some(n.clone());
         }
+        if let Some(k) = &changes.key_schedule {
+            self.key_schedule = Some(k.clone());
+        }
     }
 
     pub fn to_state_image(&self) -> StateImage {
@@ -112,6 +117,7 @@ impl Image {
                 .collect(),
             channel_keys: self.channel_keys.iter().map(|(c, k)| (*c, *k)).collect(),
             notary_set: self.notary_set.clone(),
+            key_schedule: self.key_schedule.clone(),
         }
     }
 
@@ -142,7 +148,8 @@ impl Image {
             out.extend_from_slice(&c.to_le_bytes());
             out.extend_from_slice(k);
         }
-        borsh::to_writer(out, &self.notary_set).expect("encodable");
+        borsh::to_writer(&mut *out, &self.notary_set).expect("encodable");
+        borsh::to_writer(out, &self.key_schedule).expect("encodable");
     }
 
     fn from_state_image(img: &StateImage) -> Self {
@@ -155,6 +162,7 @@ impl Image {
                 .collect(),
             channel_keys: img.channel_keys.iter().copied().collect(),
             notary_set: img.notary_set.clone(),
+            key_schedule: img.key_schedule.clone(),
         }
     }
 }
@@ -324,11 +332,19 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         if !l.id.is_empty() {
             return Err(malformed("global leaf with an ID"));
         }
-        let (admin_seq, next_channel, policy, notary_hash): (u64, ChannelId, ChannelPolicy, Option<Hash32>) =
-            de(&l.value, "global leaf")?;
+        type Global = (u64, ChannelId, ChannelPolicy, Option<Hash32>);
+        let ((admin_seq, next_channel, policy, notary_hash), schedule_hash): (Global, Option<Hash32>) =
+            match borsh::from_slice::<(u64, ChannelId, ChannelPolicy, Option<Hash32>, Hash32)>(&l.value) {
+                Ok((a, b, c, d, k)) => ((a, b, c, d), Some(k)),
+                Err(_) => (de(&l.value, "global leaf")?, None),
+            };
         if notary_hash != img.notary_set.as_ref().map(|n| n.set_hash()) {
             return Err(malformed("notary set doesn't match its committed hash"));
         }
+        if schedule_hash != img.key_schedule.as_ref().map(|k| k.hash()) {
+            return Err(malformed("key schedule doesn't match its committed hash"));
+        }
+        s.key_schedule = img.key_schedule.clone();
         s.admin_seq = admin_seq;
         s.next_channel = next_channel;
         s.policy = policy;

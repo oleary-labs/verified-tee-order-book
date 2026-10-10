@@ -91,6 +91,9 @@ pub struct Devnet {
     /// Epoch length and the DKG window before each epoch, in ms.
     pub epoch_ms: u64,
     pub custody_window_ms: u64,
+    /// After an epoch starts, envelopes to the previous one are accepted
+    /// for this long.
+    pub grace_ms: u64,
 }
 
 impl Default for Devnet {
@@ -113,6 +116,7 @@ impl Default for Devnet {
             // notaries) comes next.
             epoch_ms: 3_600_000,
             custody_window_ms: 12_000,
+            grace_ms: 5_000,
         }
     }
 }
@@ -311,7 +315,20 @@ impl Devnet {
     }
 
     pub fn custody_params(&self) -> kms_node::node::Params {
-        kms_node::node::Params::windowed(self.epoch_ms, 300, self.custody_window_ms)
+        let mut p = kms_node::node::Params::windowed(self.epoch_ms, 300, self.custody_window_ms);
+        // Keep the previous epoch's share, for TDs replaying recent blocks.
+        p.retention_ms = self.epoch_ms;
+        p
+    }
+
+    /// What every replica's pre-validation needs to follow the custody set.
+    pub fn custody_ingress(&self) -> std::io::Result<ingress::Custody> {
+        Ok(ingress::Custody {
+            ctx: self.custody_ctx(),
+            genesis: self.custody_genesis(),
+            origin_ms: self.custody_origin()?,
+            grace_ns: self.grace_ms * 1_000_000,
+        })
     }
 
     /// When epoch 0 started (unix ms): written by the launcher so the first

@@ -486,17 +486,19 @@ Pre-validation results are indexed by position in the block, so the output is id
 
 **Goal.** Replace the single KMS with a custody set: custodians in TEEs that generate a fresh key per epoch by DKG, agree on it through the announcement chain, and release shares only to attested TDs. Design: [KMS node design](research-kms-node-design.md) and the [custody doc](verified-tee-order-book-custody.md).
 
-**Status.** In progress, in simulation (`crates/kms-node`, `contracts/`):
+**Status.** In progress (`crates/kms-node`, `contracts/`, `crates/devnet`). Built:
 
 - the epoch state machine and FROST DKG with complaints and reruns ([step 1](../bench/results/kms-step1/results.md));
 - the ECDSA identity, re-keyed on restart with an operator ticket and an attestation, and emergency epochs ([step 2](../bench/results/kms-step2/results.md));
 - the announcement chain and registry checkpoints ([chain](../bench/results/kms-chain/results.md)).
+- in the local devnet: four custodians, release to TDs with operator tickets, P-256 client envelopes, links in blocks, a key schedule every replica derives from them, and epochs rolling over ([step 3a](../bench/results/kms-step3a/results.md)).
 
 **Build** (remaining, in order)
 
-- Release to TDs in the devnet, with the P-256 HPKE envelope, t-of-n output-key registration, and snapshot and blinding keys derived per epoch.
+- On GCP TDX (step 3b): custodians and TDs with real quotes. The local devnet already runs four custodians, release, t-of-n output-key registration, links in blocks, a key schedule in state and epoch rollover ([step 3a](../bench/results/kms-step3a/results.md)).
+- Snapshot and blinding keys derived per epoch, with re-blinding at a deterministic boundary height and snapshots per epoch (deferred from 3a; the devnet keeps them fixed).
 - TD operator slots (a release needs a listed operator's ticket for the TD's output key), and accepted providers in the policy, starting with GCP host provenance.
-- Sequencing links and DKG round-1 packages through the notaries; TDs learning the current epoch from the notaries' chain.
+- Sequencing DKG round-1 packages through the notaries (links already are).
 - The `kms-node` binary: TLS between custodians, registry reads with peer-agreed headers and storage proofs, the policy in the registry contract.
 - A locked custodian TEE image, reusing `deploy/image`.
 - The client SDK's chain verifier, with the freshness rule and the grace window.
