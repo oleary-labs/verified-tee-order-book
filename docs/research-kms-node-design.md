@@ -199,7 +199,7 @@ stateDiagram-v2
 | Step | What happens | Default timing (before N+1 starts) |
 | --- | --- | --- |
 | Snapshot | Read members, threshold, allowed measurements, minimum suite and parameters from the registry at a finalized block; leave out members whose keys aren't attested. Make the N+1 transport key and any per-node layer keys | 30 min |
-| DKG | FROST's Pedersen DKG (`frost-p256`). The KMS adds what FROST leaves out, since FROST's DKG simply aborts on a bad participant: <br>• agreement on who is in round 1 (echoes now; an ordered log later, below); <br>• public complaints and reveals for missing or bad shares; <br>• reruns that exclude members proven faulty, at least f + 2 attempts. <br>Messages are signed with the node's epoch N transport key | Starts at 25 min |
+| DKG | FROST's Pedersen DKG (`frost-p256`). The KMS adds what FROST leaves out, since FROST's DKG simply aborts on a bad participant: <br>• agreement on who is in round 1 (echoes now; an ordered log later, below); <br>• public complaints and reveals for missing or bad shares, counted only against members still in the attempt; <br>• reruns that exclude members proven faulty, at least f + 2 attempts, all of which must fit before the link deadline. <br>Messages are signed with the node's epoch N transport key | Starts at 25 min |
 | Announce | Every node builds the same `EpochAnnouncement` bytes: canonical encoding, the hash of the previous announcement, members sorted by node ID with each one's identity key, operator address and rotation count, every member's transport and layer keys, the threshold, **the allowed measurements and TCB rules for the epoch**, Y and the hash of the DKG transcript | — |
 | Sign | Sign `H(announcement)` with the identity key: the link from epoch N. Exchange signatures with peers | Due by 12.5 min |
 | Ready | The announcement is valid once t members of epoch N signed it; otherwise the epoch fails | By 2.5 min |
@@ -438,7 +438,7 @@ Because custodians gate both privacy and participation, the evidence that matter
 | DKG window | 30 minutes before each epoch: snapshot at 30, DKG from 25, link signatures due by 12.5, ready by 2.5 | Fixed, whatever the epoch length (`Params::windowed`); also how long an emergency epoch takes |
 | Threshold | floor(2n/3) + 1 | Same for release |
 | Emergency lead | Just over the DKG window | Called by governance after an upgrade, once the upgraded nodes have re-keyed |
-| DKG attempts per epoch | f + 2 | Then the epoch extends the last key once ([step 1](../bench/results/kms-step1/results.md)) |
+| DKG attempts per epoch | f + 2 | Then the epoch extends the last key once ([step 1](../bench/results/kms-step1/results.md)). The window must fit them: from DKG start to the link deadline, at least (f + 2) × 3 rounds, since each fault can surface in a different attempt ([soak](../bench/results/kms-soak/results.md)). A 30-minute window fits hundreds |
 | Chain view | Own Ethereum node plus one unshared provider per operator; headers accepted at t matching peer reports; 30-minute freshness; fail closed | |
 | Retention after an epoch | 0 (erase) | Unblinding or regulatory retention sets this |
 | Checkpoint cadence | Open | Bounds how far a client or TD may have to walk; any node, operator or client may post |

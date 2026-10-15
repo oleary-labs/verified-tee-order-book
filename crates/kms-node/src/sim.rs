@@ -131,6 +131,7 @@ pub enum TdTicketKind {
 #[derive(Clone, Debug)]
 pub struct ReleaseOutcome {
     pub at: u64,
+    pub ticket: TdTicketKind,
     /// Epochs whose secret the TD reconstructed and matched to Y, with
     /// whether its registration for that epoch verifies.
     pub epochs: Vec<(Epoch, bool)>,
@@ -200,12 +201,14 @@ fn td_operator(seed: u64) -> EcdsaKey {
 }
 
 /// One TD release round against the running custodians.
+#[allow(clippy::too_many_arguments)]
 fn td_release_round(
     cfg: &Config,
     x: &TdRelease,
     nodes: &mut BTreeMap<NodeId, Node>,
     now: u64,
     ctx: &Context,
+    anchors: &[Anchor],
     rng: &mut SeededRng,
 ) -> ReleaseOutcome {
     use crate::release::{RELEASE_INFO, ReleaseRequest, TdRegistration, TdTicket, reconstruct, report_data, seal_aad};
@@ -217,7 +220,7 @@ fn td_release_round(
         TdTicketKind::Unlisted => TdTicket::issue(&EcdsaKey::from_bytes(&[0x42; 32]).expect("valid"), 0, ctx, &output),
         TdTicketKind::OtherKey => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &[0x99; 32]),
     };
-    let epoch = crate::node::epoch_of(&[], cfg.params.epoch_ms, now);
+    let epoch = crate::node::epoch_of(anchors, cfg.params.epoch_ms, now);
     let mut req = ReleaseRequest {
         epochs: vec![epoch, epoch + 1],
         evidence: attest::Quoter::evidence(&quoter(cfg.seed, APPROVED), [0; 64]).expect("mock quote"),
@@ -278,6 +281,7 @@ fn td_release_round(
     }
     ReleaseOutcome {
         at: now,
+        ticket: x.ticket,
         epochs,
         refused,
     }
@@ -531,7 +535,7 @@ pub fn run(cfg: &Config) -> Report {
         // TD release rounds (direct calls: the TD's network isn't simulated).
         for x in &cfg.td_releases {
             if x.at == now {
-                let out = td_release_round(cfg, x, &mut nodes, now, &ctx, &mut rng);
+                let out = td_release_round(cfg, x, &mut nodes, now, &ctx, &chain.anchors, &mut rng);
                 report.log.push(format!("{now}: td release: {out:?}"));
                 report.releases.push(out);
             }
@@ -594,6 +598,14 @@ pub fn run(cfg: &Config) -> Report {
     }
     report.members = chain.members;
     report.anchors = chain.anchors;
+    // Links still on their way into a block count: nodes may already be
+    // ready on them.
+    for (_, l) in pending.archive {
+        let h = l.announcement.hash();
+        if !chain.archive.iter().any(|x| x.announcement.hash() == h) {
+            chain.archive.push(*l);
+        }
+    }
     report.archive = chain.archive;
     report
 }

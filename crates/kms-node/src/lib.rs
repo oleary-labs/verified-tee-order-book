@@ -8,6 +8,7 @@
 
 pub mod announce;
 pub mod chain;
+pub mod check;
 pub mod identity;
 pub mod msg;
 pub mod node;
@@ -15,3 +16,4 @@ pub mod rekey;
 pub mod release;
 pub mod rng;
 pub mod sim;
+pub mod soak;

@@ -109,6 +109,13 @@ impl Params {
         }
     }
 
+    /// How many DKG attempts fit between the DKG's start and the link
+    /// deadline. Liveness with f faulty members needs f + 2: each fault can
+    /// surface in a different attempt (found by the soak).
+    pub fn attempts_that_fit(&self) -> u64 {
+        self.dkg_lead.saturating_sub(self.post_lead) / (3 * self.round_ms).max(1)
+    }
+
     /// The default: a fixed window of `window_ms` (30 minutes in the design)
     /// before each epoch, whatever its length. Snapshot at the window's
     /// start, DKG from 5/6 of it before, posts due by 5/12, ready by 1/12.
@@ -708,6 +715,15 @@ impl Node {
         if observer {
             self.log(format!("epoch {target}: started late, observing"));
         }
+        let f = (self.runs[&target].members.len().saturating_sub(1) / 3) as u64;
+        if self.params.attempts_that_fit() < f + 2 {
+            self.log(format!(
+                "epoch {target}: the DKG window fits {} attempts; {} faults need {}",
+                self.params.attempts_that_fit(),
+                f,
+                f + 2
+            ));
+        }
     }
 
     fn participant(&self, target: Epoch) -> bool {
@@ -925,6 +941,9 @@ impl Node {
         let run = &self.runs[&target];
         let mut faulty = BTreeSet::new();
         for (accuser, accused) in &run.complaints {
+            if !run.eligible.contains(accused) {
+                continue;
+            }
             let resolved = run
                 .reveals
                 .get(&(*accused, *accuser))
@@ -1266,12 +1285,15 @@ impl Node {
                 }
             }
             Body::Complaint { against, .. } => {
-                let fresh = self
-                    .runs
-                    .get_mut(&target)
-                    .expect("run")
-                    .complaints
-                    .insert((env.from, against));
+                // Only against a member still dealing in this attempt (and
+                // not oneself): a complaint against one already excluded
+                // would otherwise "exclude" it again, rerunning every
+                // attempt (found by the soak).
+                let run = self.runs.get_mut(&target).expect("run");
+                if against == env.from || !run.eligible.contains(&against) {
+                    return;
+                }
+                let fresh = run.complaints.insert((env.from, against));
                 if fresh && against == me && participant {
                     self.reveal_to(target, env.from);
                 }

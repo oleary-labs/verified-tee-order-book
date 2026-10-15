@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use frost_p256 as frost;
 use kms_node::chain::{Chain, ChainLink};
 use kms_node::msg::{Epoch, NodeId};
 use kms_node::node::Anchor;
@@ -23,72 +22,10 @@ fn config(n: u32, seed: u64, epochs: Epoch) -> Config {
     c
 }
 
-/// Safety, for every epoch: honest nodes that consider it ready agree on
-/// one announcement; and its holders' shares, taken t at a time in several
-/// different subsets, reconstruct one secret whose public key is the
-/// announced group key. Returns, per ready epoch, the holders.
+/// Safety, for every epoch (`kms_node::check::safety`). Returns, per ready
+/// epoch, the holders.
 fn check_safety(cfg: &Config, r: &Report) -> BTreeMap<Epoch, BTreeSet<NodeId>> {
-    let mut holders_by_epoch = BTreeMap::new();
-    let epochs: BTreeSet<Epoch> = r.outcomes.values().flat_map(|o| o.keys().copied()).collect();
-    for e in epochs {
-        let mut hashes = BTreeSet::new();
-        let mut shares = Vec::new();
-        let mut announcements = Vec::new();
-        for (id, outs) in &r.outcomes {
-            if !cfg.honest(*id) {
-                continue;
-            }
-            if let Some(Outcome::Ready {
-                hash,
-                share,
-                announcement,
-            }) = outs.get(&e)
-            {
-                hashes.insert(*hash);
-                if let Some(s) = share {
-                    shares.push(s.as_ref().clone());
-                }
-                if let Some(a) = announcement {
-                    announcements.push(a.as_ref().clone());
-                }
-            }
-        }
-        assert!(hashes.len() <= 1, "epoch {e}: honest nodes disagree: {hashes:02x?}");
-        let Some(a) = announcements.first() else { continue };
-        assert!(announcements.iter().all(|x| x == a), "epoch {e}: announcements differ");
-        let t = a.threshold as usize;
-        assert_eq!(t, threshold(a.members.len()) as usize);
-        if shares.len() >= t {
-            let key = |subset: &[frost::keys::KeyPackage]| {
-                let sk = frost::keys::reconstruct(subset).expect("reconstruct");
-                frost::VerifyingKey::from(&sk).serialize().expect("serialize")
-            };
-            let first = key(&shares[..t]);
-            let last = key(&shares[shares.len() - t..]);
-            assert_eq!(first, last, "epoch {e}: subsets reconstruct different keys");
-            assert_eq!(
-                first, a.group_key,
-                "epoch {e}: reconstructed key isn't the announced one"
-            );
-            // Fewer than t shares give some other key.
-            if t > 1 {
-                let partial = frost::keys::KeyPackage::new(
-                    *shares[0].identifier(),
-                    *shares[0].signing_share(),
-                    *shares[0].verifying_share(),
-                    *shares[0].verifying_key(),
-                    1,
-                );
-                let lone = frost::keys::reconstruct(&[partial]).expect("one share, threshold 1");
-                assert_ne!(
-                    frost::VerifyingKey::from(&lone).serialize().expect("serialize"),
-                    a.group_key
-                );
-            }
-        }
-        holders_by_epoch.insert(e, a.holders.iter().copied().collect());
-    }
-    holders_by_epoch
+    kms_node::check::safety(cfg, r).unwrap_or_else(|e| panic!("{e}\n{}", r.log.join("\n")))
 }
 
 /// Liveness: every honest node that ran through the DKG (alive at its
@@ -113,20 +50,9 @@ fn check_ready(cfg: &Config, r: &Report, epochs: std::ops::RangeInclusive<Epoch>
     }
 }
 
-/// The announcement chain, as a client sees it: every sequenced link
-/// verifies from the genesis pin, and every running node has the same head.
+/// The announcement chain, as a client sees it (`kms_node::check::chain`).
 fn check_chain(r: &Report) -> Chain {
-    let mut c = Chain::new(sim::context(), r.genesis.clone());
-    for l in &r.archive {
-        if let Err(e) = c.add(l) {
-            panic!("epoch {}: link refused: {e}", l.announcement.epoch);
-        }
-    }
-    let head = c.head();
-    for (id, h) in &r.heads {
-        assert_eq!(*h, (head.epoch, head.generation, head.hash()), "node {id}'s head");
-    }
-    c
+    kms_node::check::chain(r).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
@@ -718,4 +644,18 @@ fn a_td_gets_keys_only_with_a_listed_operators_ticket() {
         assert_eq!(o.refused.len(), 3);
         assert!(o.refused.iter().all(|(_, why)| why.contains("ticket")), "{o:?}");
     }
+}
+
+/// Found by the soak: a member falsely accusing one that's already excluded
+/// (here a silent one) must not cost an attempt each time. Two faulty of
+/// seven is within the bound, so every epoch gets a key.
+#[test]
+fn a_complaint_against_an_excluded_member_is_ignored() {
+    let mut cfg = config(7, 51, 2);
+    cfg.behaviours.insert(3, Behaviour::Silent);
+    cfg.behaviours.insert(5, Behaviour::FalseComplaint(3));
+    let r = sim::run(&cfg);
+    check_ready(&cfg, &r, 1..=2, &[]);
+    let holders = check_safety(&cfg, &r);
+    assert!(!holders[&1].contains(&3));
 }
