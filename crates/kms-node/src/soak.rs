@@ -126,7 +126,8 @@ pub fn scenario(seed: u64) -> Config {
         cfg.emergencies.push(Emergency { at, lead });
     }
 
-    // TDs asking for keys now and then, and one with a ticket from no one.
+    // TDs asking for keys now and then, one with a ticket from no one, and
+    // one a host configured with another committee.
     for _ in 0..3 + below(&mut rng, 4) {
         let at = (len + below(&mut rng, end - len)) / 20 * 20;
         cfg.td_releases.push(TdRelease {
@@ -137,6 +138,10 @@ pub fn scenario(seed: u64) -> Config {
     cfg.td_releases.push(TdRelease {
         at: (len + below(&mut rng, end - len)) / 20 * 20,
         ticket: TdTicketKind::Unlisted,
+    });
+    cfg.td_releases.push(TdRelease {
+        at: (len + below(&mut rng, end - len)) / 20 * 20,
+        ticket: TdTicketKind::OtherRoots,
     });
     cfg
 }

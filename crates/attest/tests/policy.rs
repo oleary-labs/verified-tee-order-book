@@ -429,6 +429,10 @@ fn td_attributes() {
     );
     // DEBUG only if the policy allows it; even then, not migratable.
     assert_eq!(check_attributes(attrs | td_attr::DEBUG, &p), Err(Refused::Debug));
+    // Bits 1–7 are debug features too, not just bit 0.
+    for bit in 1..8 {
+        assert_eq!(check_attributes(attrs | 1 << bit, &p), Err(Refused::Debug), "bit {bit}");
+    }
     let mut dbg = policy();
     dbg.allow_debug = true;
     assert_eq!(check_attributes(attrs | td_attr::DEBUG, &dbg), Ok(()));

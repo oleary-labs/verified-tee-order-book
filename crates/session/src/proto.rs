@@ -19,6 +19,9 @@ pub struct Hello {
     pub output_key: PublicKey,
     pub wrap_key: [u8; 32],
     pub nonce: [u8; 32],
+    /// The trust roots the TD booted with, as its quote binds them
+    /// ([`attest::td_report_data`]).
+    pub roots: [u8; 32],
     /// The registration of `output_key` by custodians (or the single KMS)
     /// that attested this TD, encoded by the deployment. Opaque here: the
     /// client's policy checks it.

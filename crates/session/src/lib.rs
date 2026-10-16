@@ -83,12 +83,16 @@ impl std::fmt::Debug for RegistrationCheck {
 }
 
 /// What a client trusts: the chain, the attestation policy (approved
-/// measurements, TCB statuses, and for local devnets a mock attestor), and
-/// whose registrations of TD output keys count.
+/// measurements, TCB statuses, and for local devnets a mock attestor), the
+/// trust roots a TD must have booted with, and whose registrations of TD
+/// output keys count.
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub chain: ChainId,
     pub attestation: attest::Policy,
+    /// The digest of the chain, genesis committee and key source this
+    /// client trusts: a TD the host configured otherwise is refused.
+    pub roots: [u8; 32],
     /// Required in production: without it, a client checks the quote but
     /// not its host's provenance, and a forged quote passes.
     pub registration: Option<RegistrationCheck>,
@@ -131,14 +135,19 @@ impl Identity {
         }
     }
 
-    /// A fresh TLS key, with evidence from `quoter` binding it and the
-    /// output key, and `registration`; for tests and tools (a TD reuses its
-    /// boot evidence).
-    pub fn attested(quoter: &dyn attest::Quoter, output: Keypair, registration: Vec<u8>) -> io::Result<Self> {
+    /// A fresh TLS key, with evidence from `quoter` binding it, the output
+    /// key and `roots`, and `registration`; for tests and tools (a TD reuses
+    /// its boot evidence).
+    pub fn attested(
+        quoter: &dyn attest::Quoter,
+        output: Keypair,
+        roots: [u8; 32],
+        registration: Vec<u8>,
+    ) -> io::Result<Self> {
         let tls = TlsKey::generate();
         let (wrap_key, nonce) = ([0u8; 32], [0u8; 32]);
         let output_key = output.public();
-        let rd = attest::td_report_data(&output_key, &tls.cert, &wrap_key, &nonce);
+        let rd = attest::td_report_data(&output_key, &tls.cert, &wrap_key, &nonce, &roots);
         let evidence = quoter.evidence(rd)?;
         Ok(Identity::new(
             tls,
@@ -147,6 +156,7 @@ impl Identity {
                 output_key,
                 wrap_key,
                 nonce,
+                roots,
                 registration,
                 possession: [0; 64],
             },
@@ -309,6 +319,9 @@ pub enum ClientError {
     /// isn't bound to this connection's certificate.
     Attestation(attest::Refused),
     NoCertificate,
+    /// The TD booted with other trust roots than the client's: the host
+    /// configured it with another chain, committee or key source.
+    Roots,
     /// The server doesn't hold the output key its evidence names.
     Possession,
     /// The output key isn't registered by anyone the policy trusts.
@@ -356,13 +369,16 @@ impl Client {
             .and_then(|c| c.first())
             .ok_or(ClientError::NoCertificate)?
             .to_vec();
-        let rd = attest::td_report_data(&hello.output_key, &cert, &hello.wrap_key, &hello.nonce);
+        let rd = attest::td_report_data(&hello.output_key, &cert, &hello.wrap_key, &hello.nonce, &hello.roots);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         // Host provenance is the custodians' check, inherited through the
         // registration below; the client checks the quote itself offline.
         attest::verify_offline(&hello.evidence, &policy.attestation, &rd, now).map_err(ClientError::Attestation)?;
+        if hello.roots != policy.roots {
+            return Err(ClientError::Roots);
+        }
         let proof = tls
             .conn
             .export_keying_material([0u8; 32], POSSESSION_LABEL, None)

@@ -603,7 +603,7 @@ fn a_rolling_upgrade_keeps_every_key_alive() {
 /// Step 3: release to a TD. A TD with a listed operator's ticket gets the
 /// current epoch's secret (and the next one's, once ready), reconstructed
 /// from t shares and matched to Y, with a registration t custodians signed.
-/// Without a valid ticket it gets nothing.
+/// Without a valid ticket, or booted with other trust roots, it gets nothing.
 #[test]
 fn a_td_gets_keys_only_with_a_listed_operators_ticket() {
     use kms_node::sim::{TdRelease, TdTicketKind};
@@ -627,6 +627,10 @@ fn a_td_gets_keys_only_with_a_listed_operators_ticket() {
             at: late,
             ticket: TdTicketKind::OtherKey,
         },
+        TdRelease {
+            at: late,
+            ticket: TdTicketKind::OtherRoots,
+        },
     ];
     // One custodian down: three of four still hold t = 3 shares.
     cfg.crashes = vec![Crash {
@@ -639,11 +643,16 @@ fn a_td_gets_keys_only_with_a_listed_operators_ticket() {
     let got: Vec<Vec<(u64, bool)>> = r.releases.iter().map(|o| o.epochs.clone()).collect();
     assert_eq!(got[0], vec![(1, true)], "{:?}", r.releases[0]);
     assert_eq!(got[1], vec![(1, true), (2, true)], "{:?}", r.releases[1]);
-    for o in &r.releases[2..] {
+    for o in &r.releases[2..4] {
         assert!(o.epochs.is_empty());
         assert_eq!(o.refused.len(), 3);
         assert!(o.refused.iter().all(|(_, why)| why.contains("ticket")), "{o:?}");
     }
+    // A TD the host configured with another committee gets nothing either.
+    let o = &r.releases[4];
+    assert!(o.epochs.is_empty());
+    assert_eq!(o.refused.len(), 3);
+    assert!(o.refused.iter().all(|(_, why)| why.contains("trust roots")), "{o:?}");
 }
 
 /// Found by the soak: a member falsely accusing one that's already excluded

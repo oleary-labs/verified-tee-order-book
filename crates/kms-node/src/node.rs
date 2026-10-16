@@ -285,6 +285,10 @@ pub struct Setup {
     pub policy: attest::Policy,
     /// What a TD's attestation must satisfy to receive shares.
     pub td_policy: attest::Policy,
+    /// The trust roots a TD must have booted with to receive shares: the
+    /// order book's chain and genesis committee, and the custody genesis
+    /// ([`attest::td_report_data`]). Production: from the registry.
+    pub td_roots: [u8; 32],
     /// Host provenance lookups, for policies with providers.
     pub registry: Box<dyn attest::HostRegistry>,
     pub ctx: Context,
@@ -310,6 +314,7 @@ pub struct Node {
     quoter: Option<Box<dyn attest::Quoter>>,
     policy: attest::Policy,
     td_policy: attest::Policy,
+    td_roots: [u8; 32],
     registry: Box<dyn attest::HostRegistry>,
     /// Release nonces issued: nonce => when.
     nonces: BTreeMap<[u8; 32], u64>,
@@ -352,6 +357,7 @@ impl Node {
             quoter: s.quoter,
             policy: s.policy,
             td_policy: s.td_policy,
+            td_roots: s.td_roots,
             registry: s.registry,
             nonces: BTreeMap::new(),
             rekey_sent: None,
@@ -421,6 +427,9 @@ impl Node {
         }
         if !req.ticket.valid(&self.ctx, &self.chain.td_operators, &req.output_key) {
             return Err("no valid ticket from a listed TD operator".into());
+        }
+        if req.roots != self.td_roots {
+            return Err("the TD booted with other trust roots".into());
         }
         let a = attest::verify(
             &req.evidence,

@@ -345,6 +345,10 @@ pub fn verify_offline(
 pub mod td_attr {
     /// The host can read and write the TD's memory and registers.
     pub const DEBUG: u64 = 1 << 0;
+    /// The "TD under debug" group: bit 0 and bits 1–7, which Intel reserves
+    /// for debug features. Any of them makes a debug TD (the dstack audit
+    /// found `dcap-qvl` checking bit 0 alone).
+    pub const DEBUG_GROUP: u64 = 0xFF;
     /// The TDX module doesn't let the host inject #VE on pending pages;
     /// Linux refuses to run as a TDX guest without it.
     pub const SEPT_VE_DISABLE: u64 = 1 << 28;
@@ -357,7 +361,7 @@ pub mod td_attr {
 /// Checks TD attributes against the policy: DEBUG only if the policy
 /// allows it; never migratable; `SEPT_VE_DISABLE` required.
 pub fn check_attributes(attrs: u64, policy: &Policy) -> Result<(), Refused> {
-    if attrs & td_attr::DEBUG != 0 && !policy.allow_debug {
+    if attrs & td_attr::DEBUG_GROUP != 0 && !policy.allow_debug {
         return Err(Refused::Debug);
     }
     if attrs & td_attr::MIGRATABLE != 0 {
@@ -509,10 +513,21 @@ impl Registration {
 }
 
 /// What a TD's boot quote binds: its output key, its TLS certificate, the
-/// one-time key the KMS wraps secrets to, and the KMS's nonce. One quote
-/// serves both key release and client sessions.
-pub fn td_report_data(output_key: &PublicKey, tls_cert: &[u8], wrap_key: &[u8; 32], nonce: &[u8; 32]) -> [u8; 64] {
-    binding(b"vtob/v1/td-boot", &[output_key, tls_cert, wrap_key, nonce])
+/// one-time key the KMS wraps secrets to, the KMS's nonce, and a digest of
+/// the trust roots it booted with (chain, genesis committee, key source).
+/// One quote serves both key release and client sessions.
+///
+/// The roots come from host-supplied configuration, so they must be bound:
+/// a verifier recomputes this with the roots *it* trusts, and a TD the host
+/// pointed at another committee gets no keys and no clients.
+pub fn td_report_data(
+    output_key: &PublicKey,
+    tls_cert: &[u8],
+    wrap_key: &[u8; 32],
+    nonce: &[u8; 32],
+    roots: &[u8; 32],
+) -> [u8; 64] {
+    binding(b"vtob/v2/td-boot", &[output_key, tls_cert, wrap_key, nonce, roots])
 }
 
 /// A digest of a measurement, for the 48-byte `code_measurement` field of

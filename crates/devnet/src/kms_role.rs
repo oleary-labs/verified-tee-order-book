@@ -68,6 +68,8 @@ pub struct Kms {
     registry: Box<dyn attest::HostRegistry>,
     secrets: Secrets,
     signing: Keypair,
+    /// The trust roots a TD must have booted with (`Devnet::trust_roots`).
+    pub roots: [u8; 32],
     nonces: BTreeMap<[u8; 32], Instant>,
     rng: TestRng,
     pub released: u64,
@@ -81,6 +83,7 @@ impl Kms {
         Ok(Kms {
             dir: dir.to_path_buf(),
             signing: Keypair::from_seed(secrets.signing),
+            roots: [0; 32],
             registry: crate::config::registry_for(&policy),
             policy,
             secrets,
@@ -127,7 +130,10 @@ impl Kms {
         if issued.elapsed() >= NONCE_TTL {
             return Err("expired nonce".into());
         }
-        let rd = attest::td_report_data(&r.output_key, &r.tls_cert, &r.wrap_key, &r.nonce);
+        if r.roots != self.roots {
+            return Err("the TD booted with other trust roots".into());
+        }
+        let rd = attest::td_report_data(&r.output_key, &r.tls_cert, &r.wrap_key, &r.nonce, &r.roots);
         let a =
             attest::verify(&r.evidence, &self.policy, &rd, now_secs, &*self.registry).map_err(|e| format!("{e:?}"))?;
         let keys = ReleasedKeys {
@@ -183,6 +189,7 @@ pub fn run(d: &Devnet) -> io::Result<()> {
         policy.providers
     );
     let mut kms = Kms::open(&d.dir(Node::Kms), policy)?;
+    kms.roots = d.trust_roots(Some(&kms.signing_public()));
     kms.publish(&d.kms_public_path())?;
     let (net, rx) = Net::start(Node::Kms, d.listen_addr(Node::Kms), BTreeMap::new())?;
     loop {
@@ -246,11 +253,13 @@ pub fn run(d: &Devnet) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    const ROOTS: [u8; 32] = [0x60; 32];
+
     fn request(q: &dyn attest::Quoter, nonce: [u8; 32]) -> (KeyRequest, crypto::wrap::WrapKey) {
         let output = Keypair::from_seed([5; 32]).public();
         let wrap = crypto::wrap::WrapKey::from_seed(&[6; 32]);
         let cert = b"certificate".to_vec();
-        let rd = attest::td_report_data(&output, &cert, &wrap.public(), &nonce);
+        let rd = attest::td_report_data(&output, &cert, &wrap.public(), &nonce, &ROOTS);
         (
             KeyRequest {
                 evidence: q.evidence(rd).unwrap(),
@@ -258,6 +267,7 @@ mod tests {
                 tls_cert: cert,
                 wrap_key: wrap.public(),
                 nonce,
+                roots: ROOTS,
             },
             wrap,
         )
@@ -269,7 +279,9 @@ mod tests {
             ..Devnet::default()
         };
         let _ = std::fs::remove_dir_all(&d.data_dir);
-        (Kms::open(&d.data_dir, d.local_policy()).unwrap(), d)
+        let mut k = Kms::open(&d.data_dir, d.local_policy()).unwrap();
+        k.roots = ROOTS;
+        (k, d)
     }
 
     #[test]
@@ -294,6 +306,11 @@ mod tests {
         let (mut req, _) = request(&q, n);
         req.wrap_key = crypto::wrap::WrapKey::from_seed(&[7; 32]).public();
         assert!(k.request(&req, 1).unwrap_err().contains("ReportData"));
+        // A TD the host configured with another committee or key source.
+        let n = k.challenge();
+        let (mut req, _) = request(&q, n);
+        req.roots = [0x61; 32];
+        assert!(k.request(&req, 1).unwrap_err().contains("trust roots"));
         // An unapproved measurement.
         let n = k.challenge();
         let other = attest::MockQuoter {

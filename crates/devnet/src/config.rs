@@ -427,6 +427,33 @@ impl Devnet {
         m
     }
 
+    /// A digest of what a TD trusts: the chain, the genesis committee and
+    /// producers, the genesis state, and where its keys come from (the
+    /// custody genesis, or the single KMS's key). A TD learns these from
+    /// configuration the host supplies (metadata on GCP), so its quote binds
+    /// them (`attest::td_report_data`): the KMS, custodians and clients each
+    /// recompute this from their own configuration, and refuse a TD the host
+    /// pointed at another committee or key source.
+    pub fn trust_roots(&self, kms_public: Option<&PublicKey>) -> [u8; 32] {
+        let enc = |v: &dyn Fn() -> std::io::Result<Vec<u8>>| v().expect("encodable");
+        let key_source = if self.custodians > 0 {
+            enc(&|| borsh::to_vec(&self.custody_genesis()))
+        } else {
+            kms_public.map(|k| k.to_vec()).unwrap_or_default()
+        };
+        hash_parts(
+            Domain::Attestation,
+            &[
+                b"trust-roots",
+                &self.chain(),
+                &enc(&|| borsh::to_vec(&self.notary_infos())),
+                &enc(&|| borsh::to_vec(&self.producer_keys())),
+                &enc(&|| borsh::to_vec(&self.genesis())),
+                &key_source,
+            ],
+        )
+    }
+
     pub fn td_config(&self) -> td_node::Config {
         td_node::Config {
             chain: self.chain(),

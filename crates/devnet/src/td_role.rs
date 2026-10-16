@@ -32,6 +32,8 @@ const FETCH_AHEAD: u64 = 64;
 struct Td {
     d: Devnet,
     j: u16,
+    /// The trust roots this TD booted with, bound into every quote.
+    roots: [u8; 32],
     net: Net,
     view: Arc<NodeView<Crypto>>,
     registration: TdReg,
@@ -153,6 +155,7 @@ impl Td {
                     wrap_key: f.wrap.public(),
                     nonces: f.nonces.clone(),
                     ticket: kms_node::release::TdTicket::issue(&self.d.td_operator(), 0, &ctx, &self.output_key),
+                    roots: self.roots,
                 };
                 match self.quoter.evidence(kms_node::release::report_data(&req)) {
                     Ok(e) => req.evidence = e,
@@ -527,6 +530,7 @@ struct Booted {
     snapshot: [u8; 32],
     custody: Option<kms_node::chain::Chain>,
     quoter: Box<dyn attest::Quoter>,
+    roots: [u8; 32],
 }
 
 /// Adds sequenced links to a chain, oldest first; ones that don't verify
@@ -580,6 +584,7 @@ fn boot_custody(
         RELEASE_INFO, Release, ReleaseRequest, TdRegistration, TdTicket, reconstruct, report_data, seal_aad,
     };
     let ctx = d.custody_ctx();
+    let roots = d.trust_roots(None);
     let origin = d.custody_origin()?;
     let output = crypto::sig::Keypair::from_seed(random32());
     let tls = TlsKey::generate();
@@ -644,6 +649,7 @@ fn boot_custody(
             wrap_key: wrap.public(),
             nonces: nonces.clone(),
             ticket: TdTicket::issue(&d.td_operator(), 0, &ctx, &output.public()),
+            roots,
         };
         let evidence = match quoter.evidence(report_data(&req)) {
             Ok(e) => e,
@@ -738,6 +744,7 @@ fn boot_custody(
             output_key: output.public(),
             wrap_key: wrap.public(),
             nonce: kms_node::release::nonce_digest(&nonces),
+            roots,
             registration: borsh::to_vec(&TdReg::Custody(registration.clone()))?,
             possession: [0; 64],
         };
@@ -751,6 +758,7 @@ fn boot_custody(
             snapshot,
             custody: Some(chain),
             quoter,
+            roots,
         });
     }
 }
@@ -793,6 +801,7 @@ fn boot(
     let output = crypto::sig::Keypair::from_seed(random32());
     let tls = TlsKey::generate();
     let wrap = crypto::wrap::WrapKey::from_seed(&random32());
+    let roots = d.trust_roots(Some(&d.kms_public()?));
     loop {
         let t = Instant::now();
         net.send(Node::Kms, &Msg::KmsChallenge);
@@ -805,7 +814,7 @@ fn boot(
         };
         timings.push(("nonce", t.elapsed().as_millis()));
         let t = Instant::now();
-        let rd = attest::td_report_data(&output.public(), &tls.cert, &wrap.public(), &nonce);
+        let rd = attest::td_report_data(&output.public(), &tls.cert, &wrap.public(), &nonce, &roots);
         let evidence = match quoter.evidence(rd) {
             Ok(e) => e,
             Err(e) => {
@@ -822,6 +831,7 @@ fn boot(
             tls_cert: tls.cert.to_vec(),
             wrap_key: wrap.public(),
             nonce,
+            roots,
         };
         net.send(Node::Kms, &Msg::KmsRequest(Box::new(req)));
         let answer = wait_for(rx, Duration::from_secs(10), |m| match m {
@@ -841,6 +851,7 @@ fn boot(
                     output_key: output.public(),
                     wrap_key: wrap.public(),
                     nonce,
+                    roots,
                     registration: borsh::to_vec(&TdReg::Kms(rel.registration))?,
                     possession: [0; 64],
                 };
@@ -854,6 +865,7 @@ fn boot(
                     snapshot: keys.snapshot,
                     custody: None,
                     quoter,
+                    roots,
                 });
             }
             Some(Err(why)) => {
@@ -939,6 +951,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let mut td = Td {
         d: d.clone(),
         j,
+        roots: b.roots,
         net,
         view,
         registration: b.registration,

@@ -7,8 +7,10 @@
 //!    ([`report_data`]), and sends the same request to every custodian, with
 //!    a ticket from a listed TD operator ([`TdTicket`]): running the approved
 //!    image isn't enough.
-//! 3. Each custodian checks its own nonce, the ticket and the quote (against
-//!    the TD policy), then seals its share of each requested epoch (current
+//! 3. Each custodian checks its own nonce, the ticket, the TD's trust roots
+//!    (they must be the custodian's: the host configures a TD, and could
+//!    otherwise point a keyed TD at a committee it controls) and the quote
+//!    (against the TD policy), then seals its share of each requested epoch (current
 //!    or next) to the wrapping key, and signs the TD's output-key
 //!    registration with its transport key for that epoch.
 //! 4. The TD checks each share against its verifying share in the epoch's
@@ -79,6 +81,9 @@ pub struct ReleaseRequest {
     /// Every nonce collected, sorted by node.
     pub nonces: Vec<(NodeId, [u8; 32])>,
     pub ticket: TdTicket,
+    /// The trust roots the TD booted with ([`attest::td_report_data`]);
+    /// custodians release only to a TD whose roots are theirs.
+    pub roots: [u8; 32],
 }
 
 /// A digest of every nonce, in node order: what the quote binds in place of
@@ -95,7 +100,13 @@ pub fn nonce_digest(nonces: &[(NodeId, [u8; 32])]) -> [u8; 32] {
 /// The quote's report data: the TD's boot binding (as clients check it in
 /// session hellos), with the nonce digest as its nonce.
 pub fn report_data(r: &ReleaseRequest) -> [u8; 64] {
-    attest::td_report_data(&r.output_key, &r.tls_cert, &r.wrap_key, &nonce_digest(&r.nonces))
+    attest::td_report_data(
+        &r.output_key,
+        &r.tls_cert,
+        &r.wrap_key,
+        &nonce_digest(&r.nonces),
+        &r.roots,
+    )
 }
 
 /// One custodian's release of one epoch.

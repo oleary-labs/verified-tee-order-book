@@ -174,6 +174,7 @@ impl Gateway {
         };
         let policy = Policy {
             chain: d.chain(),
+            roots: d.trust_roots(kms.as_ref()),
             attestation: d.load_policy()?,
             registration: Some(session::RegistrationCheck(Arc::new(check))),
         };

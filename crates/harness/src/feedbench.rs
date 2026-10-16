@@ -528,10 +528,11 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
             rtmr: [[0; 48]; 4],
         },
     };
-    let identity = Identity::attested(&attestor, keys(0, TEST_BLINDING_KEY).output, Vec::new())?;
+    let identity = Identity::attested(&attestor, keys(0, TEST_BLINDING_KEY).output, [0; 32], Vec::new())?;
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, view.clone())?;
     let policy = Policy {
         chain: TEST_CHAIN,
+        roots: [0; 32],
         attestation: attest::Policy {
             measurements: vec![attestor.measurement],
             tcb_statuses: vec![],

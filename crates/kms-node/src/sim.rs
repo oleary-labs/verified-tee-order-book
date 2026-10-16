@@ -135,6 +135,9 @@ pub enum TdTicketKind {
     Unlisted,
     /// A listed operator's ticket for another output key.
     OtherKey,
+    /// A valid ticket, but the TD booted with other trust roots (a host
+    /// pointed it at another committee).
+    OtherRoots,
 }
 
 /// What a TD release round got.
@@ -203,6 +206,14 @@ pub struct Report {
     pub log: Vec<String>,
 }
 
+/// The trust roots the simulated TDs boot with.
+fn td_roots(seed: u64) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sim td roots");
+    h.update(seed.to_le_bytes());
+    h.finalize().into()
+}
+
 fn td_operator(seed: u64) -> EcdsaKey {
     let mut h = Sha256::new();
     h.update(b"sim td operator");
@@ -227,7 +238,7 @@ fn td_release_round(
     let wrap = crypto::wrap::WrapKey::from_seed(&rng.bytes32());
     let nonces: Vec<(NodeId, [u8; 32])> = nodes.iter_mut().map(|(id, n)| (*id, n.release_nonce(now))).collect();
     let ticket = match x.ticket {
-        TdTicketKind::Listed => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &output),
+        TdTicketKind::Listed | TdTicketKind::OtherRoots => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &output),
         TdTicketKind::Unlisted => TdTicket::issue(&EcdsaKey::from_bytes(&[0x42; 32]).expect("valid"), 0, ctx, &output),
         TdTicketKind::OtherKey => TdTicket::issue(&td_operator(cfg.seed), 0, ctx, &[0x99; 32]),
     };
@@ -240,6 +251,10 @@ fn td_release_round(
         wrap_key: wrap.public(),
         nonces,
         ticket,
+        roots: match x.ticket {
+            TdTicketKind::OtherRoots => [0x77; 32],
+            _ => td_roots(cfg.seed),
+        },
     };
     req.evidence = attest::Quoter::evidence(&quoter(cfg.seed, APPROVED), report_data(&req)).expect("mock quote");
     let mut tdrng = crypto::rng::TestRng::new(&rng.bytes32());
@@ -417,6 +432,7 @@ pub fn run(cfg: &Config) -> Report {
             quoter: Some(Box::new(quoter(cfg.seed, measurement))),
             policy: policy(cfg.seed),
             td_policy: policy(cfg.seed),
+            td_roots: td_roots(cfg.seed),
             registry: Box::new(attest::NoRegistry),
             ctx,
             genesis: genesis.clone(),

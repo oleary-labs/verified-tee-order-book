@@ -203,6 +203,7 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
         quoter: None,
         policy: d.local_policy(),
         td_policy: td_policy.clone(),
+        td_roots: d.trust_roots(None),
         registry: crate::config::registry_for(&td_policy),
         ctx: d.custody_ctx(),
         genesis: d.custody_genesis(),

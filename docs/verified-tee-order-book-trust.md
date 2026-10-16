@@ -106,7 +106,7 @@ A verifier accepts a quote when all of these hold:
 1. The quote's signature chains to Intel's root, and nothing on the chain is revoked (Intel CRLs).
 2. The platform's TCB level, the TDX module's version and the quoting enclave's identity map to an accepted status under current collateral.
 3. The firmware is approved (MRTD endorsed by Google, RTMR0 approved), and so is the image (RTMR1–3).
-4. The TD attributes are acceptable: DEBUG off, not migratable, `SEPT_VE_DISABLE` set.
+4. The TD attributes are acceptable: DEBUG off (the whole low byte, bits 0–7, which Intel reserves for debug features), not migratable, `SEPT_VE_DISABLE` set.
 5. REPORTDATA equals the binding the verifier expects (below).
 
 Items 1 and 2 are Intel's; 3 to 5 are ours. Our verifier is [dcap-qvl](https://docs.rs/crate/dcap-qvl/latest) plus `attest::verify` (`crates/attest/src/lib.rs`).
@@ -150,7 +150,7 @@ What remains:
 
 | Gap | Effect | Fix |
 | --- | --- | --- |
-| Untrusted inputs from the host | The TD reads its role, peers and the KMS key from GCE metadata, and mounts a data disk (ext4, made at first boot) for snapshots and its collateral cache. A malicious host can point it at the wrong KMS or peers, which only stops it working, or craft a filesystem, which exercises the kernel's ext4 parser | Pin the KMS identity in the image or policy; drop the filesystem for raw, authenticated snapshot storage |
+| Untrusted inputs from the host | The TD reads its role, peers and the KMS key from GCE metadata, and mounts a data disk (ext4, made at first boot) for snapshots and its collateral cache. The peers file also sets the committee's size, so a host could point a TD that has the real keys at a committee it controls and replay clients' ciphertexts through a forged log, probing hidden limit prices from the fills. **Closed (Oct 16):** the TD's quote binds a digest of its trust roots (chain, genesis committee and producers, genesis state, key source), and the KMS, custodians and clients each refuse roots other than their own (`Devnet::trust_roots`, `attest::td_report_data`). What remains is availability, and a crafted filesystem, which exercises the kernel's ext4 parser | Drop the filesystem for raw, authenticated snapshot storage |
 | Guest kernel hardening is Ubuntu's defaults | Exposure to attacks through untrusted host inputs (MMIO, port I/O, virtio, ACPI) and to Heckler-style injected interrupts [S3] | Track Intel's guest-hardening guidance [I3]; keep the kernel current; minimal drivers |
 
 Several projects ship the same pattern: dstack, Confidential Containers' podvm images, and Google's Confidential Space (a hardened image with dm-verity and SSH disabled in production) [G8][G9]. Unlike dstack on GCP, which checks the vTPM's PCRs, we check the TDX registers, since the vTPM is likely provided by the host.
@@ -310,7 +310,7 @@ Today the operators are still trusted for privacy, but no longer through the TDs
 
 - SSH to every VM except the TDs, as a passwordless-sudo user through IAP, including the KMS, and read the KMS's secrets from its disk;
 - approve an image (`approve.yml`) and restart the KMS with the new policy, which would release keys to any image they built;
-- rewrite a TD's metadata or stop it (availability only).
+- rewrite a TD's metadata or stop it (availability only: a TD configured with other trust roots gets no keys and no clients).
 
 They can't log into a TD, read its memory, or change what it runs without the change showing in its measurements. A malicious image would have to be approved, and an auditor rebuilding the image from the commit would get different measurements from the ones recorded in `approved.json`.
 

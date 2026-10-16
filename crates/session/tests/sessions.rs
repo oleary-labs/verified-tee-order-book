@@ -30,9 +30,13 @@ fn quoter(seed: u8, measurement: Measurement) -> MockQuoter {
     }
 }
 
+/// The trust roots the test TD boots with, and its clients trust.
+const ROOTS: [u8; 32] = [0x60; 32];
+
 fn policy_for(q: &MockQuoter, measurements: Vec<Measurement>) -> Policy {
     Policy {
         chain: TEST_CHAIN,
+        roots: ROOTS,
         attestation: attest::Policy {
             measurements,
             tcb_statuses: vec![],
@@ -106,7 +110,13 @@ fn setup() -> Setup {
 }
 
 fn start(s: &Setup) -> (Server, Policy) {
-    let identity = Identity::attested(&s.attestor, keys(0, TEST_BLINDING_KEY).output, b"registered".to_vec()).unwrap();
+    let identity = Identity::attested(
+        &s.attestor,
+        keys(0, TEST_BLINDING_KEY).output,
+        ROOTS,
+        b"registered".to_vec(),
+    )
+    .unwrap();
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, s.view.clone()).unwrap();
     (server, policy_for(&s.attestor, vec![MEASUREMENT]))
 }
@@ -252,8 +262,8 @@ fn clients_refuse_unattested_servers() {
     ));
     // A server presenting genuine evidence for some other TD's certificate
     // (a man in the middle replaying it).
-    let genuine = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), vec![]).unwrap();
-    let mut forged = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), vec![]).unwrap();
+    let genuine = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), ROOTS, vec![]).unwrap();
+    let mut forged = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), ROOTS, vec![]).unwrap();
     forged.hello = genuine.hello.clone();
     let mitm = Server::start("127.0.0.1:0", TEST_CHAIN, forged, s.view.clone()).unwrap();
     assert!(matches!(
@@ -340,12 +350,13 @@ fn a_server_without_the_output_key_is_refused() {
     })));
     let registered = Keypair::from_seed([0x51; 32]).public();
     let tls = session::TlsKey::generate();
-    let rd = attest::td_report_data(&registered, &tls.cert, &[0; 32], &[0; 32]);
+    let rd = attest::td_report_data(&registered, &tls.cert, &[0; 32], &[0; 32], &ROOTS);
     let hello = session::proto::Hello {
         evidence: attest::Quoter::evidence(&s.attestor, rd).unwrap(),
         output_key: registered,
         wrap_key: [0; 32],
         nonce: [0; 32],
+        roots: ROOTS,
         registration: b"registered".to_vec(),
         possession: [0; 64],
     };
@@ -355,5 +366,29 @@ fn a_server_without_the_output_key_is_refused() {
     assert!(matches!(
         Client::connect(server.addr, &policy, 1, &adapter::account_keypair(1)).err(),
         Some(ClientError::Possession)
+    ));
+}
+
+/// A host configures a TD (peers, committee, key source), so it could point
+/// a genuine TD at a committee it controls and replay clients' orders
+/// through a forged log. The quote binds the roots the TD booted with, and
+/// a client refuses roots that aren't its own; a host that also lies in the
+/// hello breaks the quote's binding.
+#[test]
+fn a_td_booted_with_other_trust_roots_is_refused() {
+    let s = setup();
+    let (_, policy) = start(&s);
+    let other = Identity::attested(&s.attestor, Keypair::from_seed([8; 32]), [0x61; 32], vec![]).unwrap();
+    let server = Server::start("127.0.0.1:0", TEST_CHAIN, other, s.view.clone()).unwrap();
+    assert!(matches!(
+        Client::connect(server.addr, &policy, 1, &adapter::account_keypair(1)).err(),
+        Some(ClientError::Roots)
+    ));
+    let mut lying = Identity::attested(&s.attestor, Keypair::from_seed([8; 32]), [0x61; 32], vec![]).unwrap();
+    lying.hello.roots = ROOTS;
+    let server = Server::start("127.0.0.1:0", TEST_CHAIN, lying, s.view.clone()).unwrap();
+    assert!(matches!(
+        Client::connect(server.addr, &policy, 1, &adapter::account_keypair(1)).err(),
+        Some(ClientError::Attestation(attest::Refused::ReportData))
     ));
 }

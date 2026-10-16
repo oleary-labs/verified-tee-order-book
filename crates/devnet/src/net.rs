@@ -167,6 +167,8 @@ pub struct KeyRequest {
     pub tls_cert: Vec<u8>,
     pub wrap_key: [u8; 32],
     pub nonce: [u8; 32],
+    /// The trust roots the TD booted with (`Devnet::trust_roots`).
+    pub roots: [u8; 32],
 }
 
 /// Keys wrapped to the TD's one-time key, and its registration.

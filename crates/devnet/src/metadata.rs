@@ -3,9 +3,13 @@
 //! image can depend on one deployment.
 //!
 //! Metadata is set by whoever controls the GCP project, so it is untrusted
-//! input. It can only point the TD at the wrong peers or the wrong KMS, and
-//! a wrong KMS can't release the real keys: what the host can do with it is
-//! stop the TD from working, which it can do anyway. Attributes:
+//! input. The hosts file also sets the committee's size, and with it which
+//! notaries the TD trusts: a host could point a keyed TD at a committee it
+//! controls and replay clients' orders through a forged log. So the TD's
+//! quote binds a digest of everything it trusts (`Devnet::trust_roots`),
+//! and the KMS, custodians and clients refuse roots other than their own.
+//! What's left to the host is stopping the TD from working, which it can do
+//! anyway. Attributes:
 //!
 //! - `vtob-role`: `td-0`, `td-1`, ...
 //! - `vtob-hosts`: the hosts file (JSON).
