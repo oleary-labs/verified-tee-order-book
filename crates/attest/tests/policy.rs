@@ -579,3 +579,46 @@ fn live_registry() {
     let a = verify(&evidence(), &gcp(vec![]), &RD, now(), &r).unwrap();
     assert_eq!(a.provider, Some("gcp"));
 }
+
+/// The fixture quote's MR_OWNER is the digest Google wrote for the instance
+/// that produced it: td-0 as created on Oct 4, 2026 (from the project's
+/// audit log), in our project. So the payload format is Google's, on a real
+/// quote, and a project list accepts it.
+#[test]
+fn fixture_mr_owner_is_our_instance() {
+    let ours = attest::GceInstance {
+        project_number: 907_622_910_728,
+        zone: "us-central1-a".into(),
+        instance_id: 1_209_155_514_440_360_608,
+    };
+    let Evidence::Tdx {
+        quote,
+        collateral,
+        endorsement,
+        event_log,
+        ..
+    } = evidence()
+    else {
+        unreachable!()
+    };
+    let with = |i: attest::GceInstance| Evidence::Tdx {
+        quote: quote.clone(),
+        collateral: collateral.clone(),
+        endorsement: endorsement.clone(),
+        event_log: event_log.clone(),
+        gce_instance: Some(i),
+    };
+    let a = verify(&with(ours.clone()), &gcp(vec![907_622_910_728]), &RD, now(), &listed()).unwrap();
+    assert_eq!(Some(a.mr_owner), ours.digest());
+    // Another project's list refuses it; so does another instance's claim.
+    assert!(matches!(
+        verify(&with(ours.clone()), &gcp(vec![1]), &RD, now(), &listed()),
+        Err(Refused::Instance(_))
+    ));
+    let mut other = ours;
+    other.instance_id += 1;
+    assert!(matches!(
+        verify(&with(other), &gcp(vec![907_622_910_728]), &RD, now(), &listed()),
+        Err(Refused::Instance(_))
+    ));
+}

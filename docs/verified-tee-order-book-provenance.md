@@ -153,7 +153,8 @@ Provenance is checked at key release, at registration and at session setup, neve
 - [x] A policy with no providers (or with a mock attestor) fails `check_production`, which the KMS enforces on GCP.
 - [x] A client refuses a TD whose `output_key` isn't registered.
 - [x] A client refuses a valid registration paired with a wrong possession signature over the TLS exporter (a server naming a registered key it doesn't hold).
-- [ ] On GCP: a live TD passes end to end against the real registry, and `MR_OWNER` matches the metadata server's identity.
+- [x] `MR_OWNER` matches Google's format on a real quote: the fixture's `MR_OWNER` is the digest of the instance that produced it (td-0 as created on Oct 4, instance `1209155514440360608`, from the project's audit log), project `907622910728`, us-central1-a (`attest` test `fixture_mr_owner_is_our_instance`).
+- [ ] On GCP: a live TD passes end to end against the real registry, with the instance identity read from its metadata server.
 
 ## Rollout
 
