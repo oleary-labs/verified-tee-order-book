@@ -1,7 +1,7 @@
 # The GCP deployment: one project, one region, zones a/b/c/f.
 gcp_project: oleary-labs-vtob
 # For host provenance: TDs' MR_OWNER must name an instance in this project.
-gcp_project_number: "{{ lookup('pipe', 'gcloud projects describe ' ~ gcp_project ~ ' --format=value(projectNumber)') }}"
+gcp_project_number: 907622910728   # gcloud projects describe oleary-labs-vtob
 gcp_region: us-central1
 network: vtob-net
 subnet: vtob-us-central1

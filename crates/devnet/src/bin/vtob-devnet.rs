@@ -280,7 +280,15 @@ fn approve(
             .unwrap_or("?")
             .trim_start_matches("evidence-")
             .to_string();
-        let e: attest::Evidence = borsh::from_slice(&std::fs::read(f)?)?;
+        // Evidence left by a TD that ran an older build may not decode:
+        // that TD isn't running this image, so skip it rather than abort.
+        let e: attest::Evidence = match borsh::from_slice(&std::fs::read(f)?) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("{who}: skipped: {} doesn't decode ({e}); stale evidence?", f.display());
+                continue;
+            }
+        };
         match devnet::approve::check(&e, &policy, &facts, now) {
             Ok(a) => {
                 for line in &a.report {

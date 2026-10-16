@@ -1,6 +1,6 @@
 # Verified TEE Order Book — Host Provenance (Closing the Forged-Quote Gap)
 
-Proposal, Oct 16, 2026. **Status: built** (Oct 16), except the live check on GCP (rollout step 4), which needs a deploy.
+Proposal, Oct 16, 2026. **Status: built and verified live on GCP** (Oct 16).
 
 ## Summary
 
@@ -154,14 +154,14 @@ Provenance is checked at key release, at registration and at session setup, neve
 - [x] A client refuses a TD whose `output_key` isn't registered.
 - [x] A client refuses a valid registration paired with a wrong possession signature over the TLS exporter (a server naming a registered key it doesn't hold).
 - [x] `MR_OWNER` matches Google's format on a real quote: the fixture's `MR_OWNER` is the digest of the instance that produced it (td-0 as created on Oct 4, instance `1209155514440360608`, from the project's audit log), project `907622910728`, us-central1-a (`attest` test `fixture_mr_owner_is_our_instance`).
-- [ ] On GCP: a live TD passes end to end against the real registry, with the instance identity read from its metadata server.
+- [x] On GCP: a live TD passes end to end against the real registry, with the instance identity read from its metadata server (Oct 16: the KMS released keys to td-0 under the provider policy for project 907622910728, and the gateway's session to td-0 passed the possession and registration checks).
 
 ## Rollout
 
 1. **Done.** `attest`: PPID, `GceInstance` evidence, providers in policy, the `HostRegistry` trait and the HTTPS client.
 2. **Done.** KMS and custodians: pass the registry into release and peer checks; `providers` in the deploy's policy template (`group_vars` gives the project number). Later: the registry contract's TD policy.
 3. **Done.** `session`: registration and possession proof in `Hello`; client checks.
-4. **Pending.** Deploy to the testnet; confirm live TDs pass (their `MR_OWNER` matching the metadata server's identity) and the fixture-based negatives fail. Needs `gcloud` re-authentication and the testnet VMs started.
+4. **Done** (Oct 16). Image `vtob-td-c653bd8d5560` deployed to td-0. The KMS, with policy providers `[gcp, host_registry, project 907622910728]`, looked td-0's PPID up in Google's live registry, matched `MR_OWNER` to the metadata server's identity, and released keys (`released keys to td-0 (output key da396e52…, TDX)`). The gateway then opened an attested session to td-0, verifying the TLS-exporter possession signature and the KMS registration of its output key. The negatives are covered by the `attest` tests against the fixture quote. The TD platform reported TCB `UpToDate` at evaluation 22.
 5. **Done.** Update the [trust doc](verified-tee-order-book-trust.md): the Attack classes fix, the compromise matrix, "Cloud binding" in Status and roadmap, and the open question about FMSPC/PPID pinning versus Google Cloud Attestation (resolved: Google's host registry, verified by us).
 
 ## Open questions
