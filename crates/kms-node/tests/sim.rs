@@ -659,3 +659,41 @@ fn a_complaint_against_an_excluded_member_is_ignored() {
     let holders = check_safety(&cfg, &r);
     assert!(!holders[&1].contains(&3));
 }
+
+/// Found in the devnet under load: a participant whose own DKG computation
+/// lags sees peers' finished link first. It must not declare the epoch
+/// ready without its share (and then drop the share when it computes it).
+#[test]
+fn a_slow_participant_keeps_its_share() {
+    let mut cfg = config(4, 61, 2);
+    // Node 0 dealt its shares, then stalls through the end of the
+    // complaint round, until well after peers' link has landed.
+    let start = E - cfg.params.dkg_lead;
+    let r = cfg.params.round_ms;
+    cfg.stalls = vec![kms_node::sim::Stall {
+        node: 0,
+        from: start + 2 * r + 100,
+        until: start + 3 * r + 3_000,
+    }];
+    let r = sim::run(&cfg);
+    let holders = check_safety(&cfg, &r);
+    assert!(holders[&1].contains(&0));
+    check_ready(&cfg, &r, 1..=2, &[]);
+}
+
+/// Found by the soak: a node stalled through round 1 that sent its package
+/// at the deadline split its peers into two attempts that excluded each
+/// other. Now it sits the attempt out, missing for everyone alike.
+#[test]
+fn a_node_stalled_through_round_one_sits_it_out() {
+    let mut cfg = config(10, 71, 2);
+    let start = E - cfg.params.dkg_lead;
+    cfg.stalls = vec![kms_node::sim::Stall {
+        node: 4,
+        from: start - 100,
+        until: start + cfg.params.round_ms - 40,
+    }];
+    let r = sim::run(&cfg);
+    check_safety(&cfg, &r);
+    check_ready(&cfg, &r, 1..=2, &[(4, 1)]);
+}

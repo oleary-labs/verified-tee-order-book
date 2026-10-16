@@ -49,6 +49,17 @@ Oct 14, 2026. Recorded with the commit that adds this file. Design: [docs/resear
 
 The first 1,000-seed run, before fix 2, failed two seeds of 1,000. The run above uses windows sized by the rule.
 
+**Oct 16, after adding stalled processes** (a node whose timers stop while it still receives messages, as a starved process would; `Stall` in the simulation, now in the soak's scenarios):
+
+3. **A slow holder could lose its share (protocol bug, fixed).**
+   - **Found** in the devnet under the full test suite's load, then reproduced in simulation: a custodian whose own DKG computation lagged received peers' finished link first. It declared the epoch ready without its share, then dropped the share when it computed it.
+   - **Impact.** Under load, holders silently fall below t.
+   - **Fix.** A participant counted among the announcement's holders waits for its own result before declaring the epoch ready, but no later than the epoch's start. Regression test: `a_slow_participant_keeps_its_share`.
+4. **A benign slow node could split an attempt (mitigated).**
+   - **What happened.** A node stalled through round 1 sent its package at the deadline. Some peers received it in time and carried on; the rest reran without it. Each group then excluded the other, failing epoch 1 of seed 82 with only one member unavailable. It's step 1's "late round-1 package" finding, triggered by an honest slow process rather than an attacker.
+   - **Mitigation.** A node that would send its round-1 package more than half a round late sits the attempt out, so it's missing for everyone alike. Regression test: `a_node_stalled_through_round_one_sits_it_out`.
+   - **Still to do.** A deliberately late sender is still possible until round-1 packages go through an ordered log (build step 4).
+
 The harness itself had three bugs, fixed along the way:
 
 - release outcomes were paired with requests by position rather than by time;

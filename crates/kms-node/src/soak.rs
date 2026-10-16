@@ -22,7 +22,7 @@ use crate::node::{Params, epoch_of, epoch_start};
 use rand_core::RngCore;
 
 use crate::rng::SeededRng;
-use crate::sim::{Behaviour, Config, Crash, Emergency, Report, Restart, TdRelease, TdTicketKind};
+use crate::sim::{Behaviour, Config, Crash, Emergency, Report, Restart, Stall, TdRelease, TdTicketKind};
 
 /// What a run demanded and got.
 #[derive(Clone, Debug, Default)]
@@ -104,6 +104,21 @@ pub fn scenario(seed: u64) -> Config {
         cfg.crashes.push(Crash { node, at, restart, how });
     }
 
+    // Starved processes: an honest node's timers stop for a while (it still
+    // receives messages).
+    for _ in 0..below(&mut rng, 3) {
+        let node = below(&mut rng, u64::from(n)) as NodeId;
+        if faulty.contains(&node) {
+            continue;
+        }
+        let from = (len / 2 + below(&mut rng, end - len)) / 20 * 20;
+        cfg.stalls.push(Stall {
+            node,
+            from,
+            until: from + 100 + below(&mut rng, 4_000),
+        });
+    }
+
     // Sometimes an emergency epoch, with a lead of at least the DKG window.
     if below(&mut rng, 5) == 0 {
         let at = (len + below(&mut rng, end - 3 * len)) / 20 * 20;
@@ -164,6 +179,13 @@ pub fn evaluate(cfg: &Config, r: &Report) -> Result<Stats, String> {
                 from <= ready_by && to > snap
             })
             .map(|c| c.node)
+            // A stall during the window can cost a member its place.
+            .chain(
+                cfg.stalls
+                    .iter()
+                    .filter(|x| cfg.honest(x.node) && x.from <= ready_by && x.until > snap)
+                    .map(|x| x.node),
+            )
             .collect::<BTreeSet<_>>()
             .len() as u32;
         let generation = r.anchors.iter().filter(|a| a.epoch <= e).count() as u64;
@@ -201,6 +223,10 @@ pub fn evaluate(cfg: &Config, r: &Report) -> Result<Stats, String> {
                         .crashes
                         .iter()
                         .any(|c| c.node == **h && c.at <= x.at && down(cfg, c).1 > snap)
+                    && !cfg
+                        .stalls
+                        .iter()
+                        .any(|s| s.node == **h && s.from <= x.at && x.at < s.until)
             })
             .count();
         // Only when the TD learns this epoch's announcement in time.

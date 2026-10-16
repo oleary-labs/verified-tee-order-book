@@ -106,6 +106,16 @@ pub struct Config {
     pub emergencies: Vec<Emergency>,
     /// A TD asking the live custodians for keys, at these times.
     pub td_releases: Vec<TdRelease>,
+    /// Nodes whose timers don't run for a while (a starved process): they
+    /// still receive messages and chain updates.
+    pub stalls: Vec<Stall>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stall {
+    pub node: NodeId,
+    pub from: u64,
+    pub until: u64,
 }
 
 /// A simulated TD's release round: it collects a nonce from every live
@@ -153,6 +163,7 @@ impl Config {
             crashes: Vec::new(),
             emergencies: Vec::new(),
             td_releases: Vec::new(),
+            stalls: Vec::new(),
         }
     }
 
@@ -406,6 +417,7 @@ pub fn run(cfg: &Config) -> Report {
             quoter: Some(Box::new(quoter(cfg.seed, measurement))),
             policy: policy(cfg.seed),
             td_policy: policy(cfg.seed),
+            registry: Box::new(attest::NoRegistry),
             ctx,
             genesis: genesis.clone(),
             seed,
@@ -563,8 +575,16 @@ pub fn run(cfg: &Config) -> Report {
                 );
             }
         }
-        // Timers.
-        let ids: Vec<NodeId> = nodes.keys().copied().collect();
+        // Timers (not for a stalled node).
+        let ids: Vec<NodeId> = nodes
+            .keys()
+            .copied()
+            .filter(|id| {
+                !cfg.stalls
+                    .iter()
+                    .any(|x| x.node == *id && x.from <= now && now < x.until)
+            })
+            .collect();
         for id in ids {
             let acts = nodes.get_mut(&id).expect("node").tick(now);
             route(

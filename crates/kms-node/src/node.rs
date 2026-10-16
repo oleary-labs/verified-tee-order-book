@@ -285,6 +285,8 @@ pub struct Setup {
     pub policy: attest::Policy,
     /// What a TD's attestation must satisfy to receive shares.
     pub td_policy: attest::Policy,
+    /// Host provenance lookups, for policies with providers.
+    pub registry: Box<dyn attest::HostRegistry>,
     pub ctx: Context,
     /// The announcement the node's chain starts from (genesis).
     pub genesis: Announcement,
@@ -308,6 +310,7 @@ pub struct Node {
     quoter: Option<Box<dyn attest::Quoter>>,
     policy: attest::Policy,
     td_policy: attest::Policy,
+    registry: Box<dyn attest::HostRegistry>,
     /// Release nonces issued: nonce => when.
     nonces: BTreeMap<[u8; 32], u64>,
     rekey_sent: Option<u64>,
@@ -349,6 +352,7 @@ impl Node {
             quoter: s.quoter,
             policy: s.policy,
             td_policy: s.td_policy,
+            registry: s.registry,
             nonces: BTreeMap::new(),
             rekey_sent: None,
             credential: None,
@@ -418,8 +422,14 @@ impl Node {
         if !req.ticket.valid(&self.ctx, &self.chain.td_operators, &req.output_key) {
             return Err("no valid ticket from a listed TD operator".into());
         }
-        let a = attest::verify(&req.evidence, &self.td_policy, &report_data(req), unix_secs)
-            .map_err(|e| format!("attestation: {e:?}"))?;
+        let a = attest::verify(
+            &req.evidence,
+            &self.td_policy,
+            &report_data(req),
+            unix_secs,
+            &*self.registry,
+        )
+        .map_err(|e| format!("attestation: {e:?}"))?;
         let current = self.epoch_of(now);
         let mut out = Vec::new();
         for &e in &req.epochs {
@@ -529,7 +539,7 @@ impl Node {
             return *v;
         }
         let rd = rekey::report_data(&self.ctx, m.id, &m.identity);
-        let ok = match attest::verify(evidence, &self.policy, &rd, at_ms / 1000) {
+        let ok = match attest::verify(evidence, &self.policy, &rd, at_ms / 1000, &*self.registry) {
             Ok(_) => true,
             Err(e) => {
                 self.log(format!("member {}: key not attested: {e:?}", m.id));
@@ -760,7 +770,20 @@ impl Node {
             ));
             return;
         }
-        if participant {
+        // A node that would send its round-1 package late (a stalled or
+        // starved process) sits this attempt out. Sent near the deadline, it
+        // would reach some peers in time and others not, splitting them into
+        // two attempts that exclude each other (found by the soak). Silent,
+        // it is missing for everyone alike. The ordered round-1 log removes
+        // this for good, including a deliberately late sender.
+        let start = self.attempt_start(target, self.runs[&target].attempt);
+        let late = self.now > start + self.params.round_ms / 2;
+        if participant && late {
+            self.log(format!(
+                "epoch {target}: too late for this attempt's round 1; sitting it out"
+            ));
+        }
+        if participant && !late {
             match dkg::part1(identifier(self.me), n, t, &mut self.rng) {
                 Ok((secret, package)) => {
                     let attempt = self.runs[&target].attempt;
@@ -1090,6 +1113,14 @@ impl Node {
             if ready.is_none() {
                 ready = self.assemble(target, generation);
             }
+            // Peers' link can arrive before this node has finished its own
+            // share (a slow or starved process). If the announcement counts
+            // it as a holder and its DKG is still running, wait for its
+            // share rather than mark the epoch ready without it (found in
+            // the devnet under load); but no later than the epoch's start.
+            if ready.is_some_and(|h| self.still_computing(target, h)) {
+                continue;
+            }
             if let Some(hash) = ready {
                 let run = self.runs.get_mut(&target).expect("run");
                 let mine = run.result.take().filter(|(_, _, h)| *h == hash);
@@ -1116,6 +1147,20 @@ impl Node {
                 self.outcomes.insert(target, outcome);
             }
         }
+    }
+
+    /// Whether this node is a holder of the announcement `hash` for
+    /// `target` whose own DKG result isn't in yet.
+    fn still_computing(&self, target: Epoch, hash: [u8; 32]) -> bool {
+        let Some(run) = self.runs.get(&target) else {
+            return false;
+        };
+        let busy = !run.observer && run.result.is_none() && !matches!(run.phase, Phase::Done | Phase::Failed);
+        busy && self.now < self.epoch_start(target)
+            && self
+                .announcements
+                .best(target)
+                .is_some_and(|a| a.hash() == hash && a.holders.contains(&self.me))
     }
 
     /// Tries to complete the link to this node's own announcement for
