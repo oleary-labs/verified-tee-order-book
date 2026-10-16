@@ -29,6 +29,9 @@ use types::PublicKey;
 
 pub mod endorsement;
 pub mod eventlog;
+pub mod provenance;
+
+pub use provenance::{GceInstance, GcpRegistry, HostRegistry, MockRegistry, NoRegistry, Provider, RegistryEntry};
 
 /// MRTD and RTMR0–3.
 #[derive(BorshSerialize, BorshDeserialize, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -52,6 +55,9 @@ pub enum Evidence {
         endorsement: Vec<u8>,
         /// The CC event log (CCEL), if the guest exposes it.
         event_log: Vec<u8>,
+        /// The GCE instance the TD says it is (from the metadata server),
+        /// checked against the quote's `MR_OWNER` ([`provenance`]).
+        gce_instance: Option<GceInstance>,
     },
     /// A local stand-in, signed by a mock attestor.
     Mock { body: Box<MockBody>, sig: types::Signature },
@@ -126,6 +132,11 @@ pub struct Policy {
     /// Accept mock evidence signed by this key. Local devnets only.
     #[serde(default, with = "opt_hex32")]
     pub mock_attestor: Option<PublicKey>,
+    /// Platforms we accept TDX quotes from, each with its own provenance
+    /// check ([`provenance`]). Empty: no provenance check, which only a
+    /// mock devnet may use ([`Policy::check_production`]).
+    #[serde(default)]
+    pub providers: Vec<Provider>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -143,6 +154,19 @@ impl Policy {
     pub fn load(path: &std::path::Path) -> io::Result<Policy> {
         serde_json::from_slice(&std::fs::read(path)?).map_err(io::Error::other)
     }
+
+    /// Whether this policy may guard a real deployment: no mock attestor,
+    /// and at least one provider with a provenance check (without one, a
+    /// quote forged with any Xeon's extracted key would pass).
+    pub fn check_production(&self) -> Result<(), String> {
+        if self.mock_attestor.is_some() {
+            return Err("a mock attestor is allowed".into());
+        }
+        if self.providers.is_empty() {
+            return Err("no providers: quotes from any Intel platform would pass".into());
+        }
+        Ok(())
+    }
 }
 
 /// What a successful verification establishes.
@@ -155,6 +179,13 @@ pub struct Attested {
     pub tcb_evaluation: u32,
     /// The platform family (from the PCK certificate), hex.
     pub fmspc: String,
+    /// The platform itself (from the PCK certificate), hex: what a
+    /// provider's host registry is keyed by.
+    pub ppid: String,
+    /// The quote's MR_OWNER (on GCP, the launching instance's digest).
+    pub mr_owner: [u8; 48],
+    /// The provider whose provenance check accepted it, if one ran.
+    pub provider: Option<&'static str>,
     /// Google's SVN for the firmware, if it was accepted by endorsement.
     pub firmware_svn: Option<u32>,
     pub mock: bool,
@@ -189,6 +220,15 @@ pub enum Refused {
     /// No exact measurement set matches (policies without firmware/images).
     Measurement,
     ReportData,
+    /// No accepted provider matched.
+    Provider(String),
+    /// The platform isn't in the provider's host registry: not its host.
+    HostNotRegistered,
+    /// The host registry couldn't be asked (refused: fail closed).
+    Registry(String),
+    /// The quote's instance binding (`MR_OWNER`) doesn't match, or names a
+    /// project or zone the policy doesn't accept.
+    Instance(String),
 }
 
 /// Report data binding `parts` under a domain: SHA-512 of the domain, then
@@ -252,8 +292,42 @@ fn check_measurement(
     Ok(svn)
 }
 
-/// Verifies evidence against a policy and the report data it must bind.
-pub fn verify(e: &Evidence, policy: &Policy, report_data: &[u8; 64], now_secs: u64) -> Result<Attested, Refused> {
+/// Verifies evidence against a policy and the report data it must bind,
+/// including host provenance: a TDX quote must come from a host of one of
+/// the policy's providers, looked up in `registry`.
+pub fn verify(
+    e: &Evidence,
+    policy: &Policy,
+    report_data: &[u8; 64],
+    now_secs: u64,
+    registry: &dyn HostRegistry,
+) -> Result<Attested, Refused> {
+    let mut a = verify_offline(e, policy, report_data, now_secs)?;
+    if let Evidence::Tdx { gce_instance, .. } = e
+        && !policy.providers.is_empty()
+    {
+        a.provider = Some(provenance::check(
+            &policy.providers,
+            &a.ppid,
+            &a.mr_owner,
+            gce_instance.as_ref(),
+            registry,
+        )?);
+    }
+    Ok(a)
+}
+
+/// Everything [`verify`] checks except host provenance, which needs a
+/// network lookup. Only for verifiers that can't do I/O or don't need it:
+/// deterministic checks inside pre-validation (a custodian's credential in
+/// a link, which custodians themselves check with provenance), and clients,
+/// which rely on a TD's registration by custodians that checked it.
+pub fn verify_offline(
+    e: &Evidence,
+    policy: &Policy,
+    report_data: &[u8; 64],
+    now_secs: u64,
+) -> Result<Attested, Refused> {
     let (mut attested, rd) = appraise(e, policy, now_secs)?;
     let endorsement = match e {
         Evidence::Tdx { endorsement, .. } => &endorsement[..],
@@ -311,6 +385,9 @@ pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Atteste
                 advisories: vec![],
                 tcb_evaluation: 0,
                 fmspc: String::new(),
+                ppid: String::new(),
+                mr_owner: [0; 48],
+                provider: None,
                 firmware_svn: None,
                 mock: true,
             };
@@ -344,6 +421,9 @@ pub fn appraise(e: &Evidence, policy: &Policy, now_secs: u64) -> Result<(Atteste
                 advisories: c.tcb.advisory_ids.clone(),
                 tcb_evaluation: c.tcb.eval_data_number.min(c.qe.tcb_eval_data_number),
                 fmspc: hex(&c.platform.pck.fmspc),
+                ppid: hex(&c.platform.pck.ppid),
+                mr_owner: td.mr_owner,
+                provider: None,
                 firmware_svn: None,
                 mock: false,
             };
@@ -582,6 +662,7 @@ impl Quoter for TsmQuoter {
             collateral,
             endorsement,
             event_log,
+            gce_instance: GceInstance::from_metadata(),
         })
     }
 

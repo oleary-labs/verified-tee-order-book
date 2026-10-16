@@ -206,19 +206,20 @@ impl Td {
                 }
                 continue;
             };
-            let secret = reconstruct(a, &s)
-                .ok()
-                .and_then(|x| EpochSecret::from_scalar(e as u16, &x))
-                .filter(|x| Some(x.public().pk) == kms_node::release::group_key_uncompressed(a));
+            let secret = reconstruct(a, &s).and_then(|x| {
+                EpochSecret::from_scalar(e as u16, &x)
+                    .filter(|x| Some(x.public().pk) == kms_node::release::group_key_uncompressed(a))
+                    .ok_or_else(|| "the secret doesn't match the announced key".to_string())
+            });
             match secret {
-                Some(x) => {
+                Ok(x) => {
                     self.view.with_replica(|r| {
                         r.prevalidator_mut().epochs.insert(e as u16, x);
                         ((), None)
                     });
                     eprintln!("td-{}: key for epoch {e} from {} custodians", self.j, s.len());
                 }
-                None => eprintln!("td-{}: epoch {e}: shares didn't combine to the announced key", self.j),
+                Err(why) => eprintln!("td-{}: epoch {e}: {why}", self.j),
             }
         }
     }
@@ -737,6 +738,8 @@ fn boot_custody(
             output_key: output.public(),
             wrap_key: wrap.public(),
             nonce: kms_node::release::nonce_digest(&nonces),
+            registration: borsh::to_vec(&TdReg::Custody(registration.clone()))?,
+            possession: [0; 64],
         };
         return Ok(Booted {
             output,
@@ -838,6 +841,8 @@ fn boot(
                     output_key: output.public(),
                     wrap_key: wrap.public(),
                     nonce,
+                    registration: borsh::to_vec(&TdReg::Kms(rel.registration))?,
+                    possession: [0; 64],
                 };
                 return Ok(Booted {
                     output,
@@ -899,6 +904,8 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     let b = boot(d, j, &net, &rx, &mut timings)?;
     let output_key = b.output.public();
     let tls_cert = b.tls.cert.to_vec();
+    // Sessions prove, per connection, that this TD holds its output key.
+    let session_key = b.output.clone();
     let keys = Keys {
         output: b.output,
         blinding: b.blinding,
@@ -927,7 +934,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
     );
     let latest_seen = replica.height();
     let view = Arc::new(NodeView::new(replica, 10_000));
-    let identity = Identity::new(b.tls, b.hello);
+    let identity = Identity::new(b.tls, b.hello, session_key);
     let _server = Server::start(&d.session_listen(j).to_string(), d.chain(), identity, view.clone())?;
     let mut td = Td {
         d: d.clone(),

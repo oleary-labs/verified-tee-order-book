@@ -9,6 +9,12 @@
 //!    report data binds the TD's output key and this TLS certificate, so the
 //!    client checks the evidence against its attestation policy and that it
 //!    names the certificate this connection actually used.
+//!    The hello also carries the registration of the TD's output key by the
+//!    custodians that attested it (and checked its host's provenance), and a
+//!    signature by that output key over this connection's exported keying
+//!    material. A client that requires a registration then trusts a TD only
+//!    as far as the custodians did: a quote forged on some other Xeon can name
+//!    a registered output key, but can't sign with it.
 //! 3. **Account authentication.** The client signs the session's exported
 //!    keying material with the account key, so the proof only works on this
 //!    connection: it can't be replayed or relayed.
@@ -35,6 +41,7 @@ use crate::proto::{Hello, Request, Response, read_msg, write_msg};
 use crate::view::QuerySource;
 
 const EXPORTER_LABEL: &[u8] = b"EXPORTER-vtob-session-auth";
+const POSSESSION_LABEL: &[u8] = b"EXPORTER-vtob-td-possession";
 const SERVER_NAME: &str = "td.vtob.invalid";
 
 fn provider() -> Arc<CryptoProvider> {
@@ -51,12 +58,40 @@ pub fn auth_message(chain: &ChainId, account: AccountId, exporter: &[u8; 32]) ->
     m
 }
 
-/// What a client trusts: the chain, and the attestation policy (approved
-/// measurements, TCB statuses, and for local devnets a mock attestor).
+/// The message a TD's output key signs to prove it serves this connection.
+pub fn possession_message(chain: &ChainId, output_key: &PublicKey, exporter: &[u8; 32]) -> Vec<u8> {
+    let mut m = Domain::Attestation.tag().to_vec();
+    m.extend_from_slice(b"/td-possession");
+    m.extend_from_slice(chain);
+    m.extend_from_slice(output_key);
+    m.extend_from_slice(exporter);
+    m
+}
+
+/// Checks a hello's registration of an output key (the deployment decides
+/// the encoding: a KMS's or custodians' registration).
+#[derive(Clone)]
+pub struct RegistrationCheck(pub Arc<CheckFn>);
+
+/// `(registration, output_key) -> registered`.
+pub type CheckFn = dyn Fn(&[u8], &PublicKey) -> bool + Send + Sync;
+
+impl std::fmt::Debug for RegistrationCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RegistrationCheck")
+    }
+}
+
+/// What a client trusts: the chain, the attestation policy (approved
+/// measurements, TCB statuses, and for local devnets a mock attestor), and
+/// whose registrations of TD output keys count.
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub chain: ChainId,
     pub attestation: attest::Policy,
+    /// Required in production: without it, a client checks the quote but
+    /// not its host's provenance, and a forged quote passes.
+    pub registration: Option<RegistrationCheck>,
 }
 
 /// A TLS key and self-signed certificate, generated inside the TD at boot.
@@ -77,27 +112,32 @@ impl TlsKey {
     }
 }
 
-/// The TD's TLS identity: its key, and the hello with its boot evidence.
+/// The TD's TLS identity: its key, the hello with its boot evidence and
+/// registration, and the output key that proves possession per connection.
 pub struct Identity {
     pub cert: CertificateDer<'static>,
     key: PrivatePkcs8KeyDer<'static>,
     pub hello: Hello,
+    output: Keypair,
 }
 
 impl Identity {
-    pub fn new(tls: TlsKey, hello: Hello) -> Self {
+    pub fn new(tls: TlsKey, hello: Hello, output: Keypair) -> Self {
         Identity {
             cert: tls.cert,
             key: tls.key,
             hello,
+            output,
         }
     }
 
-    /// A fresh TLS key, with evidence from `quoter` binding it and
-    /// `output_key`; for tests and tools (a TD reuses its boot evidence).
-    pub fn attested(quoter: &dyn attest::Quoter, output_key: PublicKey) -> io::Result<Self> {
+    /// A fresh TLS key, with evidence from `quoter` binding it and the
+    /// output key, and `registration`; for tests and tools (a TD reuses its
+    /// boot evidence).
+    pub fn attested(quoter: &dyn attest::Quoter, output: Keypair, registration: Vec<u8>) -> io::Result<Self> {
         let tls = TlsKey::generate();
         let (wrap_key, nonce) = ([0u8; 32], [0u8; 32]);
+        let output_key = output.public();
         let rd = attest::td_report_data(&output_key, &tls.cert, &wrap_key, &nonce);
         let evidence = quoter.evidence(rd)?;
         Ok(Identity::new(
@@ -107,7 +147,10 @@ impl Identity {
                 output_key,
                 wrap_key,
                 nonce,
+                registration,
+                possession: [0; 64],
             },
+            output,
         ))
     }
 }
@@ -136,15 +179,16 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let hello = Arc::new(identity.hello);
+        let output = Arc::new(identity.output);
         let handle = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop2.load(Ordering::Relaxed) {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let (config, source, hello) = (config.clone(), source.clone(), hello.clone());
+                let (config, source, hello, output) = (config.clone(), source.clone(), hello.clone(), output.clone());
                 std::thread::spawn(move || {
-                    let _ = serve(stream, config, chain, &hello, &*source);
+                    let _ = serve(stream, config, chain, &hello, &output, &*source);
                 });
             }
         });
@@ -172,12 +216,24 @@ fn serve(
     config: Arc<ServerConfig>,
     chain: ChainId,
     hello: &Hello,
+    output: &Keypair,
     source: &dyn QuerySource,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
     let mut tls = StreamOwned::new(conn, stream);
-    write_msg(&mut tls, hello)?;
+    // Finish the handshake, then prove we hold the output key on this
+    // connection.
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock)?;
+    }
+    let exporter = tls
+        .conn
+        .export_keying_material([0u8; 32], POSSESSION_LABEL, None)
+        .map_err(io::Error::other)?;
+    let mut hello = hello.clone();
+    hello.possession = output.sign(&possession_message(&chain, &hello.output_key, &exporter));
+    write_msg(&mut tls, &hello)?;
     let mut account: Option<AccountId> = None;
     loop {
         let req: Request = read_msg(&mut tls)?;
@@ -253,6 +309,10 @@ pub enum ClientError {
     /// isn't bound to this connection's certificate.
     Attestation(attest::Refused),
     NoCertificate,
+    /// The server doesn't hold the output key its evidence names.
+    Possession,
+    /// The output key isn't registered by anyone the policy trusts.
+    Unregistered,
     Denied(String),
 }
 
@@ -300,7 +360,22 @@ impl Client {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        attest::verify(&hello.evidence, &policy.attestation, &rd, now).map_err(ClientError::Attestation)?;
+        // Host provenance is the custodians' check, inherited through the
+        // registration below; the client checks the quote itself offline.
+        attest::verify_offline(&hello.evidence, &policy.attestation, &rd, now).map_err(ClientError::Attestation)?;
+        let proof = tls
+            .conn
+            .export_keying_material([0u8; 32], POSSESSION_LABEL, None)
+            .map_err(|e| ClientError::Io(io::Error::other(e)))?;
+        let msg = possession_message(&policy.chain, &hello.output_key, &proof);
+        if !crypto::sig::verify(&hello.output_key, &msg, &hello.possession) {
+            return Err(ClientError::Possession);
+        }
+        if let Some(check) = &policy.registration
+            && !(check.0)(&hello.registration, &hello.output_key)
+        {
+            return Err(ClientError::Unregistered);
+        }
         let exporter = tls
             .conn
             .export_keying_material([0u8; 32], EXPORTER_LABEL, None)

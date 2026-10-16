@@ -528,7 +528,7 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
             rtmr: [[0; 48]; 4],
         },
     };
-    let identity = Identity::attested(&attestor, keys(0, TEST_BLINDING_KEY).output.public())?;
+    let identity = Identity::attested(&attestor, keys(0, TEST_BLINDING_KEY).output, Vec::new())?;
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, view.clone())?;
     let policy = Policy {
         chain: TEST_CHAIN,
@@ -538,6 +538,7 @@ pub fn sessions(clients: &[usize]) -> Result<()> {
             mock_attestor: Some(attestor.key.public()),
             ..attest::Policy::default()
         },
+        registration: None,
     };
     println!(
         "\n== sessions: {} accounts, {} resting orders, TLS 1.3 + mock attestation over loopback",

@@ -39,6 +39,7 @@ fn policy_for(q: &MockQuoter, measurements: Vec<Measurement>) -> Policy {
             mock_attestor: Some(q.key.public()),
             ..attest::Policy::default()
         },
+        registration: None,
     }
 }
 const HELD_BACK: usize = 5;
@@ -105,7 +106,7 @@ fn setup() -> Setup {
 }
 
 fn start(s: &Setup) -> (Server, Policy) {
-    let identity = Identity::attested(&s.attestor, keys(0, TEST_BLINDING_KEY).output.public()).unwrap();
+    let identity = Identity::attested(&s.attestor, keys(0, TEST_BLINDING_KEY).output, b"registered".to_vec()).unwrap();
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, s.view.clone()).unwrap();
     (server, policy_for(&s.attestor, vec![MEASUREMENT]))
 }
@@ -251,8 +252,8 @@ fn clients_refuse_unattested_servers() {
     ));
     // A server presenting genuine evidence for some other TD's certificate
     // (a man in the middle replaying it).
-    let genuine = Identity::attested(&s.attestor, [7; 32]).unwrap();
-    let mut forged = Identity::attested(&s.attestor, [7; 32]).unwrap();
+    let genuine = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), vec![]).unwrap();
+    let mut forged = Identity::attested(&s.attestor, Keypair::from_seed([7; 32]), vec![]).unwrap();
     forged.hello = genuine.hello.clone();
     let mitm = Server::start("127.0.0.1:0", TEST_CHAIN, forged, s.view.clone()).unwrap();
     assert!(matches!(
@@ -303,4 +304,56 @@ fn a_replica_behind_the_latest_certified_height_refuses_queries() {
     }
     applier.join().unwrap();
     assert_eq!(answered, Some(total), "answered only once caught up");
+}
+
+/// A client that requires a registration accepts only a registered output
+/// key: what lets it inherit the custodians' host-provenance check.
+#[test]
+fn clients_require_a_registered_output_key() {
+    let s = setup();
+    let (server, mut policy) = start(&s);
+    let key = adapter::account_keypair(1);
+    let accept = |what: &'static [u8]| {
+        Some(session::RegistrationCheck(Arc::new(move |reg: &[u8], _: &[u8; 32]| {
+            reg == what
+        })))
+    };
+    policy.registration = accept(b"registered");
+    assert!(Client::connect(server.addr, &policy, 1, &key).is_ok());
+    policy.registration = accept(b"someone else's");
+    assert!(matches!(
+        Client::connect(server.addr, &policy, 1, &key).err(),
+        Some(ClientError::Unregistered)
+    ));
+}
+
+/// A forged quote can name a registered output key next to the forger's own
+/// TLS certificate (report data is whatever the quote's signer chooses), and
+/// replay that key's registration. It can't sign with the key: the client
+/// refuses.
+#[test]
+fn a_server_without_the_output_key_is_refused() {
+    let s = setup();
+    let (_, mut policy) = start(&s);
+    policy.registration = Some(session::RegistrationCheck(Arc::new(|reg: &[u8], _: &[u8; 32]| {
+        reg == b"registered"
+    })));
+    let registered = Keypair::from_seed([0x51; 32]).public();
+    let tls = session::TlsKey::generate();
+    let rd = attest::td_report_data(&registered, &tls.cert, &[0; 32], &[0; 32]);
+    let hello = session::proto::Hello {
+        evidence: attest::Quoter::evidence(&s.attestor, rd).unwrap(),
+        output_key: registered,
+        wrap_key: [0; 32],
+        nonce: [0; 32],
+        registration: b"registered".to_vec(),
+        possession: [0; 64],
+    };
+    // The forger signs with its own key, not the registered one.
+    let forged = Identity::new(tls, hello, Keypair::from_seed([0x52; 32]));
+    let server = Server::start("127.0.0.1:0", TEST_CHAIN, forged, s.view.clone()).unwrap();
+    assert!(matches!(
+        Client::connect(server.addr, &policy, 1, &adapter::account_keypair(1)).err(),
+        Some(ClientError::Possession)
+    ));
 }

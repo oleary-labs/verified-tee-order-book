@@ -5,7 +5,9 @@
 //! and Google's endorsements of the two firmware builds seen on the
 //! testnet: it verifies, and every policy refusal fires.
 
-use attest::{Evidence, Firmware, Image, MockBody, MockQuoter, Policy, Refused, endorsement, unhex, verify};
+use attest::{
+    Evidence, Firmware, Image, MockBody, MockQuoter, NoRegistry, Policy, Refused, endorsement, unhex, verify,
+};
 use crypto::sig::Keypair;
 
 const MRTD: &str = "c1ee9c16e3afc506cfe042c5b846a368528f3b37618eafb27469bc114cf914e9222c91618470e7f2b28ac360968270a5";
@@ -33,6 +35,7 @@ fn evidence() -> Evidence {
         collateral: include_bytes!("fixtures/gcp-td-collateral.json").to_vec(),
         endorsement: ENDORSEMENT.to_vec(),
         event_log: vec![],
+        gce_instance: None,
     }
 }
 
@@ -45,6 +48,7 @@ fn early_evidence() -> Evidence {
         collateral: include_bytes!("fixtures/gcp-td-collateral-early.json").to_vec(),
         endorsement,
         event_log: vec![],
+        gce_instance: None,
     }
 }
 
@@ -89,7 +93,7 @@ const RD: [u8; 64] = [0x11; 64];
 
 #[test]
 fn real_quote_verifies() {
-    let a = verify(&evidence(), &policy(), &RD, now()).unwrap();
+    let a = verify(&evidence(), &policy(), &RD, now(), &NoRegistry).unwrap();
     assert_eq!(a.measurement, measurement());
     assert_eq!(a.tcb_status, "UpToDate");
     assert!(!a.mock);
@@ -102,22 +106,28 @@ fn policy_refusals() {
     // A modified binary: RTMR3 differs from every approved measurement.
     let mut p = policy();
     p.measurements[0].rtmr[3] = attest::rtmr3_after(&[0xab; 48]);
-    assert_eq!(verify(&evidence(), &p, &RD, now()), Err(Refused::Measurement));
+    assert_eq!(
+        verify(&evidence(), &p, &RD, now(), &NoRegistry),
+        Err(Refused::Measurement)
+    );
     // Another image or firmware: MRTD differs.
     let mut p = policy();
     p.measurements[0].mrtd[0] ^= 1;
-    assert_eq!(verify(&evidence(), &p, &RD, now()), Err(Refused::Measurement));
+    assert_eq!(
+        verify(&evidence(), &p, &RD, now(), &NoRegistry),
+        Err(Refused::Measurement)
+    );
     // A TCB status outside policy.
     let mut p = policy();
     p.tcb_statuses = vec!["SWHardeningNeeded".into()];
     assert_eq!(
-        verify(&evidence(), &p, &RD, now()),
+        verify(&evidence(), &p, &RD, now(), &NoRegistry),
         Err(Refused::TcbStatus("UpToDate".into()))
     );
     // Report data that doesn't bind what the verifier expects (another
     // key, or a replayed quote for an old nonce).
     assert_eq!(
-        verify(&evidence(), &policy(), &[0x22; 64], now()),
+        verify(&evidence(), &policy(), &[0x22; 64], now(), &NoRegistry),
         Err(Refused::ReportData)
     );
     // Mock evidence under a real policy.
@@ -130,7 +140,10 @@ fn policy_refusals() {
         report_data: RD,
         debug: false,
     });
-    assert_eq!(verify(&e, &policy(), &RD, now()), Err(Refused::MockNotAllowed));
+    assert_eq!(
+        verify(&e, &policy(), &RD, now(), &NoRegistry),
+        Err(Refused::MockNotAllowed)
+    );
 }
 
 #[test]
@@ -146,8 +159,12 @@ fn tampering_breaks_the_quote() {
         collateral: collateral.clone(),
         endorsement: vec![],
         event_log: vec![],
+        gce_instance: None,
     };
-    assert!(matches!(verify(&e, &policy(), &RD, now()), Err(Refused::Quote(_))));
+    assert!(matches!(
+        verify(&e, &policy(), &RD, now(), &NoRegistry),
+        Err(Refused::Quote(_))
+    ));
     // Report data rewritten to match a different key: the signature breaks.
     let mut q = quote.clone();
     let rd_at = 48 + 584 - 64;
@@ -157,9 +174,10 @@ fn tampering_breaks_the_quote() {
         collateral: collateral.clone(),
         endorsement: vec![],
         event_log: vec![],
+        gce_instance: None,
     };
     assert!(matches!(
-        verify(&e, &policy(), &[0x22; 64], now()),
+        verify(&e, &policy(), &[0x22; 64], now(), &NoRegistry),
         Err(Refused::Quote(_))
     ));
     // Collateral altered.
@@ -171,11 +189,15 @@ fn tampering_breaks_the_quote() {
         collateral: serde_json::to_vec(&c).unwrap(),
         endorsement: vec![],
         event_log: vec![],
+        gce_instance: None,
     };
-    assert!(matches!(verify(&e, &policy(), &RD, now()), Err(Refused::Quote(_))));
+    assert!(matches!(
+        verify(&e, &policy(), &RD, now(), &NoRegistry),
+        Err(Refused::Quote(_))
+    ));
     // Stale collateral: verification a year later fails on expiry.
     assert!(matches!(
-        verify(&evidence(), &policy(), &RD, now() + 365 * 86_400),
+        verify(&evidence(), &policy(), &RD, now() + 365 * 86_400, &NoRegistry),
         Err(Refused::Quote(_))
     ));
 }
@@ -193,19 +215,22 @@ fn mock_evidence_and_debug() {
         report_data: RD,
         debug: false,
     };
-    assert!(verify(&mock.sign(body), &p, &RD, 0).unwrap().mock);
+    assert!(verify(&mock.sign(body), &p, &RD, 0, &NoRegistry).unwrap().mock);
     // A TD with DEBUG on (only mock evidence can show one: GCP doesn't run
     // debug TDs) is refused unless the policy allows it.
     let dbg = mock.sign(MockBody { debug: true, ..body });
-    assert_eq!(verify(&dbg, &p, &RD, 0), Err(Refused::Debug));
+    assert_eq!(verify(&dbg, &p, &RD, 0, &NoRegistry), Err(Refused::Debug));
     p.allow_debug = true;
-    assert!(verify(&dbg, &p, &RD, 0).is_ok());
+    assert!(verify(&dbg, &p, &RD, 0, &NoRegistry).is_ok());
     // Another attestor's signature.
     let other = MockQuoter {
         key: Keypair::from_seed([2; 32]),
         measurement: measurement(),
     };
-    assert_eq!(verify(&other.sign(body), &p, &RD, 0), Err(Refused::BadMockSignature));
+    assert_eq!(
+        verify(&other.sign(body), &p, &RD, 0, &NoRegistry),
+        Err(Refused::BadMockSignature)
+    );
 }
 
 #[test]
@@ -247,7 +272,7 @@ fn google_endorsements_verify() {
 #[test]
 fn firmware_by_endorsement_and_image_separately() {
     let p = structured();
-    let a = verify(&evidence(), &p, &RD, now()).unwrap();
+    let a = verify(&evidence(), &p, &RD, now(), &NoRegistry).unwrap();
     assert!(a.firmware_svn.is_some());
     assert_eq!(a.fmspc, "00806f050000");
     // No endorsement stapled, and the MRTD isn't approved outright.
@@ -259,34 +284,52 @@ fn firmware_by_endorsement_and_image_separately() {
         collateral: collateral.clone(),
         endorsement: vec![],
         event_log: vec![],
+        gce_instance: None,
     };
-    assert!(matches!(verify(&bare, &p, &RD, now()), Err(Refused::Firmware(_))));
+    assert!(matches!(
+        verify(&bare, &p, &RD, now(), &NoRegistry),
+        Err(Refused::Firmware(_))
+    ));
     // ...but it passes if the policy approves the MRTD itself.
     let mut q = structured();
     q.firmware.mrtds = vec![measurement().mrtd];
-    assert_eq!(verify(&bare, &q, &RD, now()).unwrap().firmware_svn, None);
+    assert_eq!(verify(&bare, &q, &RD, now(), &NoRegistry).unwrap().firmware_svn, None);
     // The other zone's endorsement doesn't cover this MRTD.
     let wrong = Evidence::Tdx {
         quote,
         collateral,
         endorsement: ENDORSEMENT_ZONE_C.to_vec(),
         event_log: vec![],
+        gce_instance: None,
     };
-    assert!(matches!(verify(&wrong, &p, &RD, now()), Err(Refused::Firmware(_))));
+    assert!(matches!(
+        verify(&wrong, &p, &RD, now(), &NoRegistry),
+        Err(Refused::Firmware(_))
+    ));
     // Endorsements not accepted by policy.
     let mut q = structured();
     q.firmware.google_endorsed = false;
-    assert!(matches!(verify(&evidence(), &q, &RD, now()), Err(Refused::Firmware(_))));
+    assert!(matches!(
+        verify(&evidence(), &q, &RD, now(), &NoRegistry),
+        Err(Refused::Firmware(_))
+    ));
     // Firmware configuration (RTMR0) not approved.
     let mut q = structured();
     q.firmware.rtmr0 = vec![[0; 48]];
-    assert_eq!(verify(&evidence(), &q, &RD, now()), Err(Refused::FirmwareConfig));
+    assert_eq!(
+        verify(&evidence(), &q, &RD, now(), &NoRegistry),
+        Err(Refused::FirmwareConfig)
+    );
     // Another image: the boot chain or the binary differs.
     for r in 1..4 {
         let mut q = structured();
         let i = &mut q.images[0];
         [&mut i.rtmr1, &mut i.rtmr2, &mut i.rtmr3][r - 1][0] ^= 1;
-        assert_eq!(verify(&evidence(), &q, &RD, now()), Err(Refused::Image), "RTMR{r}");
+        assert_eq!(
+            verify(&evidence(), &q, &RD, now(), &NoRegistry),
+            Err(Refused::Image),
+            "RTMR{r}"
+        );
     }
 }
 
@@ -294,12 +337,12 @@ fn firmware_by_endorsement_and_image_separately() {
 fn tcb_evaluation_and_advisories() {
     // The collateral fetched at capture was Intel's standard track:
     // evaluation 20 (the August 2025 TCB recovery).
-    let a = verify(&evidence(), &policy(), &RD, now()).unwrap();
+    let a = verify(&evidence(), &policy(), &RD, now(), &NoRegistry).unwrap();
     assert_eq!(a.tcb_evaluation, 20);
     let mut p = policy();
     p.min_tcb_evaluation = 22;
     assert_eq!(
-        verify(&evidence(), &p, &RD, now()),
+        verify(&evidence(), &p, &RD, now(), &NoRegistry),
         Err(Refused::TcbEvaluation { have: 20, need: 22 })
     );
     // The same quote against the early track (evaluation 22, the August
@@ -307,7 +350,7 @@ fn tcb_evaluation_and_advisories() {
     // OutOfDate, missing fixes for two microcode advisories (and a
     // non-security SVN bump, INTEL-DOC-10003).
     assert_eq!(
-        verify(&early_evidence(), &p, &RD, early_now()),
+        verify(&early_evidence(), &p, &RD, early_now(), &NoRegistry),
         Err(Refused::TcbStatus("OutOfDate".into()))
     );
     let missing: Vec<String> = ["INTEL-DOC-10003", "INTEL-SA-01439", "INTEL-SA-01442"]
@@ -323,12 +366,25 @@ fn tcb_evaluation_and_advisories() {
         q
     };
     // A time-limited exception covering exactly those advisories passes.
-    let a = verify(&early_evidence(), &grace(early_now() + 1, &missing), &RD, early_now()).unwrap();
+    let a = verify(
+        &early_evidence(),
+        &grace(early_now() + 1, &missing),
+        &RD,
+        early_now(),
+        &NoRegistry,
+    )
+    .unwrap();
     assert_eq!((a.tcb_status.as_str(), a.tcb_evaluation), ("OutOfDate", 22));
     assert_eq!(a.advisories, missing);
     // After its deadline it doesn't.
     assert_eq!(
-        verify(&early_evidence(), &grace(early_now(), &missing), &RD, early_now()),
+        verify(
+            &early_evidence(),
+            &grace(early_now(), &missing),
+            &RD,
+            early_now(),
+            &NoRegistry
+        ),
         Err(Refused::TcbStatus("OutOfDate".into()))
     );
     // Nor with an advisory nobody reviewed.
@@ -337,7 +393,8 @@ fn tcb_evaluation_and_advisories() {
             &early_evidence(),
             &grace(early_now() + 1, &missing[..2]),
             &RD,
-            early_now()
+            early_now(),
+            &NoRegistry
         ),
         Err(Refused::Advisory("INTEL-SA-01442".into()))
     );
@@ -345,7 +402,7 @@ fn tcb_evaluation_and_advisories() {
     let mut q = p.clone();
     q.tcb_statuses.push("OutOfDate".into());
     assert_eq!(
-        verify(&early_evidence(), &q, &RD, early_now()),
+        verify(&early_evidence(), &q, &RD, early_now(), &NoRegistry),
         Err(Refused::Advisory("INTEL-DOC-10003".into()))
     );
 }
@@ -359,7 +416,7 @@ fn td_attributes() {
     assert_eq!(attrs, td_attr::SEPT_VE_DISABLE);
     let p = policy();
     assert_eq!(check_attributes(attrs, &p), Ok(()));
-    assert!(verify(&evidence(), &p, &RD, now()).is_ok());
+    assert!(verify(&evidence(), &p, &RD, now(), &NoRegistry).is_ok());
     // A migratable TD is refused, whatever else it has.
     assert_eq!(
         check_attributes(attrs | td_attr::MIGRATABLE, &p),
@@ -379,4 +436,146 @@ fn td_attributes() {
         check_attributes(attrs | td_attr::DEBUG | td_attr::MIGRATABLE, &dbg),
         Err(Refused::Attributes("MIGRATABLE".into()))
     );
+}
+
+// Host provenance (provenance doc): the fixture quote's platform is a Google
+// host, listed in Google's registry under its PPID.
+
+const FIXTURE_PPID: &str = "72349346cd9aa89f4fc15bc0b7ee0ce5";
+
+fn listed() -> attest::MockRegistry {
+    let mut r = attest::MockRegistry::default();
+    r.hosts.insert(
+        FIXTURE_PPID.into(),
+        attest::RegistryEntry {
+            timestamp: "2026-10-14T19:21:01Z".into(),
+            zone: "us-central1-a".into(),
+        },
+    );
+    r
+}
+
+fn gcp(projects: Vec<u64>) -> Policy {
+    let mut p = policy();
+    p.providers = vec![attest::Provider::Gcp {
+        host_registry: true,
+        project_numbers: projects,
+        zones: vec![],
+    }];
+    p
+}
+
+#[test]
+fn provenance_needs_a_listed_google_host() {
+    // Listed: accepted, and the PPID is the PCK certificate's.
+    let a = verify(&evidence(), &gcp(vec![]), &RD, now(), &listed()).unwrap();
+    assert_eq!(a.ppid, FIXTURE_PPID);
+    assert_eq!(a.provider, Some("gcp"));
+    assert_ne!(a.mr_owner, [0; 48], "Google sets MR_OWNER on its hosts");
+    // Not listed: refused. (A forged quote carries the forger's own PPID.)
+    assert_eq!(
+        verify(&evidence(), &gcp(vec![]), &RD, now(), &attest::MockRegistry::default()),
+        Err(Refused::HostNotRegistered)
+    );
+    // Registry unreachable: refused (fail closed).
+    let down = attest::MockRegistry {
+        fail: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        verify(&evidence(), &gcp(vec![]), &RD, now(), &down),
+        Err(Refused::Registry(_))
+    ));
+    // No registry at all, with a policy that needs one: refused.
+    assert!(matches!(
+        verify(&evidence(), &gcp(vec![]), &RD, now(), &NoRegistry),
+        Err(Refused::Registry(_))
+    ));
+    // verify_offline skips provenance (deterministic checks, clients).
+    assert!(attest::verify_offline(&evidence(), &gcp(vec![]), &RD, now()).is_ok());
+}
+
+#[test]
+fn provenance_binds_the_instance() {
+    // A project list needs the instance identity, which must hash to
+    // MR_OWNER: a made-up identity doesn't.
+    assert!(matches!(
+        verify(&evidence(), &gcp(vec![123]), &RD, now(), &listed()),
+        Err(Refused::Instance(_))
+    ));
+    let Evidence::Tdx {
+        quote,
+        collateral,
+        endorsement,
+        event_log,
+        ..
+    } = evidence()
+    else {
+        unreachable!()
+    };
+    let claimed = Evidence::Tdx {
+        quote,
+        collateral,
+        endorsement,
+        event_log,
+        gce_instance: Some(attest::GceInstance {
+            project_number: 123,
+            zone: "us-central1-a".into(),
+            instance_id: 456,
+        }),
+    };
+    assert!(matches!(
+        verify(&claimed, &gcp(vec![123]), &RD, now(), &listed()),
+        Err(Refused::Instance(why)) if why.contains("MR_OWNER")
+    ));
+}
+
+#[test]
+fn instance_digest_matches_googles_payload() {
+    // google/go-tdx-guest gce/pzid_test.go: the exact payload.
+    let i = attest::GceInstance {
+        project_number: 123456789012,
+        zone: "us-central1-a".into(),
+        instance_id: 112233445566778899,
+    };
+    assert_eq!(
+        i.payload().unwrap(),
+        r#"{"instanceId":112233445566778899,"numericalProjectId":123456789012,"zone":"us-central1-a"}"#
+    );
+    use sha2::Digest;
+    let want: [u8; 48] = sha2::Sha384::digest(i.payload().unwrap().as_bytes()).into();
+    assert_eq!(i.digest(), Some(want));
+    // Zones Google refuses: empty, or with characters outside [a-z0-9-].
+    for bad in ["", "us-central1-a\"", "US-CENTRAL1"] {
+        let mut j = i.clone();
+        j.zone = bad.into();
+        assert!(j.payload().is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn production_policies_need_a_provider() {
+    let mut p = gcp(vec![]);
+    assert!(p.check_production().is_ok());
+    p.providers.clear();
+    assert!(p.check_production().is_err());
+    let mut m = gcp(vec![]);
+    m.mock_attestor = Some([1; 32]);
+    assert!(m.check_production().is_err());
+}
+
+/// Google's live registry, over TLS pinned to Google Trust Services. Needs
+/// the network: `cargo test -p attest -- --ignored live_registry`.
+#[test]
+#[ignore]
+fn live_registry() {
+    use attest::HostRegistry;
+    let r = attest::GcpRegistry::new();
+    let e = r.lookup(FIXTURE_PPID).unwrap().expect("our testnet host is listed");
+    assert_eq!(e.zone, "us-central1-a");
+    assert_eq!(r.lookup("00000000000000000000000000000001").unwrap(), None);
+    assert!(r.lookup("not-a-ppid").is_err());
+    // The real quote, end to end against the live registry.
+    let a = verify(&evidence(), &gcp(vec![]), &RD, now(), &r).unwrap();
+    assert_eq!(a.provider, Some("gcp"));
 }

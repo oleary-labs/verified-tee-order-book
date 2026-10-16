@@ -11,13 +11,22 @@ pub const MAX_MESSAGE: usize = 16 << 20;
 
 /// The first message on every session, from the server: the TD's boot
 /// evidence and everything its report data binds, except the certificate,
-/// which the client takes from the TLS connection itself.
+/// which the client takes from the TLS connection itself; the output key's
+/// registration; and proof that the server holds the output key.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Hello {
     pub evidence: attest::Evidence,
     pub output_key: PublicKey,
     pub wrap_key: [u8; 32],
     pub nonce: [u8; 32],
+    /// The registration of `output_key` by custodians (or the single KMS)
+    /// that attested this TD, encoded by the deployment. Opaque here: the
+    /// client's policy checks it.
+    pub registration: Vec<u8>,
+    /// The output key's signature over this connection's exported keying
+    /// material: the server holds the key, so it isn't replaying another
+    /// TD's evidence and registration. Set per connection.
+    pub possession: Signature,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]

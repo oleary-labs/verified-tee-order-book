@@ -1,6 +1,8 @@
 {# The attestation policy: Google-endorsed firmware, RTMR0 values and images
    approved after checking TDs' event logs (approved.json, written by
-   `vtob-devnet approve`), and the TCB rules in group_vars. #}
+   `vtob-devnet approve`), the TCB rules in group_vars, and host provenance:
+   only TDs on hosts in Google's registry, launched in our project
+   (docs/verified-tee-order-book-provenance.md). #}
 {% set approved = lookup('file', playbook_dir ~ '/../approved.json') | from_json %}
 {{ {
   'measurements': [],
@@ -16,4 +18,10 @@
   'out_of_date': tcb_out_of_date,
   'allow_debug': false,
   'mock_attestor': none,
+  'providers': [{
+    'kind': 'gcp',
+    'host_registry': true,
+    'project_numbers': [gcp_project_number | int],
+    'zones': [],
+  }],
 } | to_nice_json }}

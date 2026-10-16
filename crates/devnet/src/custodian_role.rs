@@ -194,6 +194,7 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
     addrs.insert(Node::Sequencer, d.addr(Node::Sequencer).expect("addr"));
     let (net, rx) = Net::start(me, d.listen_addr(me), addrs)?;
     let view = d.custody_view();
+    let td_policy = d.load_policy()?;
     let node = Custodian::new(Setup {
         me: u32::from(i),
         params: d.custody_params(),
@@ -201,7 +202,8 @@ pub fn run(d: &Devnet, i: u16) -> io::Result<()> {
         ticket: None,
         quoter: None,
         policy: d.local_policy(),
-        td_policy: d.load_policy()?,
+        td_policy: td_policy.clone(),
+        registry: crate::config::registry_for(&td_policy),
         ctx: d.custody_ctx(),
         genesis: d.custody_genesis(),
         seed: random32().to_vec(),

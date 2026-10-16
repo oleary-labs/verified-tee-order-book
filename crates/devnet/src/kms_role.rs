@@ -65,6 +65,7 @@ fn load_or_create(path: &std::path::Path) -> io::Result<Secrets> {
 pub struct Kms {
     dir: std::path::PathBuf,
     policy: attest::Policy,
+    registry: Box<dyn attest::HostRegistry>,
     secrets: Secrets,
     signing: Keypair,
     nonces: BTreeMap<[u8; 32], Instant>,
@@ -80,6 +81,7 @@ impl Kms {
         Ok(Kms {
             dir: dir.to_path_buf(),
             signing: Keypair::from_seed(secrets.signing),
+            registry: crate::config::registry_for(&policy),
             policy,
             secrets,
             nonces: BTreeMap::new(),
@@ -126,7 +128,8 @@ impl Kms {
             return Err("expired nonce".into());
         }
         let rd = attest::td_report_data(&r.output_key, &r.tls_cert, &r.wrap_key, &r.nonce);
-        let a = attest::verify(&r.evidence, &self.policy, &rd, now_secs).map_err(|e| format!("{e:?}"))?;
+        let a =
+            attest::verify(&r.evidence, &self.policy, &rd, now_secs, &*self.registry).map_err(|e| format!("{e:?}"))?;
         let keys = ReleasedKeys {
             epoch: EPOCH,
             epoch_ikm: self.secrets.epoch_ikm,
@@ -165,11 +168,19 @@ pub fn now_secs() -> u64 {
 pub fn run(d: &Devnet) -> io::Result<()> {
     let started = Instant::now();
     let policy = d.load_policy()?;
+    // Across machines (GCP), refuse a policy without host provenance: a
+    // quote forged on any Xeon would pass it.
+    if !d.hosts.is_empty() {
+        policy
+            .check_production()
+            .map_err(|e| io::Error::other(format!("policy not fit for a real deployment: {e}")))?;
+    }
     eprintln!(
-        "kms: policy with {} measurement(s), statuses {:?}, mock {}",
+        "kms: policy with {} measurement(s), statuses {:?}, mock {}, providers {:?}",
         policy.measurements.len(),
         policy.tcb_statuses,
-        policy.mock_attestor.is_some()
+        policy.mock_attestor.is_some(),
+        policy.providers
     );
     let mut kms = Kms::open(&d.dir(Node::Kms), policy)?;
     kms.publish(&d.kms_public_path())?;

@@ -103,7 +103,7 @@ pub struct Gateway {
     /// The key orders are sealed to; with a custody set, it switches as
     /// epochs roll over.
     epoch: Mutex<EpochPublic>,
-    custody_chain: Mutex<Option<kms_node::chain::Chain>>,
+    custody_chain: Arc<Mutex<Option<kms_node::chain::Chain>>>,
     policy: Policy,
     next_tag: AtomicU64,
 }
@@ -145,14 +145,37 @@ impl Gateway {
             addrs.insert(n, d.addr(n).expect("addr"));
         }
         let (net, rx) = Net::start(Node::Client(1), None, addrs)?;
+        let (epoch, chain) = if d.custodians > 0 {
+            let (e, c) = custody_epoch(&d, &net, &rx)?;
+            (e, Some(c))
+        } else {
+            (kms_epoch(&d, &net, &rx)?, None)
+        };
+        let custody_chain = Arc::new(Mutex::new(chain));
+        // Sessions: only TDs whose output key is registered (by the KMS, or
+        // by t custodians of its epoch) count. That's how a client inherits
+        // the host-provenance check the KMS or custodians made at release.
+        let kms = if d.custodians == 0 { Some(d.kms_public()?) } else { None };
+        let (ctx, chain2) = (d.custody_ctx(), custody_chain.clone());
+        let check = move |reg: &[u8], key: &[u8; 32]| -> bool {
+            let Ok(reg) = borsh::from_slice::<crate::net::TdReg>(reg) else {
+                return false;
+            };
+            reg.output_key() == *key
+                && match &reg {
+                    crate::net::TdReg::Kms(r) => kms.is_some_and(|k| r.verify(&k)),
+                    crate::net::TdReg::Custody(r) => chain2
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|c| c.best(r.epoch))
+                        .is_some_and(|a| r.verify(&ctx, a)),
+                }
+        };
         let policy = Policy {
             chain: d.chain(),
             attestation: d.load_policy()?,
-        };
-        let epoch = if d.custodians > 0 {
-            custody_epoch(&d, &net, &rx)?
-        } else {
-            kms_epoch(&d, &net, &rx)?
+            registration: Some(session::RegistrationCheck(Arc::new(check))),
         };
         let humans = (0..HUMANS)
             .map(|a| {
@@ -161,11 +184,9 @@ impl Gateway {
                 (a, acc)
             })
             .collect();
-        let custody_chain =
-            (d.custodians > 0).then(|| kms_node::chain::Chain::new(d.custody_ctx(), d.custody_genesis()));
         let gw = Arc::new(Gateway {
             epoch: Mutex::new(epoch),
-            custody_chain: Mutex::new(custody_chain),
+            custody_chain,
             policy,
             verifier: Mutex::new(Verifier::new(d.chain(), BTreeMap::new())),
             d,
@@ -370,6 +391,7 @@ impl Gateway {
     fn io_loop(self: Arc<Self>, rx: std::sync::mpsc::Receiver<Event>) {
         let mut next_tick = Instant::now();
         let mut last_keys = Instant::now() - Duration::from_secs(60);
+        let mut last_links = Instant::now();
         let mut last_feed = Instant::now() - Duration::from_secs(60);
         let mut subscribed_notary = None;
         loop {
@@ -414,6 +436,13 @@ impl Gateway {
             next_tick = Instant::now() + Duration::from_millis(250);
             if self.d.custodians > 0 {
                 self.roll_epoch();
+                // Keep the chain current, to check TDs' registrations.
+                if last_links.elapsed() > Duration::from_secs(5) {
+                    last_links = Instant::now();
+                    for i in 0..self.d.custodians {
+                        self.net.send(Node::Custodian(i), &Msg::GetLinks);
+                    }
+                }
             }
             for n in self.d.nodes() {
                 self.net.send(n, &Msg::Status);
@@ -752,7 +781,11 @@ fn kms_epoch(d: &Devnet, net: &Net, rx: &std::sync::mpsc::Receiver<Event>) -> st
 /// announcement chain from the pinned genesis, checking every link, and take
 /// the current epoch's group key. Custodians only serve the links; they
 /// can withhold but not forge.
-fn custody_epoch(d: &Devnet, net: &Net, rx: &std::sync::mpsc::Receiver<Event>) -> std::io::Result<EpochPublic> {
+fn custody_epoch(
+    d: &Devnet,
+    net: &Net,
+    rx: &std::sync::mpsc::Receiver<Event>,
+) -> std::io::Result<(EpochPublic, kms_node::chain::Chain)> {
     let origin = d.custody_origin()?;
     let mut chain = kms_node::chain::Chain::new(d.custody_ctx(), d.custody_genesis());
     loop {
@@ -776,10 +809,13 @@ fn custody_epoch(d: &Devnet, net: &Net, rx: &std::sync::mpsc::Receiver<Event>) -
         if let Some(a) = chain.best(current).filter(|a| !a.group_key.is_empty())
             && let Some(pk) = kms_node::release::group_key_uncompressed(a)
         {
-            return Ok(EpochPublic {
-                epoch: current as u16,
-                pk,
-            });
+            return Ok((
+                EpochPublic {
+                    epoch: current as u16,
+                    pk,
+                },
+                chain,
+            ));
         }
     }
 }

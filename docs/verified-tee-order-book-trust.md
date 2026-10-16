@@ -27,13 +27,13 @@ The second foundation is the weaker one, and most of this document is about it. 
 > - **Operators can't log into a TD.** But they run the KMS and approve images, so they are still trusted for privacy.
 > - One KMS process on an ordinary VM holds every long-lived secret.
 > - Every TD shares the same epoch, snapshot and blinding keys, and they never rotate.
-> - Physical attackers, and anyone holding an attestation key extracted from any recent Xeon, can forge quotes the KMS would accept.
+> - Host provenance (built; live check on GCP pending): the KMS and custodians accept a TDX quote only from a host in Google's registry, launched in our project, and clients accept a TD only with a registered output key it proves it holds ([provenance doc](verified-tee-order-book-provenance.md)). A forged quote then needs an attestation key from a Google host, which means physical access inside Google: the trust in Google we already state.
 >
 > **Target (production)**
 > - Measurements published per release, so anyone can rebuild the image and compare.
 > - Threshold key release by an attestor quorum, with key epochs that rotate.
 > - A TCB recovery playbook, and collateral served by a PCCS or the KMS.
-> - k-of-n replica signatures on anything settlement acts on, and attestation bound to the cloud platform, so one broken TD or one forged quote is not enough.
+> - k-of-n replica signatures on anything settlement acts on, so one broken TD is not enough.
 
 ## Guarantees and what they depend on
 
@@ -240,7 +240,7 @@ Intel and AMD have said all of these are out of scope, and plan no CVEs or fixes
 
 What this means for us, in order of importance:
 
-1. **A forged quote need not come from Google.** An attacker who extracts an attestation key from *any* 4th- or 5th-generation Xeon they own can forge quotes claiming our exact measurements, and our policy would accept them. Today the KMS has one defense against this, and it is incidental: it is reachable only inside our VPC. Clients have none: a forged quote passes their check, so a network attacker who can redirect a client's connection could collect its orders. **Fix:** accept TDX only from vetted providers, each with a provenance check, without binding the system to one cloud. GCP first: pin its PCK certificate identifiers (FMSPC, or per-host PPID), or require Google Cloud Attestation's host provenance against Google's Confidential Host Registry [G10]; a "proof of cloud" scheme [P5] is another option. Other providers are added through policy the same way ([KMS node design](research-kms-node-design.md#chain-view-inside-the-enclave)). Threshold key release limits the damage of a single forged quote, and TD operator tickets mean an approved image alone doesn't get keys.
+1. **A forged quote need not come from Google.** An attacker who extracts an attestation key from *any* 4th- or 5th-generation Xeon they own can forge quotes claiming our exact measurements, and our policy would accept them. Today the KMS has one defense against this, and it is incidental: it is reachable only inside our VPC. Clients have none: a forged quote passes their check, so a network attacker who can redirect a client's connection could collect its orders. **Fix (built; live check on GCP pending):** accept TDX only from vetted providers, each with a provenance check, without binding the system to one cloud ([provenance doc](verified-tee-order-book-provenance.md)). For GCP, every verifier looks up the PPID from the quote's PCK certificate in Google's host registry, which lists every Google TDX host and no one else's, and checks `MR_OWNER` against our project. A forger's quote carries its own platform's PPID, which Intel signed and nobody can alter, so it fails. Clients inherit the check: they accept a TD only with an output key registered by the KMS or custodians, and only if the TD signs this connection with that key. Other providers are added through policy the same way. Threshold key release limits the damage of a single forged quote, and TD operator tickets mean an approved image alone doesn't get keys.
 2. **Google remains trusted for physical security.** Someone inside a Google datacenter, or someone who can compel Google, could mount these attacks on our actual hosts. Nothing a tenant can do in software prevents this. Spreading key shares across TEE vendors or clouds (TDX plus SEV-SNP, two providers) raises the bar from one physical compromise to two.
 3. **Constant-time code doesn't help.** TEE.fail recovered keys from constant-time cryptography by watching ciphertext on the bus.
 4. **Ask Google** which memory-integrity mode C3 uses. We could not confirm it.
@@ -292,7 +292,7 @@ What each compromise gives an attacker. "Today" is the chunk 9 testnet; "target"
 | One TD, by software or side channel | **Today:** all orders, past and future, through the shared epoch key. **Target:** that TD's view while compromised; past epochs stay closed | **Today:** sign false commitments; settlement trusting one TD would accept them. **Target:** needs k of n replicas | That replica only; divergence halts signing |
 | Code execution inside a TD (a guest exploit) | As one compromised TD above. There is no login: an attacker needs a vulnerability reachable from the host | As above | That replica |
 | Physical access to one GCP host | That TD's memory, and possibly the platform's attestation key | Forge quotes and commitments for that platform | Yes |
-| An attestation key from any Xeon (TEE.fail) | **Today:** get every shared key from the KMS, if it can reach it; impersonate a TD to clients. **Target:** blocked by cloud-bound attestation | **Today:** register a forged output key with the KMS | — |
+| An attestation key from any Xeon (TEE.fail) | Blocked: its PPID isn't in Google's host registry, so the KMS and custodians refuse it, and clients refuse a TD without a registered output key it holds (provenance doc; live check on GCP pending) | Blocked, likewise | — |
 | KMS host | **Today:** every key, all history | **Today:** register any output key. **Target:** needs a quorum of attestors | TDs can't boot (running TDs continue) |
 | Operator (Ansible, GCP project owner) | **Today:** yes, through the KMS (its disk holds every key) or by approving a malicious image. Not by logging into a TD | **Today:** yes, the same ways | Yes |
 | Sequencer | No (ciphertext only; arrival metadata yes) | No | Delay or censor; clients fall back to notaries |
@@ -335,7 +335,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 | RTMR0 | Approved per value after an event-log check | Check each event (Secure Boot state, boot entries) | New |
 | TD attributes | Done: DEBUG and migratable TDs refused, `SEPT_VE_DISABLE` required | — | Chunk 9 |
 | TCB policy | Done: early track, minimum evaluation, reviewed advisories, dated exception, a day's cache | PCCS or KMS-supplied collateral; recovery playbook | Chunk 9 |
-| Cloud binding | None | FMSPC/PPID pinning or GCP host evidence | New |
+| Cloud binding | Built: Google's host registry by PPID, `MR_OWNER` bound to our project, clients require a registration and possession proof ([provenance doc](verified-tee-order-book-provenance.md)) | Live check on GCP; other providers through policy | Provenance |
 | KMS | One process on an ordinary VM | KMS in a TD; then a threshold custody set, separate from the notaries ([custody doc](verified-tee-order-book-custody.md)) | Signet integration |
 | Shared keys | One epoch, never rotated | Epoch rotation; forward secrecy for history | Open question |
 | Settlement | Not built | k-of-n replica signatures on checkpoints, vault limits, an escape hatch ([settlement doc](verified-tee-order-book-settlement.md)) | Settlement chunk |
@@ -347,7 +347,7 @@ Even at the target, the operator controls availability (they can stop VMs) and t
 - [x] Privacy lifetime: epoch keys are retained, as threshold shares held by custodians, for a regulatory retention period, so history can be replayed inside attested TDs; then erased (see the [custody doc](verified-tee-order-book-custody.md)). The retention period itself is open.
 - [ ] Settlement threshold: how many replica signatures (k of n) must a checkpoint carry, and must they span zones or vendors?
 - [ ] Grace window after a TCB recovery: how long do we accept platforms that are one recovery behind? The testnet uses 90 days.
-- [ ] Cloud binding: pin FMSPC/PPID ourselves, or rely on Google Cloud Attestation (which makes Google the verifier)?
+- [x] Cloud binding: neither. We verify the quote ourselves and look its PPID up in Google's public host registry; pinning PPIDs ourselves would lag Google's fleet, and FMSPC names a model, not a host ([provenance doc](verified-tee-order-book-provenance.md)).
 - [x] Guest image: our own (mkosi, UKI, dm-verity), built in chunk 9.
 - [ ] Does Google run C3 TDX in cryptographic-integrity mode, and on which TDX module version?
 - [ ] Should auditors replay the log inside a TD, so order contents stay "visible only inside attested TDs"?

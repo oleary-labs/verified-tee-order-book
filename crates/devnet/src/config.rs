@@ -488,6 +488,25 @@ impl Devnet {
 }
 
 /// Wall-clock nanoseconds since the Unix epoch.
+/// The host registry a policy needs: Google's, if it names a GCP provider
+/// that checks it; none otherwise (mock devnets).
+pub fn registry_for(policy: &attest::Policy) -> Box<dyn attest::HostRegistry> {
+    let gcp = policy.providers.iter().any(|p| {
+        matches!(
+            p,
+            attest::Provider::Gcp {
+                host_registry: true,
+                ..
+            }
+        )
+    });
+    if gcp {
+        Box::new(attest::GcpRegistry::new())
+    } else {
+        Box::new(attest::NoRegistry)
+    }
+}
+
 pub fn now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

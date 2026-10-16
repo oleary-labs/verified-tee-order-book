@@ -79,7 +79,11 @@ pub fn signer_key(ctx: &Context, prev: &Announcement, next_start_ms: u64, s: &Li
     let policy: attest::Policy =
         serde_json::from_slice(&prev.custodian_policy).map_err(|e| format!("custodian policy: {e}"))?;
     let rd = rekey::report_data(ctx, s.node, &c.identity);
-    attest::verify(&c.evidence, &policy, &rd, next_start_ms / 1000).map_err(|e| format!("attestation: {e:?}"))?;
+    // Offline: this runs in pre-validation, which must not do I/O. A
+    // credential still needs t custodians' signatures on the link, and
+    // custodians check each other's keys with host provenance.
+    attest::verify_offline(&c.evidence, &policy, &rd, next_start_ms / 1000)
+        .map_err(|e| format!("attestation: {e:?}"))?;
     Ok(c.identity.clone())
 }
 
