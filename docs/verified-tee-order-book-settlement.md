@@ -158,6 +158,39 @@ With perps an account holds collateral and positions. Its value moves with mark 
   - the order of the insurance fund versus auto-deleveraging;
   - whether forced withdrawals may close positions or only take free collateral.
 
+### Cross-collateral debt and per-token solvency
+
+Found while building perps P1 (Dec 2026). With multi-asset collateral, an account can owe the settlement asset while holding only other tokens. The vault pays out per token, so the system can owe more of one token than the vault holds, even though no value is missing overall.
+
+**How it happens.** In P1, perps P&L settles in USDC. A loss beyond an account's free USDC becomes *cash debt*, backed by the account's other collateral (see the perps plan, P1).
+
+| | A | B | Vault holds |
+|---|---|---|---|
+| Deposits | BTC worth 9,000 | 10,000 USDC | 10,000 USDC, the BTC |
+| A's short loses 5,000 to B | owes 5,000 USDC; still holds the BTC | 15,000 USDC | unchanged |
+| B withdraws 15,000 USDC | | | owes 15,000 USDC, holds 10,000 |
+
+Nothing is missing: A's BTC in the vault covers A's debt. But it's the wrong token. Until something sells A's BTC for USDC inside the system, B's USDC claim exceeds the vault's USDC by A's debt. Net USDC deposits minus withdrawals goes negative, and the `audit` invariant inside `apply` now allows exactly that.
+
+**Why it matters.**
+
+- **The vault solvency check doesn't catch it.** Its `liabilities ≤ received − paid_out` per token ([loss of funds, control 1](verified-tee-order-book-loss-of-funds.md#1-solvency-checks-at-the-vault)) holds if debt counts as negative liability, because debt nets against B's claim. Counting only positive claims, it refuses the checkpoint instead.
+- **Withdrawal order decides who's short.** In normal operation the last USDC withdrawers wait. In exit mode they share a pro-rata haircut on USDC, while A exits with BTC it owes against.
+- **The debt can persist.** A stays above maintenance margin (equity 4,000 here), so nothing in P1, or in liquidation as P3 plans it, forces A's BTC to be sold.
+
+**Options.**
+
+1. **Cap each token's net outflow.** The state tracks, per token, deposits minus withdrawals: what the vault holds. A withdrawal that would take it below zero is rejected until debt is repaid. This is simple and deterministic, and it makes the vault check meaningful with positive claims only. But winners can be blocked, and a token running short invites a rush to withdraw first.
+2. **Convert debt automatically.** Once an account's debt passes a threshold, as an amount or as a share of its collateral, or after some time, `apply` sells its collateral on the spot book to repay the debt, in deterministic order. Binance's multi-assets mode does something similar ("auto-exchange" of negative balances). This needs spot liquidity in each collateral asset, and the sale's price impact falls on the debtor.
+3. **Settle debt in kind at exit.** The exit table nets each debtor's debt against its collateral at the checkpoint's marks, and pays creditors any USDC shortfall in the debtors' collateral tokens, pro rata. Value is preserved in exit mode, but winners receive tokens they didn't hold.
+4. **Accept the gap.** Rely on the exit-mode haircut. That's simplest, but it makes USDC creditors bear a cross-token timing risk they can't see.
+
+**Recommendation.**
+
+- **Adopt (1) as a hard invariant now:** no token's net outflow ever exceeds its deposits. This is the per-token form of the vault's solvency check, enforced inside `apply` as well as at the vault, with the vault checking positive claims only.
+- **Add (2) in P3**, so the cap rarely binds. Size its threshold so that conversion normally clears debt before winners' withdrawals reach the cap.
+- **Use (3) for exit mode only**, since no market is running there to convert debt.
+
 ## Privacy
 
 Everything that touches Ethereum is public: deposit and withdrawal amounts, tokens and addresses. A deposit names an account, so it links that account to an Ethereum address. Trading stays private; the edges don't. Mitigations to consider: deposits to one-time commitments instead of account IDs, and batching withdrawals per checkpoint, which the withdrawals root already does.
@@ -179,3 +212,4 @@ Everything that touches Ethereum is public: deposit and withdrawal amounts, toke
 - [ ] The challenge window that makes a checkpoint exit-eligible, and who may challenge.
 - [ ] Attestors: the custody set, or a separate deposit-attestor set?
 - [ ] When to adopt optimistic checkpoints, and who may challenge.
+- [ ] Cross-collateral debt: whether to adopt the per-token outflow cap and automatic debt conversion, and the conversion threshold (see Cross-collateral debt and per-token solvency).

@@ -315,6 +315,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 ## Open questions
 
 - [ ] Liquidation execution: into the book only, or a backstop liquidity provider after the book? This plan uses the book first, then the insurance fund, then ADL.
+- [ ] Cross-collateral debt: P1 lets an account owe the settlement asset while holding other collateral, so the vault can owe more of that token than it holds. The settlement doc recommends a per-token outflow cap now, and automatic conversion of debt past a threshold in P3 ([settlement: cross-collateral debt](verified-tee-order-book-settlement.md#cross-collateral-debt-and-per-token-solvency)).
 - [ ] Mark price for spot-collateral valuation: the index alone, or the same three-component median as the perp mark?
 - [ ] Per-block liquidation cap: a fixed count, or a time or work budget measured in deterministic units?
 - [ ] Speed bump default *N* per market, and whether it varies with block interval.

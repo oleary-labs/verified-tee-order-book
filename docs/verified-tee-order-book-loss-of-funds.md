@@ -67,6 +67,8 @@ These are a handful of storage reads and comparisons per token, cheap on the EVM
 
 **Perps note.** In perps, PnL across all accounts sums to zero before fees and funding, so total equity reconciles to collateral deposited, minus withdrawals, plus or minus fees, funding and insurance flows. The checkpoint must commit bad debt and the insurance fund explicitly, so the vault-side check stays meaningful when accounts go negative.
 
+**Cross-collateral debt (Dec 2026).** With multi-asset collateral, an account can owe the settlement asset while holding only other tokens. Its debt then nets against other accounts' claims in that token's `liabilities`. So check 2 passes even when the positive claims on a token exceed what the vault holds of it, and whoever withdraws last comes up short. The value isn't missing; it's in another token. Check 2 should therefore count positive claims only, with `apply` enforcing the same per-token limit on withdrawals. The analysis and options are in [Settlement: cross-collateral debt and per-token solvency](verified-tee-order-book-settlement.md#cross-collateral-debt-and-per-token-solvency).
+
 ### 2. Rate limits and delays
 
 Already in the settlement design; restated because they bound every remaining threat:
@@ -151,7 +153,7 @@ With all of the above:
 
 Ordered by value and dependency:
 
-- [ ] Specify checkpoint totals (`deposits_total`, per-token `liabilities`) and the vault's solvency checks; add matching invariants inside `apply`.
+- [ ] Specify checkpoint totals (`deposits_total`, per-token `liabilities`) and the vault's solvency checks; add matching invariants inside `apply`. Count positive claims only, and cap each token's net outflow at its deposits inside `apply` (cross-collateral debt; see control 1).
 - [ ] Define the privileged-action table and the exit window; build the timelock into the registry and vault from the start.
 - [ ] Split account key roles: trading keys and channels can't withdraw; destination allowlists with a delay.
 - [ ] Specify exit mode so it needs no TD: the exit root, where exit data lives, and how leaves stay private.
