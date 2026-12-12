@@ -116,23 +116,27 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P2: Oracle aggregation and mark price
 
+**Status: done (Dec 2026).** [Results](../bench/results/perps-p2/results.md).
+
 **Goal.** Mark prices that any replica can re-derive from the log, from signed per-source quotes.
 
 **Build**
 
-- **Per-source quotes.** `OracleUpdate` already carries `(oracle, market, price, publish_time, sig)`, verified in pre-validation. Keep it per source; don't sign aggregates. Each market's config lists its accepted sources and a minimum count.
+- **Per-source quotes.** `OracleUpdate` already carries `(oracle, market, price, publish_time, sig)`, verified in pre-validation. Keep it per source; don't sign aggregates. A separate admin action, `OracleConfig`, lists a market's sources and minimum count, its age and lag limits, the future-timestamp tolerance, the per-block clamp and the basis-EMA length. Perp markets need one to trade. Spot markets may have one; those without one keep a price set directly by any pinned oracle.
+- **Timing.** Quotes are recorded as they arrive, and checked: source, price range, future timestamp, and newer than the source's last quote. Aggregation runs once per block, *after* the block's inputs, against the block's BFT time. So every input in a block sees the mark the previous block set, and a quote can't move the mark for an order in the same block.
 - **Aggregation in `apply`.**
   - **Median:** median of the latest accepted price from each source; the mean of the two middle values for an even count.
   - **Minimum count:** with fewer than the minimum fresh sources, the market keeps its last price and is flagged stale.
   - **Rejections:** prices that are zero or out of range, and timestamps later than block time plus a small tolerance.
   - **Staleness:** relative to the freshest source in the market, in block time, never wall-clock time. A source more than a set interval behind the freshest is excluded. A source is also excluded once its latest quote is older than a maximum age measured against block time, so sources that freeze together still leave the market stale.
-  - **Clamps:** an optional per-block and per-window move limit.
+  - **Clamps:** an optional per-block move limit. A per-window limit waits until the P6 profiles show a need.
   - This follows the median-of-publishers convention (see Pyth aggregation and Chainlink OCR in References).
 - **Mark price.** The median of three components: the oracle index; the oracle index plus an EMA of (book mid − index); and the book mid. This follows Hyperliquid's published mark price construction (see References). The EMA updates once per block, with integer arithmetic.
+- **Stale markets.** On a stale mark, orders that would add to the account's worse side are rejected (`CONTEXT`). Reducing orders and cancels still work. P3 won't liquidate on a stale mark.
 - **Effects of a mark move.**
-  - The market leaf is rewritten. Position leaves are not, because unrealized P&L is derived from position plus mark.
+  - One `Oracle(market)` leaf holds the config, the latest quote per source, the index, the basis EMA, the mark and the stale flag. It's rewritten at most once per block. Position leaves are not, because unrealized P&L is derived from position plus mark.
   - No per-account work happens at the move itself. P3's liquidation check, which runs after the block's mark update, finds the accounts it put below maintenance.
-- **Collateral-price moves.** The same applies when a non-quote collateral asset's index moves.
+- **Collateral-price moves.** Collateral is priced by the *index*, not the three-part mark, since a spot market's own book mid would be easy to push around. The same applies when a non-quote collateral asset's index moves.
 
 **Gates**
 
@@ -318,7 +322,8 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 
 - [ ] Liquidation execution: into the book only, or a backstop liquidity provider after the book? This plan uses the book first, then the insurance fund, then ADL.
 - [ ] Cross-collateral debt: P1 lets an account owe the settlement asset while holding other collateral, so the vault can owe more of that token than it holds. The settlement doc recommends a per-token outflow cap now, and automatic conversion of debt past a threshold in P3 ([settlement: cross-collateral debt](verified-tee-order-book-settlement.md#cross-collateral-debt-and-per-token-solvency)).
-- [ ] Mark price for spot-collateral valuation: the index alone, or the same three-component median as the perp mark?
+- [x] Mark price for spot-collateral valuation: the index alone (decided in P2).
+- [ ] Publish marks, indexes and stale flags in the per-block market-data feed, as the privacy section intends. Not done in P2: it changes the feed format and its verification.
 - [ ] Per-block liquidation cap: a fixed count, or a time or work budget measured in deterministic units?
 - [ ] Speed bump default *N* per market, and whether it varies with block interval.
 - [ ] Whether fired stop and take-profit triggers and TWAP children should bypass the speed bump. Their timing is already fixed by the mark or the parent, but they are taker flow.

@@ -8,6 +8,8 @@
 //! 1. Mixed flow, perps against spot: same accounts, markets and order mix.
 //! 2. Place-and-cancel cost as positions per account grow.
 //! 3. The same with many more accounts.
+//! 4. Oracle quotes and the end-of-block oracle step, as sources and open
+//!    positions grow.
 
 use std::time::Instant;
 
@@ -19,6 +21,7 @@ use types::system::{
     AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
     OracleUpdate, PerpRisk, RiskTier,
 };
+
 
 const USDC: u16 = 0;
 const MID: u64 = 1_000;
@@ -111,6 +114,25 @@ impl Setup {
             }
         }
         (secs, leaves, accepted, fills)
+    }
+
+    /// Applies `blocks` empty blocks: only the end-of-block work. Returns
+    /// the seconds spent in `apply` and the leaf changes.
+    fn run_empty(&mut self, blocks: u64) -> (f64, usize) {
+        let (mut secs, mut leaves) = (0.0, 0);
+        for _ in 0..blocks {
+            self.h += 1;
+            let block = InputBlock {
+                height: self.h,
+                time_ns: 0,
+                inputs: Vec::new(),
+            };
+            let t = Instant::now();
+            let out = self.s.apply(&block).expect("next height");
+            secs += t.elapsed().as_secs_f64();
+            leaves += out.changes.len();
+        }
+        (secs, leaves)
     }
 
     /// `accounts` accounts with ample USDC (and base for spot asks), and
@@ -335,8 +357,72 @@ fn accounts_sweep() {
     }
 }
 
+/// Every account holds a position in each of `markets` markets; each
+/// market's oracle has `sources` sources. Blocks carry one quote per source
+/// per market. Returns µs per quote block, µs per quote, µs per empty block
+/// (the end-of-block step alone) and leaves changed per quote block.
+fn oracle_cost(accounts: u32, markets: u16, sources: u16, blocks: u64) -> (f64, f64, f64, f64) {
+    let mut t = with_positions(accounts, markets);
+    let configs: Vec<Input> = (0..markets)
+        .map(|m| {
+            t.admin(AdminAction::OracleConfig(OracleConfig {
+                market: m,
+                sources: (0..sources).collect(),
+                min_sources: (sources / 2 + 1) as u8,
+                max_age_ns: u64::MAX / 4,
+                max_lag_ns: u64::MAX / 4,
+                future_tolerance_ns: u64::MAX / 4,
+                max_move_bps: 300,
+                ema_blocks: 30,
+            }))
+        })
+        .collect();
+    t.run(configs, 100_000);
+    let mut rng = Rng::new(3);
+    let per_block = markets as usize * sources as usize;
+    let mut quotes = Vec::with_capacity(blocks as usize * per_block);
+    for b in 1..=blocks {
+        for m in 0..markets {
+            for src in 0..sources {
+                quotes.push(Input::Oracle(OracleUpdate {
+                    oracle: src,
+                    market: m,
+                    price_ticks: MID + rng.range(0, 10) - 5,
+                    publish_time_ns: b,
+                    sig: [0; 64],
+                }));
+            }
+        }
+    }
+    let (secs, leaves, accepted, _) = t.run(quotes, per_block);
+    assert_eq!(accepted, blocks as usize * per_block, "every quote accepted");
+    let (empty_secs, _) = t.run_empty(blocks);
+    let block_us = secs * 1e6 / blocks as f64;
+    let empty_us = empty_secs * 1e6 / blocks as f64;
+    (
+        block_us,
+        (block_us - empty_us) / per_block as f64,
+        empty_us,
+        leaves as f64 / blocks as f64,
+    )
+}
+
+fn oracle_sweep() {
+    let markets = 8u16;
+    println!("\n4. Oracle: {markets} markets, every account holding a position in each; one quote per source per market per block");
+    println!(
+        "   {:<10} {:<8} {:>16} {:>12} {:>18} {:>14}",
+        "accounts", "sources", "µs/quote block", "µs/quote", "µs/empty block", "leaves/block"
+    );
+    for (accounts, sources) in [(1_000u32, 3u16), (1_000, 9), (100_000, 3), (100_000, 9)] {
+        let (block, quote, empty, leaves) = oracle_cost(accounts, markets, sources, 2_000);
+        println!("   {accounts:<10} {sources:<8} {block:>16.2} {quote:>12.3} {empty:>18.2} {leaves:>14.1}");
+    }
+}
+
 fn main() {
     mixed_flow();
     positions_sweep();
     accounts_sweep();
+    oracle_sweep();
 }

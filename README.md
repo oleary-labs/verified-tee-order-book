@@ -36,7 +36,7 @@ Chunks 0–9 are in place:
     - a locked, reproducible TD image approved from its boot event log;
     - Google firmware endorsements, and a TCB policy on Intel's latest evaluation.
 
-Perps chunk P1 is in place: perp markets, positions, multi-asset collateral and cross margin in `apply`, with a per-token cap so the vault never owes more of a token than it holds ([results](bench/results/perps-p1/results.md)). The mark is a single oracle price until P2, and there is no liquidation until P3.
+Perps chunk P1 is in place: perp markets, positions, multi-asset collateral and cross margin in `apply`, with a per-token cap so the vault never owes more of a token than it holds ([results](bench/results/perps-p1/results.md)). P2 adds oracle aggregation: an index from the median of fresh sources, and a mark from the index, a basis EMA and the book, re-derivable from the log ([results](bench/results/perps-p2/results.md)). There is no liquidation until P3.
 
 End-to-end performance and a soak on GCP (chunk 10) are next, after the perps chunks.
 
