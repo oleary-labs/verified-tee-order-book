@@ -67,9 +67,12 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 **Build**
 
-- **Market kind.** `MarketConfig` gains a kind (spot or perp). Perp markets settle in a quote collateral asset and carry risk parameters: a tier table of `(notional ceiling, initial margin rate, maintenance margin rate)`, plus a maximum leverage. Tiered requirements follow the leverage-bracket convention (see Binance USD-M in References).
-- **Positions.** `Position { size: i64 lots, entry_notional: i128, funding_index_at_entry: i128 }` per `(account, perp market)`. A fill updates the position and realizes P&L on reduction, using the average-entry method.
-- **Collateral.** An account's collateral is its balances across assets. Each asset is valued at `oracle price × (1 − haircut)`, with the haircut set per asset in config. The quote collateral asset has a haircut of zero. This follows the multi-asset collateral convention (see Binance multi-assets mode and Bybit unified account collateral in References).
+- **Market kind.** A new admin action, `PerpMarket { config, risk }`, creates a perp market atomically; `MarketConfig` keeps its encoding and still changes any market's status. Perp markets settle in the one settlement asset, and carry a tier table of `(notional ceiling, initial margin rate, maintenance margin rate)`. Rates apply bracket by bracket, which equals the cumulative-offset form. The first tier's initial rate is the leverage cap (500 bps is 20×), so there's no separate maximum-leverage field. Tiered requirements follow the leverage-bracket convention (see Binance USD-M in References).
+- **Bounds.** Perp prices are at most 2^40 ticks, and order quantities and either side's exposure at most 2^48 lots. With ticks at most 2^24, every notional is below 2^112, so P&L, cost and requirements fit in `i128` with room to spare.
+- **Positions.** `Position { size: i64 lots, cost: i128 }` per `(account, perp market)`, where `cost` is the signed entry cost. A fill updates the position and realizes P&L on reduction, using the average-entry method. Rounding residue stays in the remaining cost, so the ledger is exact. Funding's entry index joins in P4.
+- **Collateral.** A second admin action, `Collateral { asset, haircut_bps, price }`, names the collateral assets. The settlement asset comes first, is set once, has no haircut and is worth its face value. Every other collateral asset is priced by the oracle price of a spot market quoting it in the settlement asset, less its haircut, rounded down and capped so it is never overvalued. Only the haircut may change later. An account's collateral is its *free* balances of these assets; spot locks don't count. This follows the multi-asset collateral convention (see Binance multi-assets mode and Bybit unified account collateral in References).
+- **Perps cash.** Realized P&L and fees move a per-account cash amount in the settlement asset. A gain first pays down any debt, and the rest goes to the free settlement balance. A loss comes out of the free settlement balance first, and the rest stays as cash: a debt, backed by the account's other collateral. So cash is never positive. Fills are zero-sum, so `Σ settlement balances + Σ cash − Σ entry cost = settlement supply`.
+- **Mark in P1.** The market's single oracle price, until P2 replaces it. A perp market rejects orders (`CONTEXT`) until it has one.
 - **Account equity and requirements.**
   - `equity = collateral value + Σ unrealized P&L − Σ pending funding`
   - `initial requirement = Σ_markets tier_im(|position + open-order exposure on the worse side|)`
@@ -79,11 +82,15 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - **What's cached:** for each account, its positions and, per market, the open-order exposure on the worse side. These change only when the account is touched.
   - **What's evaluated:** equity and requirements, at current marks and collateral prices, whenever they're needed. That's O(the account's positions and collateral assets): a few hundred integer operations at 200 positions.
   - **What's never done:** an order, cancel or fill never touches another account's data.
-- **Order checks.** A place succeeds only if `equity ≥ initial requirement` after the order's exposure is added. Otherwise it is rejected with `FUNDS`. A fill that would leave the account below maintenance margin is never rejected; it is caught by P3.
-- **Withdrawals.** A withdrawal of asset *a* succeeds only if the account stays above its initial requirement afterward. This matches the settlement doc's rule ([settlement: perps](verified-tee-order-book-settlement.md#ideas-perps-and-moving-balances)).
+- **Order checks.** Open-order exposure is valued at the mark.
+  - **Orders that don't add to the worse side always pass,** so an account below its initial margin can still reduce. Without this, a mark move could trap an account in its position.
+  - **Any other order** must keep the worse side within the market's last bracket, and leave `equity ≥ initial requirement` with the order's full quantity counted as resting. Otherwise it is rejected with `FUNDS`.
+  - **Past the last bracket:** a mark move can carry a position past it. The excess is charged at the last bracket's rates.
+  - **Fills are never rejected,** even one that leaves the account below maintenance margin; P3 catches that.
+- **Withdrawals and spot locks.** Once an account has a position, a resting perp order or a debt, a withdrawal or spot lock of a collateral asset succeeds only if the account keeps its initial margin afterward. This matches the settlement doc's rule ([settlement: perps](verified-tee-order-book-settlement.md#ideas-perps-and-moving-balances)).
 - **State leaves.**
-  - A new `Position(account, market)` leaf.
-  - The `Market` leaf gains mark price, funding index and open interest.
+  - New leaves: `Position(account, market)`, `Margin(account)` for cash, and `Collateral(asset)`.
+  - A perp market's `Market` leaf adds its tiers and open interest; spot market leaves encode as before. The mark is the oracle price already in the leaf; the funding index joins in P4.
   - The cached per-account state (position lists and open-order exposure) is not committed. It is derived from leaves and rebuilt on snapshot restore, and a restore test checks the rebuild matches.
 - **Spot unchanged.** Spot markets keep the lock-based path. A perp order and a spot order from the same account share collateral; spot locks reduce free collateral.
 
