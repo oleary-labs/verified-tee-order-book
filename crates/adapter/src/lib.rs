@@ -21,7 +21,10 @@ use borsh::BorshSerialize;
 use types::AccountId;
 use types::hash::{Domain, hash_parts};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
-use types::system::{AdminAction, ChannelPolicy, MarketConfig, MarketStatus};
+use types::system::{
+    AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, MarketConfig, MarketStatus, OracleUpdate, PerpRisk,
+    RiskTier,
+};
 use types::tx::Tx;
 use workload::{Fault, Op, PlaceKind, Workload};
 
@@ -249,9 +252,33 @@ pub fn wrong_epoch_public() -> crypto::envelope::EpochPublic {
     crypto::envelope::EpochSecret::derive(9, &[0x99; 32]).public()
 }
 
+/// Risk tiers for perps workloads: 5% initial and 2.5% maintenance up to
+/// 10^9 notional, then 10% and 5%.
+pub fn perp_risk() -> PerpRisk {
+    PerpRisk {
+        tiers: vec![
+            RiskTier {
+                notional_ceiling: 1_000_000_000,
+                initial_bps: 500,
+                maintenance_bps: 250,
+            },
+            RiskTier {
+                notional_ceiling: 1 << 100,
+                initial_bps: 1_000,
+                maintenance_bps: 500,
+            },
+        ],
+    }
+}
+
 /// Genesis as transactions: market configs and the channel policy (admin),
 /// one registration per account (account `i` is the `i`th registration), and
 /// one deposit per account balance. Signatures are zero placeholders.
+///
+/// For a perps profile, the quote asset is the settlement asset, every
+/// market is a perp, and an oracle update marks each at its initial mid.
+/// Those oracle updates carry no signature, so this genesis suits the state
+/// machine directly (`inputs::StateStage`), not pre-validation.
 pub fn genesis(w: &Workload) -> Vec<Tx> {
     let g = &w.header.genesis;
     let mut txs = Vec::new();
@@ -261,8 +288,16 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
         admin_seq += 1;
         crypto::client::admin(&TEST_CHAIN, &admin_key, admin_seq, action)
     };
+    let perps = w.header.config.profile.is_perps();
+    if perps {
+        txs.push(admin(AdminAction::Collateral(CollateralConfig {
+            asset: workload::QUOTE_ASSET,
+            haircut_bps: 0,
+            price: CollateralPrice::Settlement,
+        })));
+    }
     for m in &g.markets {
-        txs.push(admin(AdminAction::MarketConfig(MarketConfig {
+        let config = MarketConfig {
             market: m.id,
             base_asset: m.base_asset,
             quote_asset: m.quote_asset,
@@ -271,7 +306,15 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
             maker_fee_bps: GENESIS_FEES.0,
             taker_fee_bps: GENESIS_FEES.1,
             status: MarketStatus::Active,
-        })));
+        };
+        txs.push(admin(if perps {
+            AdminAction::PerpMarket {
+                config,
+                risk: perp_risk(),
+            }
+        } else {
+            AdminAction::MarketConfig(config)
+        }));
     }
     txs.push(admin(AdminAction::ChannelPolicy(DEFAULT_CHANNEL_POLICY)));
     for a in &g.accounts {
@@ -296,6 +339,17 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
                 amount,
                 deposit_id,
             ));
+        }
+    }
+    if perps {
+        for m in &g.markets {
+            txs.push(Tx::OracleUpdate(OracleUpdate {
+                oracle: 0,
+                market: m.id,
+                price_ticks: m.initial_mid_ticks,
+                publish_time_ns: 0,
+                sig: [0; 64],
+            }));
         }
     }
     txs

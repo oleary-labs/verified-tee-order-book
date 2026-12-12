@@ -34,6 +34,7 @@ pub fn genesis_inputs(w: &Workload) -> Vec<Input> {
             Tx::RegisterAccount(r) => Input::RegisterAccount(r),
             Tx::Deposit(d) => Input::Deposit(d),
             Tx::Admin(a) => Input::Admin(a),
+            Tx::OracleUpdate(o) => Input::Oracle(o),
             other => panic!("unexpected genesis tx {other:?}"),
         })
         .collect()

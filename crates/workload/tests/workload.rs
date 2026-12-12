@@ -32,7 +32,7 @@ fn golden_log_digests() {
     );
 }
 
-const GOLDEN: [(Profile, &str); 10] = [
+const GOLDEN: [(Profile, &str); 11] = [
     (
         Profile::MarketMaker,
         "603680f395a5b3712c2b4fe320574eb370182ed6d88dd095d1e1e5150e439133",
@@ -72,6 +72,10 @@ const GOLDEN: [(Profile, &str); 10] = [
     (
         Profile::Adversarial,
         "a629d9b7a1f706a105511956d878247a1667460533c87db3614703749091909e",
+    ),
+    (
+        Profile::PerpsMixed,
+        "dac7e2638912659f3c57d29b367ca8ac60c847b4a4d62599c4195b27067e435f",
     ),
 ];
 
@@ -303,4 +307,13 @@ fn mutated_logs_never_panic_and_accepted_logs_are_canonical() {
     }
     // The trailer checksum should reject essentially every mutation.
     assert!(accepted <= 3, "{accepted} mutated logs accepted");
+}
+
+/// Perps-mixed is Mixed's order flow on perp markets, so the two compare directly.
+#[test]
+fn perps_mixed_has_mixeds_entries() {
+    let mixed = generate(&small(Profile::Mixed)).unwrap();
+    let perps = generate(&small(Profile::PerpsMixed)).unwrap();
+    assert_eq!(mixed.entries, perps.entries);
+    assert_eq!(mixed.header.genesis, perps.header.genesis);
 }

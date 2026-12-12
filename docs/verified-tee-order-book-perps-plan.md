@@ -63,6 +63,8 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P1: Perps ledger and cross margin
 
+**Status: done (Dec 12, 2026).** [Results](../bench/results/perps-p1/results.md).
+
 **Goal.** Positions and a cross-margin check on every order, at a cost that depends only on the account's own positions, never on the number of accounts.
 
 **Build**

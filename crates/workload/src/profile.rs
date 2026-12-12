@@ -26,10 +26,14 @@ pub enum Profile {
     MaxBlocks,
     /// Mixed, with 10% of entries carrying a fault.
     Adversarial,
+    /// Mixed's order flow on perp markets (perps plan, P1). The entries are
+    /// identical to Mixed's for the same seed; only the genesis differs, so
+    /// the two compare directly.
+    PerpsMixed,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 10] = [
+    pub const ALL: [Profile; 11] = [
         Profile::MarketMaker,
         Profile::Taker,
         Profile::Mixed,
@@ -40,6 +44,7 @@ impl Profile {
         Profile::Whale,
         Profile::MaxBlocks,
         Profile::Adversarial,
+        Profile::PerpsMixed,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -54,7 +59,13 @@ impl Profile {
             Profile::Whale => "whale",
             Profile::MaxBlocks => "max-blocks",
             Profile::Adversarial => "adversarial",
+            Profile::PerpsMixed => "perps-mixed",
         }
+    }
+
+    /// Whether the profile's markets are perps.
+    pub fn is_perps(&self) -> bool {
+        matches!(self, Profile::PerpsMixed)
     }
 
     pub(crate) fn params(&self) -> Params {
@@ -93,7 +104,7 @@ impl Profile {
                 },
                 ..mixed
             },
-            Profile::Mixed => mixed,
+            Profile::Mixed | Profile::PerpsMixed => mixed,
             Profile::Burst => Params {
                 burst: Some(Burst {
                     period_ns: 10 * SEC,

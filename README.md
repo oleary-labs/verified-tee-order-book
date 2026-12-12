@@ -10,6 +10,8 @@ A private, verifiable limit order book: matching runs deterministically inside I
 - [Settlement on Ethereum (proposal)](docs/verified-tee-order-book-settlement.md)
 - [Host provenance (proposal)](docs/verified-tee-order-book-provenance.md)
 - [Loss of funds: threat model and controls (proposal)](docs/verified-tee-order-book-loss-of-funds.md)
+- [Perps risk and realistic load plan](docs/verified-tee-order-book-perps-plan.md)
+- [Perps risk transparency and loss absorption](docs/perps-risk-transparency-and-loss-absorption.md)
 - [TEE practice: Confidential Space, dstack, ethrex (Oct 16)](docs/research-tee-practice.md)
 - [KMS design research (Oct 7)](docs/research-kms-design.md)
 - [KMS identity spike: LMS end to end](docs/research-kms-identity-spike.md)
@@ -34,7 +36,9 @@ Chunks 0–9 are in place:
     - a locked, reproducible TD image approved from its boot event log;
     - Google firmware endorsements, and a TCB policy on Intel's latest evaluation.
 
-End-to-end performance and a soak on GCP (chunk 10) are next.
+Perps chunk P1 is in place: perp markets, positions, multi-asset collateral and cross margin in `apply`, with a per-token cap so the vault never owes more of a token than it holds ([results](bench/results/perps-p1/results.md)). The mark is a single oracle price until P2, and there is no liquidation until P3.
+
+End-to-end performance and a soak on GCP (chunk 10) are next, after the perps chunks.
 
 ## Branches and CI
 

@@ -681,6 +681,7 @@ fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
         max_entries: 200_000,
     };
     let (mut apply_ns, mut commit_ns, mut inputs) = (0u128, 0u128, 0usize);
+    let (mut accepted, mut fills) = (0usize, 0usize);
     let mut per_block: Vec<(usize, usize, f64, f64)> = Vec::new();
     for item in LogBlocks::new(LogReader::open(bytes.as_slice())?, rule) {
         let (h, block) = item.map_err(|e| e.to_string())?;
@@ -693,6 +694,10 @@ fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
         let c = t.elapsed();
         apply_ns += a.as_nanos();
         commit_ns += c.as_nanos();
+        for o in out.outcomes.iter().filter(|o| o.index != state::BLOCK_LEVEL) {
+            accepted += usize::from(o.status == state::Status::Accepted);
+            fills += o.effects.iter().filter(|e| matches!(e, state::Effect::Fill { .. })).count();
+        }
         inputs += input.inputs.len();
         per_block.push((
             input.inputs.len(),
@@ -726,6 +731,10 @@ fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
         "change set:  {ratio:.2} leaves per input; per block p50 {} max {}",
         changes[changes.len() / 2],
         changes[changes.len() - 1]
+    );
+    println!(
+        "outcomes:    {:.1}% accepted, {fills} fills",
+        accepted as f64 * 100.0 / inputs.max(1) as f64
     );
     Ok(())
 }
