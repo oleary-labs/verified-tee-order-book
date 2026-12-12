@@ -108,7 +108,8 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 - `apply` throughput for perps mixed flow, against spot mixed flow at the same arrival rate.
 - Per-input cost of the margin check, as a function of positions per account (1, 10, 50, 200). Expect it to be linear and small.
-- The same check at 10k and 1M accounts. Expect no difference.
+- The same check at 10k and 1M accounts. Expect the margin evaluation itself not to change. The whole input will slow somewhat as larger maps miss cache, as spot does; that's the hot-path work in P6's decision, not margin work.
+- An early read, before the P6 profiles: `cargo run --release -p state --example perps_bench`.
 - Change-set leaves per input.
 
 ## Chunk P2: Oracle aggregation and mark price
