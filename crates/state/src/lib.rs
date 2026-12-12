@@ -1416,7 +1416,7 @@ impl State {
     }
 }
 
-fn open_lots(s: &mut Slot, side: Side) -> &mut u64 {
+pub(crate) fn open_lots(s: &mut Slot, side: Side) -> &mut u64 {
     match side {
         Side::Bid => &mut s.bids,
         Side::Ask => &mut s.asks,

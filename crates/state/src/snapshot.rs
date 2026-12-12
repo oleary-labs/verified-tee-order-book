@@ -21,11 +21,14 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use merkle::{Blinding, Namespace, Tree, state_key};
 use types::hash::{Hash32, ProtocolHash};
 use types::order::Side;
-use types::system::{ChannelPolicy, KeySchedule, MarketConfig, NotarySetChange};
+use types::system::{
+    ChannelPolicy, CollateralConfig, CollateralPrice, KeySchedule, MarketConfig, NotarySetChange, PerpRisk,
+};
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 use crate::commit::{Committer, StateChanges, namespace, subtree};
-use crate::{Account, Balance, Channel, Leaf, Lock, Market, OrderKey, State, Window};
+use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Perp, Slot};
+use crate::{Account, Balance, Channel, Leaf, Lock, Market, OrderKey, State, Window, open_lots};
 
 /// One committed leaf.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -226,7 +229,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=7).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=10).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -376,10 +379,46 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         s.balances.insert(k, Balance { free, locked });
     }
 
+    for l in by_ns(Namespace::Collateral) {
+        let asset: AssetId = de(&l.id, "collateral ID")?;
+        let (haircut_bps, price): (u16, CollateralPrice) = de(&l.value, "collateral leaf")?;
+        if haircut_bps >= 10_000 {
+            return Err(malformed("collateral haircut"));
+        }
+        if price == CollateralPrice::Settlement {
+            if haircut_bps != 0 || s.settlement.replace(asset).is_some() {
+                return Err(malformed("settlement asset with a haircut, or more than one"));
+            }
+        }
+        s.collateral.insert(
+            asset,
+            CollateralConfig {
+                asset,
+                haircut_bps,
+                price,
+            },
+        );
+    }
+
     let mut next_seqs = BTreeMap::new();
     for l in by_ns(Namespace::Market) {
         let id: MarketId = de(&l.id, "market ID")?;
-        let (config, oracle_price, next_seq): (MarketConfig, Option<u64>, u64) = de(&l.value, "market leaf")?;
+        // A spot market's leaf, or a perp market's with its risk state appended.
+        let (config, oracle_price, next_seq, perp) =
+            match borsh::from_slice::<(MarketConfig, Option<u64>, u64)>(&l.value) {
+                Ok((c, o, n)) => (c, o, n, None),
+                Err(_) => {
+                    let (c, o, n, risk, open_interest): (MarketConfig, Option<u64>, u64, PerpRisk, u64) =
+                        de(&l.value, "market leaf")?;
+                    risk.validate().map_err(malformed)?;
+                    if Some(c.quote_asset) != s.settlement
+                        || o.is_some_and(|p| !(1..=MAX_PERP_PRICE_TICKS).contains(&p))
+                    {
+                        return Err(malformed("perp market off the settlement asset, or mark out of range"));
+                    }
+                    (c, o, n, Some(Perp { risk, open_interest }))
+                }
+            };
         if config.market != id {
             return Err(malformed("market leaf under the wrong ID"));
         }
@@ -395,8 +434,7 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                 config,
                 book: Book::new(id, fees),
                 oracle_price,
-                // Perps state is restored in chunk P1, step 3.
-                perp: None,
+                perp,
             },
         );
     }
@@ -406,11 +444,8 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         let (market, k): (MarketId, OrderKey) = de(&l.id, "order ID")?;
         let (side, price_ticks, qty_lots, expiry_height, seq, lock): (u8, u64, u64, u32, u64, u128) =
             de(&l.value, "order leaf")?;
-        let cfg = &s
-            .markets
-            .get(&market)
-            .ok_or(malformed("order in an unknown market"))?
-            .config;
+        let mk = s.markets.get(&market).ok_or(malformed("order in an unknown market"))?;
+        let (cfg, is_perp) = (&mk.config, mk.perp.is_some());
         let (side, asset) = match side {
             0 => (Side::Bid, cfg.quote_asset),
             1 => (Side::Ask, cfg.base_asset),
@@ -419,7 +454,14 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         if k.account as usize >= s.accounts.len() || s.resting.insert(k, market).is_some() {
             return Err(malformed("order for an unknown account, or in two markets"));
         }
-        s.locks.insert(k, Lock { asset, amount: lock });
+        // Perp orders lock nothing.
+        if is_perp {
+            if lock != 0 {
+                return Err(malformed("perp order with a lock"));
+            }
+        } else {
+            s.locks.insert(k, Lock { asset, amount: lock });
+        }
         resting.entry(market).or_default().push(Resting {
             order: OrderRef {
                 account: k.account,
@@ -464,6 +506,78 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     }
     if keys.len() != s.channels.len() {
         return Err(malformed("key for a channel that isn't open"));
+    }
+
+    for l in by_ns(Namespace::Position) {
+        let (account, market): (AccountId, MarketId) = de(&l.id, "position ID")?;
+        let (size, cost): (i64, i128) = de(&l.value, "position leaf")?;
+        let perp = s.markets.get(&market).is_some_and(|m| m.perp.is_some());
+        if !perp || account as usize >= s.accounts.len() || size == 0 || size.unsigned_abs() > MAX_PERP_LOTS {
+            return Err(malformed("position in an unknown perp market or account, flat, or too large"));
+        }
+        s.slots.insert(
+            (account, market),
+            Slot {
+                size,
+                cost,
+                ..Slot::default()
+            },
+        );
+    }
+    for l in by_ns(Namespace::Margin) {
+        let account: AccountId = de(&l.id, "margin ID")?;
+        let cash: i128 = de(&l.value, "margin leaf")?;
+        if account as usize >= s.accounts.len() || cash >= 0 {
+            return Err(malformed("cash for an unknown account, or not a debt"));
+        }
+        s.cash.insert(account, cash);
+    }
+    // Collateral priced by a market needs a spot market quoting it in the
+    // settlement asset.
+    for c in s.collateral.values() {
+        if let CollateralPrice::Market(m) = c.price {
+            let ok = s.markets.get(&m).is_some_and(|mk| {
+                mk.perp.is_none() && mk.config.base_asset == c.asset && Some(mk.config.quote_asset) == s.settlement
+            });
+            if !ok || s.settlement.is_none() {
+                return Err(malformed("collateral priced by an unsuitable market"));
+            }
+        }
+    }
+    // Resting perp orders, and what each account's slot counts of them.
+    for (&id, m) in &s.markets {
+        if m.perp.is_none() {
+            continue;
+        }
+        for r in m.book.orders() {
+            let k = OrderKey {
+                account: r.order.account,
+                id: r.order.id,
+            };
+            s.perp_orders.insert(k, (r.side, r.qty_lots));
+            let slot = s.slots.entry((k.account, id)).or_default();
+            let open = open_lots(slot, r.side);
+            *open = open
+                .checked_add(r.qty_lots)
+                .ok_or(malformed("resting perp lots overflow"))?;
+        }
+    }
+    // Open interest as recorded: long lots, which must equal short lots.
+    for (&id, m) in &s.markets {
+        let Some(p) = &m.perp else { continue };
+        let (mut long, mut short) = (0u128, 0u128);
+        for (&(_, mid), slot) in &s.slots {
+            if mid == id {
+                if slot.size > 0 {
+                    long += slot.size as u128;
+                } else {
+                    short += slot.size.unsigned_abs() as u128;
+                }
+            }
+        }
+        if long != short || long != p.open_interest as u128 {
+            return Err(malformed("open interest doesn't match positions"));
+        }
     }
 
     for l in by_ns(Namespace::Deposit) {
@@ -515,6 +629,9 @@ impl State {
         all.extend(self.channels.keys().map(|c| Leaf::Channel(*c)));
         all.push(Leaf::Global);
         all.extend(self.deposits.iter().map(|d| Leaf::Deposit(*d)));
+        all.extend(self.slots.keys().map(|(a, m)| Leaf::Position(*a, *m)));
+        all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
+        all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
         all
     }
 }

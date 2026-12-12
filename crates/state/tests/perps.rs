@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use merkle::Blinding;
+use state::snapshot::{Image, rebuild_state, restore};
 use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
@@ -76,20 +78,35 @@ struct T {
     admin: u64,
     deposit: u64,
     supply: BTreeMap<u16, u128>,
+    committer: Committer,
+    image: Image,
+    /// Every block, its output and the state root after it.
+    log: Vec<(InputBlock, BlockOutput, [u8; 32])>,
+}
+
+fn blinding() -> Blinding {
+    Blinding::new([7; 32])
 }
 
 impl T {
     /// Accounts 0 and 1 hold 10,000 USDC; account 2 holds 100 BTC (worth
     /// 9,000 as collateral at 100 with a 10% haircut). ETH marks at 1,000.
-    fn new() -> Self {
-        let mut t = T {
+    fn empty() -> Self {
+        T {
             s: State::new(),
             h: 0,
             nonce: BTreeMap::new(),
             admin: 0,
             deposit: 0,
             supply: BTreeMap::new(),
-        };
+            committer: Committer::new(blinding()),
+            image: Image::new(),
+            log: Vec::new(),
+        }
+    }
+
+    fn new() -> Self {
+        let mut t = T::empty();
         let mut g = vec![];
         for i in 0..3u8 {
             g.push(Input::RegisterAccount(RegisterAccount {
@@ -192,14 +209,15 @@ impl T {
     /// Applies a block, audits, and returns the per-input statuses.
     fn block(&mut self, inputs: Vec<Input>) -> Vec<Status> {
         self.h += 1;
-        let out = self
-            .s
-            .apply(&InputBlock {
-                height: self.h,
-                time_ns: 0,
-                inputs,
-            })
-            .unwrap();
+        let block = InputBlock {
+            height: self.h,
+            time_ns: 0,
+            inputs,
+        };
+        let out = self.s.apply(&block).unwrap();
+        let root = self.committer.commit(self.h, &out.changes).state_root;
+        self.image.apply(self.h, &out.changes);
+        self.log.push((block, out.clone(), root));
         // Withdrawals leave the supply.
         for o in &out.outcomes {
             for e in &o.effects {
@@ -403,14 +421,7 @@ fn perp_orders_need_a_mark_and_sane_prices() {
 
 #[test]
 fn perps_admin_rules() {
-    let mut fresh = T {
-        s: State::new(),
-        h: 0,
-        nonce: BTreeMap::new(),
-        admin: 0,
-        deposit: 0,
-        supply: BTreeMap::new(),
-    };
+    let mut fresh = T::empty();
     // No perp market or priced collateral before the settlement asset.
     let p = fresh.admin(AdminAction::PerpMarket {
         config: perp(PERP, 0, 0),
@@ -485,4 +496,86 @@ fn perps_admin_rules() {
     }));
     let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1);
     assert_eq!(t.block(vec![halt, b]), [OK, R(Code::Context)]);
+}
+
+/// Positions, debt, resting perp orders and collateral, restored from the
+/// image at every height: the restored replica must produce the same
+/// outputs and roots for every later block.
+#[test]
+fn restored_perps_state_replays_identically() {
+    let mut t = T::new();
+    let resting = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 20);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Limit, 1_000, 50);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_000, 50);
+    let maker = t.place(1, FEES, Side::Ask, OrderKind::Limit, 1_010, 5);
+    assert_eq!(t.block(vec![resting, bid, ask, maker]), [OK; 4]);
+    assert_eq!(t.block(vec![oracle(PERP, 1_100), oracle(SPOT, 90)]), [OK, OK]);
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_100, 30);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Ioc, 1_100, 30);
+    let taker = t.place(0, FEES, Side::Bid, OrderKind::Ioc, 1_010, 5);
+    assert_eq!(t.block(vec![ask, bid, taker]), [OK; 3]);
+    assert!(t.s.cash(2) < 0, "account 2 is in debt");
+    let w = t.withdraw(2, BTC, 10);
+    let c = t.order(0, OrderBody::CancelAll { market: PERP });
+    assert_eq!(t.block(vec![w, c, oracle(PERP, 1_050)]), [OK; 3]);
+
+    // Replay the whole log once, keeping an image, and restore at each height.
+    let mut original = State::new();
+    let mut committer: Committer = Committer::new(blinding());
+    let mut image = Image::new();
+    for (i, (block, out, root)) in t.log.iter().enumerate() {
+        assert_eq!(&original.apply(block).unwrap(), out);
+        assert_eq!(committer.commit(block.height, &out.changes).state_root, *root);
+        image.apply(block.height, &out.changes);
+        let r = restore(blinding(), &image.to_state_image(), root, 2).unwrap();
+        let (mut state, mut c) = (r.state, r.committer);
+        for (block, out, root) in &t.log[i + 1..] {
+            let got = state.apply(block).unwrap();
+            assert_eq!(&got, out, "height {}", block.height);
+            assert_eq!(c.commit(block.height, &got.changes).state_root, *root);
+        }
+        state.audit(&t.supply);
+    }
+}
+
+/// Cross-checks the root can't make: a restored image must describe a
+/// state `apply` could have produced.
+#[test]
+fn inconsistent_perps_images_are_refused() {
+    let mut t = T::new();
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Limit, 1_000, 50);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_000, 50);
+    assert_eq!(t.block(vec![bid, ask]), [OK, OK]);
+    let good = t.image.to_state_image();
+    assert!(rebuild_state(&good).is_ok());
+    let ns = |n: merkle::Namespace| n as u8;
+    let tamper = |f: &dyn Fn(&mut state::snapshot::ImageLeaf) -> bool| {
+        let mut img = good.clone();
+        assert!(img.leaves.iter_mut().any(|l| f(l)), "nothing tampered");
+        rebuild_state(&img).is_err()
+    };
+    // Account 0's long grows by one lot: open interest no longer matches.
+    assert!(tamper(&|l| {
+        if l.ns == ns(merkle::Namespace::Position) && l.id == borsh::to_vec(&(0u32, PERP)).unwrap() {
+            l.value = borsh::to_vec(&(51i64, 51_000i128)).unwrap();
+            return true;
+        }
+        false
+    }));
+    // A position in the spot market.
+    assert!(tamper(&|l| {
+        if l.ns == ns(merkle::Namespace::Position) {
+            l.id = borsh::to_vec(&(0u32, SPOT)).unwrap();
+            return true;
+        }
+        false
+    }));
+    // A second settlement asset.
+    assert!(tamper(&|l| {
+        if l.ns == ns(merkle::Namespace::Collateral) && l.id == borsh::to_vec(&BTC).unwrap() {
+            l.value = borsh::to_vec(&(0u16, CollateralPrice::Settlement)).unwrap();
+            return true;
+        }
+        false
+    }));
 }
