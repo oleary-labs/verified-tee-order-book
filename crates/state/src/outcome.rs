@@ -137,6 +137,16 @@ pub enum Effect {
     CollateralConfigured {
         asset: AssetId,
     },
+    /// A quote recorded for a market with an oracle config; it moves the
+    /// index and mark at the end of the block.
+    OracleQuote {
+        market: MarketId,
+        oracle: u16,
+        price_ticks: u64,
+    },
+    OracleConfigured {
+        market: MarketId,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of the block-level

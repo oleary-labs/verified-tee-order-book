@@ -144,6 +144,50 @@ pub struct CollateralConfig {
     pub price: CollateralPrice,
 }
 
+/// Sources a market's oracle may list.
+pub const MAX_ORACLE_SOURCES: usize = 32;
+
+/// How a market's index and mark are derived from per-source oracle quotes
+/// (perps plan, P2). Aggregation runs once per block, after the block's
+/// inputs, against the block's BFT time.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OracleConfig {
+    pub market: MarketId,
+    /// Pinned oracle indexes whose quotes count, ascending.
+    pub sources: Vec<u16>,
+    /// With fewer fresh sources than this, the market is stale and keeps
+    /// its last index.
+    pub min_sources: u8,
+    /// A quote older than this, against block time, isn't fresh.
+    pub max_age_ns: u64,
+    /// A quote further than this behind the freshest source's isn't fresh.
+    pub max_lag_ns: u64,
+    /// Quotes timestamped later than block time plus this are rejected.
+    pub future_tolerance_ns: u64,
+    /// The index may move at most this far per block; 0 for no limit.
+    pub max_move_bps: u16,
+    /// The mark's basis EMA moves `1 / ema_blocks` of the way each block.
+    pub ema_blocks: u32,
+}
+
+impl OracleConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.sources.is_empty() || self.sources.len() > MAX_ORACLE_SOURCES {
+            return Err("source count out of range");
+        }
+        if self.sources.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("sources not ascending");
+        }
+        if self.min_sources == 0 || self.min_sources as usize > self.sources.len() {
+            return Err("minimum source count out of range");
+        }
+        if self.ema_blocks == 0 || self.max_move_bps > 10_000 {
+            return Err("EMA length or move limit out of range");
+        }
+        Ok(())
+    }
+}
+
 /// Order channel collection policy (see the design doc).
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChannelPolicy {
@@ -164,6 +208,9 @@ pub enum AdminAction {
     /// Adds a collateral asset or changes its haircut. The settlement asset
     /// comes first, and is set once.
     Collateral(CollateralConfig),
+    /// Sets or replaces a market's oracle aggregation. Perp markets need one
+    /// before they accept orders.
+    OracleConfig(OracleConfig),
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`

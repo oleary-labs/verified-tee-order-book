@@ -6,7 +6,7 @@ use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{ChannelOrder, Order, OrderBody, OrderId, SideKind};
 use types::system::{
     AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus,
-    NotaryInfo, NotarySetChange, OracleUpdate, PerpRisk, RiskTier,
+    NotaryInfo, NotarySetChange, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 /// Markets 0–3 are usually spot and 4–7 usually perps, but admin txs may
@@ -129,7 +129,7 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
             } else {
                 *admin_seq + 1
             };
-            let action = match r.below(8) {
+            let action = match r.below(10) {
                 0 => AdminAction::ChannelPolicy(ChannelPolicy {
                     max_lifetime_blocks: r.below(400) as u32,
                     idle_timeout_blocks: r.below(200) as u32,
@@ -139,8 +139,10 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
                     let m = r.below(4) as u16;
                     AdminAction::MarketConfig(config(r, m))
                 },
+                // Configs on IDs 4–7 change perp markets' status; early on they
+                // would claim those IDs as spot markets first, so wait.
                 4 => {
-                    let m = r.below(8) as u16;
+                    let m = if h < 500 { r.below(4) } else { r.below(8) } as u16;
                     AdminAction::MarketConfig(config(r, m))
                 },
                 // Usually asset 0 as the settlement asset, so perp markets
@@ -161,13 +163,18 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
                         },
                     },
                 }),
-                _ => {
+                6 | 7 => {
                     let m = 4 + r.below(4) as u16;
+                    // Created active; later configs change the status.
                     AdminAction::PerpMarket {
-                        config: config(r, m),
+                        config: MarketConfig {
+                            status: MarketStatus::Active,
+                            ..config(r, m)
+                        },
                         risk: risk(r),
                     }
                 }
+                _ => AdminAction::OracleConfig(oracle_config(r)),
             };
             Input::Admin(AdminTx {
                 seq,
@@ -180,7 +187,8 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
             oracle: 0,
             market: r.below(9) as u16,
             price_ticks: if r.below(4) == 0 { r.next_u64() } else { r.range(80, 120) },
-            publish_time_ns: 0,
+            // Usually newer than the source's last quote; sometimes not.
+            publish_time_ns: h * 1_000 + r.below(1_000),
             sig: [0; 64],
         }),
         _ => Input::NotarySetChange(NotarySetChange {
@@ -221,5 +229,27 @@ fn config(r: &mut Rng, market: u16) -> MarketConfig {
         maker_fee_bps: r.below(20) as i16 - 10,
         taker_fee_bps: r.below(20) as u16,
         status,
+    }
+}
+
+/// Usually one or two sources that stay fresh; sometimes invalid, or strict
+/// enough to go stale.
+fn oracle_config(r: &mut Rng) -> OracleConfig {
+    let sources: Vec<u16> = match r.below(4) {
+        0 => vec![0, 1],
+        1 => vec![1, 0],
+        _ => vec![0],
+    };
+    let long = u64::MAX / 4;
+    OracleConfig {
+        // Usually one of the IDs perp markets get.
+        market: if r.below(4) == 0 { r.below(9) as u16 } else { 4 + r.below(4) as u16 },
+        min_sources: if r.below(10) == 0 { 3 } else { 1 },
+        max_age_ns: if r.below(5) == 0 { r.below(5_000) } else { long },
+        max_lag_ns: if r.below(5) == 0 { r.below(5_000) } else { long },
+        future_tolerance_ns: long,
+        max_move_bps: if r.below(2) == 0 { 0 } else { r.below(12_000) as u16 },
+        ema_blocks: r.below(40) as u32,
+        sources,
     }
 }

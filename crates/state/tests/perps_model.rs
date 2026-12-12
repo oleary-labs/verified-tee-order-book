@@ -19,8 +19,8 @@ use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
-    PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
+    OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -309,6 +309,8 @@ struct Run {
     recent: Vec<Vec<u64>>,
     supply: BTreeMap<u16, i128>,
     stats: BTreeMap<&'static str, u64>,
+    /// Publish time of the next quote: each is newer than the last.
+    quote_ns: u64,
 }
 
 impl Run {
@@ -348,6 +350,7 @@ impl Run {
             recent: vec![Vec::new(); ACCOUNTS as usize],
             supply: BTreeMap::new(),
             stats: BTreeMap::new(),
+            quote_ns: 0,
         };
         let mut g: Vec<Input> = (0..ACCOUNTS)
             .map(|i| {
@@ -382,6 +385,18 @@ impl Run {
                 config: perp_config(m),
                 risk: PerpRisk { tiers: tiers() },
             }));
+            // One source, never stale, EMA too slow to move: the mark is the
+            // latest quote. (The aggregation rules have their own gates.)
+            g.push(r.admin(AdminAction::OracleConfig(OracleConfig {
+                market: m,
+                sources: vec![0],
+                min_sources: 1,
+                max_age_ns: u64::MAX / 4,
+                max_lag_ns: u64::MAX / 4,
+                future_tolerance_ns: u64::MAX / 4,
+                max_move_bps: 0,
+                ema_blocks: u32::MAX,
+            })));
         }
         let mut rng = Rng::new(seed);
         for a in 0..ACCOUNTS {
@@ -541,11 +556,12 @@ impl Run {
                 let p = self.m.marks.get(&m).copied().unwrap_or(100);
                 (m, (p + rng.range(0, 12)).saturating_sub(6).clamp(20, 400))
             };
+            self.quote_ns += 1;
             Input::Oracle(OracleUpdate {
                 oracle: 0,
                 market,
                 price_ticks: price,
-                publish_time_ns: 0,
+                publish_time_ns: self.quote_ns,
                 sig: [0; 64],
             })
         } else if roll < 90 {

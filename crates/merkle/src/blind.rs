@@ -27,6 +27,8 @@ pub enum Namespace {
     Margin = 9,
     /// `asset`: a collateral asset's haircut and price source.
     Collateral = 10,
+    /// `market`: oracle config, latest quote per source, index, basis EMA, mark.
+    Oracle = 11,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

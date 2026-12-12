@@ -16,8 +16,8 @@ use state::{Effect, Input, InputBlock, State, Status};
 use types::account::RegisterAccount;
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
-    PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
+    OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -146,6 +146,18 @@ impl Setup {
             } else {
                 AdminAction::MarketConfig(config)
             }));
+            if perp {
+                g.push(t.admin(AdminAction::OracleConfig(OracleConfig {
+                    market: m,
+                    sources: vec![0],
+                    min_sources: 1,
+                    max_age_ns: u64::MAX / 4,
+                    max_lag_ns: u64::MAX / 4,
+                    future_tolerance_ns: u64::MAX / 4,
+                    max_move_bps: 0,
+                    ema_blocks: 30,
+                })));
+            }
             g.push(Input::Oracle(OracleUpdate {
                 oracle: 0,
                 market: m,

@@ -17,6 +17,7 @@
 
 mod commit;
 pub mod input;
+mod oracle;
 pub mod outcome;
 mod perp;
 pub mod snapshot;
@@ -34,6 +35,8 @@ use types::system::{
     AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, KeySchedule, MarketConfig, MarketStatus,
     NotarySetChange,
 };
+
+use oracle::Oracle;
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 pub use commit::{Committer, StateChanges, StateRoots};
@@ -69,10 +72,32 @@ struct Account {
 struct Market {
     config: MarketConfig,
     book: Book,
-    /// The mark, for a perp market (a single oracle until chunk P2).
+    /// The price set directly by any pinned oracle, for a spot market
+    /// without an [`Oracle`]. Unused once a market has one.
     oracle_price: Option<u64>,
     /// Present for a perp market.
     perp: Option<Perp>,
+    /// Oracle aggregation, if configured. Perp markets need one to trade.
+    oracle: Option<Oracle>,
+}
+
+impl Market {
+    /// The mark: the oracle's, or the directly set price.
+    fn mark(&self) -> Option<u64> {
+        match &self.oracle {
+            Some(o) => o.mark,
+            None => self.oracle_price,
+        }
+    }
+
+    /// The index, which prices collateral: the oracle's, or the directly
+    /// set price.
+    fn index(&self) -> Option<u64> {
+        match &self.oracle {
+            Some(o) => o.index,
+            None => self.oracle_price,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +129,7 @@ enum Leaf {
     Position(AccountId, MarketId),
     Margin(AccountId),
     Collateral(AssetId),
+    Oracle(MarketId),
 }
 
 /// What one block did.
@@ -281,6 +307,24 @@ impl State {
         self.margin_with(account, None)
     }
 
+    /// A market's mark: its oracle's, or the price set directly.
+    pub fn mark(&self, market: MarketId) -> Option<u64> {
+        self.markets.get(&market)?.mark()
+    }
+
+    /// A market's index, which prices collateral.
+    pub fn index(&self, market: MarketId) -> Option<u64> {
+        self.markets.get(&market)?.index()
+    }
+
+    /// Whether a market's oracle has too few fresh sources.
+    pub fn is_stale(&self, market: MarketId) -> bool {
+        self.markets
+            .get(&market)
+            .and_then(|m| m.oracle.as_ref())
+            .is_some_and(|o| o.stale)
+    }
+
     /// Long lots in a perp market, which equal short lots.
     pub fn open_interest(&self, market: MarketId) -> Option<u64> {
         self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
@@ -333,7 +377,7 @@ impl State {
         }
         for (i, input) in block.inputs.iter().enumerate() {
             let mut effects = Vec::new();
-            let status = match self.apply_input(h, input, &mut effects) {
+            let status = match self.apply_input(h, block.time_ns, input, &mut effects) {
                 Ok(()) => Status::Accepted,
                 Err(code) => Status::Rejected(code),
             };
@@ -343,6 +387,7 @@ impl State {
                 effects,
             });
         }
+        self.aggregate_oracles(block.time_ns);
         Ok(BlockOutput {
             height: h,
             outcomes,
@@ -393,7 +438,7 @@ impl State {
         MarketData { markets }
     }
 
-    fn apply_input(&mut self, h: Height, input: &Input, fx: &mut Vec<Effect>) -> Result<(), Code> {
+    fn apply_input(&mut self, h: Height, now_ns: u64, input: &Input, fx: &mut Vec<Effect>) -> Result<(), Code> {
         match input {
             Input::Rejected(code) => Err(*code),
             Input::Order(o) => {
@@ -448,15 +493,30 @@ impl State {
             }
             Input::Oracle(o) => {
                 let m = self.markets.get_mut(&o.market).ok_or(Code::Context)?;
-                if m.perp.is_some() && !(1..=MAX_PERP_PRICE_TICKS).contains(&o.price_ticks) {
-                    return Err(Code::Invalid);
+                match &mut m.oracle {
+                    // Recorded now; it moves the index and mark at the end of the block.
+                    Some(oracle) => {
+                        oracle
+                            .quote(o.oracle, o.price_ticks, o.publish_time_ns, now_ns)
+                            .map_err(|_| Code::Invalid)?;
+                        self.dirty.insert(Leaf::Oracle(o.market));
+                        fx.push(Effect::OracleQuote {
+                            market: o.market,
+                            oracle: o.oracle,
+                            price_ticks: o.price_ticks,
+                        });
+                    }
+                    // A perp market is priced only through its oracle config.
+                    None if m.perp.is_some() => return Err(Code::Context),
+                    None => {
+                        m.oracle_price = Some(o.price_ticks);
+                        self.dirty.insert(Leaf::Market(o.market));
+                        fx.push(Effect::OraclePrice {
+                            market: o.market,
+                            price_ticks: o.price_ticks,
+                        });
+                    }
                 }
-                m.oracle_price = Some(o.price_ticks);
-                self.dirty.insert(Leaf::Market(o.market));
-                fx.push(Effect::OraclePrice {
-                    market: o.market,
-                    price_ticks: o.price_ticks,
-                });
                 Ok(())
             }
             Input::NotarySetChange(n) => {
@@ -796,13 +856,18 @@ impl State {
             return Err(Code::Book);
         }
         let mk = &self.markets[&market];
-        let mark = mk.oracle_price.ok_or(Code::Context)?;
+        let oracle = mk.oracle.as_ref().ok_or(Code::Context)?;
+        let mark = oracle.mark.ok_or(Code::Context)?;
         let before = self.slots.get(&(account, market)).copied().unwrap_or_default();
         let mut after = before;
         *open_lots(&mut after, side) += qty_lots;
         let worse = after.worse_side();
         if worse <= before.worse_side() {
             return Ok(());
+        }
+        // On a stale mark, only orders that don't add exposure are allowed.
+        if oracle.stale {
+            return Err(Code::Context);
         }
         let per_lot = mark as u128 * mk.config.tick_size as u128;
         let risk = &mk.perp.as_ref().expect("perp market").risk;
@@ -842,7 +907,7 @@ impl State {
                 CollateralPrice::Settlement => collateral_value(free, 1, 1, 1, 0),
                 CollateralPrice::Market(id) => {
                     let mk = &self.markets[&id];
-                    mk.oracle_price.map_or(0, |p| {
+                    mk.index().map_or(0, |p| {
                         collateral_value(free, p, mk.config.tick_size, mk.config.lot_size, c.haircut_bps)
                     })
                 }
@@ -852,7 +917,7 @@ impl State {
         let mut add = |market: MarketId, s: &Slot| {
             let mk = &self.markets[&market];
             let risk = &mk.perp.as_ref().expect("slot in a perp market").risk;
-            let per_lot = mk.oracle_price.unwrap_or(0) as u128 * mk.config.tick_size as u128;
+            let per_lot = mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128;
             m.equity = m.equity.saturating_add(s.unrealized(per_lot));
             m.initial = m
                 .initial
@@ -1129,6 +1194,7 @@ impl State {
                                 book,
                                 oracle_price: None,
                                 perp: None,
+                                oracle: None,
                             },
                         );
                     }
@@ -1161,6 +1227,7 @@ impl State {
                             risk: risk.clone(),
                             open_interest: 0,
                         }),
+                        oracle: None,
                     },
                 );
                 self.dirty.insert(Leaf::Market(config.market));
@@ -1195,8 +1262,37 @@ impl State {
                 self.dirty.insert(Leaf::Collateral(c.asset));
                 fx.push(Effect::CollateralConfigured { asset: c.asset });
             }
+            AdminAction::OracleConfig(c) => {
+                let m = self.markets.get_mut(&c.market).ok_or(Code::Invalid)?;
+                c.validate().map_err(|_| Code::Invalid)?;
+                match &mut m.oracle {
+                    Some(o) => o.reconfigure(c.clone()),
+                    None => {
+                        m.oracle = Some(Oracle::new(c.clone()));
+                        // The directly set price no longer applies.
+                        if m.oracle_price.take().is_some() {
+                            self.dirty.insert(Leaf::Market(c.market));
+                        }
+                    }
+                }
+                self.dirty.insert(Leaf::Oracle(c.market));
+                fx.push(Effect::OracleConfigured { market: c.market });
+            }
         }
         Ok(())
+    }
+
+    /// End of block: every market with an oracle derives its index, basis
+    /// EMA and mark from the quotes so far, the book and block time.
+    fn aggregate_oracles(&mut self, now_ns: u64) {
+        for (&id, m) in self.markets.iter_mut() {
+            if let Some(o) = &mut m.oracle {
+                let best = (m.book.best_bid(), m.book.best_ask());
+                if o.aggregate(now_ns, best) {
+                    self.dirty.insert(Leaf::Oracle(id));
+                }
+            }
+        }
     }
 
     /// Block-level channel collection: hard expiry every block, idle sweep
@@ -1307,6 +1403,14 @@ impl State {
             Leaf::Collateral(asset) => {
                 let c = &self.collateral[&asset];
                 (Namespace::Collateral, enc(&asset), Some(enc(&(c.haircut_bps, c.price))))
+            }
+            Leaf::Oracle(m) => {
+                let o = self.markets[&m].oracle.as_ref().expect("oracle leaf for a configured market");
+                (
+                    Namespace::Oracle,
+                    enc(&m),
+                    Some(enc(&(&o.config, o.quote_list(), o.index, o.stale, o.ema, o.mark))),
+                )
             }
             Leaf::Channel(id) => {
                 let v = self.channels.get(&id).map(|c| {

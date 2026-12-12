@@ -2,6 +2,7 @@
 //! positions, P&L, margin decisions, debt and collateral.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use merkle::Blinding;
 use state::snapshot::{Image, rebuild_state, restore};
@@ -9,8 +10,8 @@ use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
-    PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
+    OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -133,6 +134,9 @@ impl T {
             config: perp(FEES, -1, 4),
             risk: risk(),
         }));
+        for m in [PERP, FEES] {
+            g.push(t.admin(AdminAction::OracleConfig(one_source(m))));
+        }
         g.push(oracle(SPOT, 100));
         g.push(oracle(PERP, 1_000));
         g.push(oracle(FEES, 1_000));
@@ -209,9 +213,10 @@ impl T {
     /// Applies a block, audits, and returns the per-input statuses.
     fn block(&mut self, inputs: Vec<Input>) -> Vec<Status> {
         self.h += 1;
+        // One second of BFT time per block.
         let block = InputBlock {
             height: self.h,
-            time_ns: 0,
+            time_ns: self.h * 1_000_000_000,
             inputs,
         };
         let out = self.s.apply(&block).unwrap();
@@ -239,12 +244,30 @@ impl T {
     }
 }
 
+/// One source, no staleness, no clamp, and an EMA too slow to move: the
+/// mark is the latest quote, from the end of the block that carries it.
+fn one_source(market: u16) -> OracleConfig {
+    OracleConfig {
+        market,
+        sources: vec![0],
+        min_sources: 1,
+        max_age_ns: u64::MAX / 4,
+        max_lag_ns: u64::MAX / 4,
+        future_tolerance_ns: u64::MAX / 4,
+        max_move_bps: 0,
+        ema_blocks: u32::MAX,
+    }
+}
+
+/// Each quote is newer than the last, as a source's must be.
+static QUOTE_TIME: AtomicU64 = AtomicU64::new(1);
+
 fn oracle(market: u16, price_ticks: u64) -> Input {
     Input::Oracle(OracleUpdate {
         oracle: 0,
         market,
         price_ticks,
-        publish_time_ns: 0,
+        publish_time_ns: QUOTE_TIME.fetch_add(1, Ordering::Relaxed),
         sig: [0; 64],
     })
 }
@@ -435,8 +458,13 @@ fn perp_orders_need_a_mark_and_sane_prices() {
         risk: risk(),
     });
     assert_eq!(t.block(vec![new]), [OK]);
+    // A perp market without an oracle config can't be priced or traded.
     let b = t.place(0, 7, Side::Bid, OrderKind::Limit, 900, 1);
-    assert_eq!(t.block(vec![b]), [R(Code::Context)]);
+    assert_eq!(t.block(vec![b, oracle(7, 100)]), [R(Code::Context), R(Code::Context)]);
+    // Configured but not yet quoted: still no mark.
+    let c = t.admin(AdminAction::OracleConfig(one_source(7)));
+    let b = t.place(0, 7, Side::Bid, OrderKind::Limit, 900, 1);
+    assert_eq!(t.block(vec![c, b]), [OK, R(Code::Context)]);
     assert_eq!(t.block(vec![oracle(7, 0), oracle(7, MAX_PERP_PRICE_TICKS + 1)]), [
         R(Code::Invalid),
         R(Code::Invalid)
@@ -604,4 +632,39 @@ fn inconsistent_perps_images_are_refused() {
         }
         false
     }));
+}
+
+/// Quotes in a block move the mark only at its end: every order in the
+/// block is checked against the mark the previous block set.
+#[test]
+fn quotes_take_effect_at_the_end_of_the_block() {
+    let mut t = T::new();
+    // 100 lots at mark 1,000 is exactly account 0's 10,000 of initial margin.
+    let up = oracle(PERP, 1_001);
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 100);
+    assert_eq!(t.block(vec![up, b]), [OK, OK]);
+    assert_eq!(t.s.mark(PERP), Some(1_001));
+    // At 1,001 the same order no longer fits.
+    let c = t.order(0, OrderBody::CancelAll { market: PERP });
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 100);
+    assert_eq!(t.block(vec![c, b]), [OK, R(Code::Funds)]);
+}
+
+/// A market whose sources go quiet is stale: orders that add exposure are
+/// refused, while reducing and cancelling still work.
+#[test]
+fn a_stale_market_only_allows_reducing() {
+    let mut t = T::new();
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 10);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    let quiet = t.admin(AdminAction::OracleConfig(OracleConfig {
+        max_age_ns: 1,
+        ..one_source(PERP)
+    }));
+    assert_eq!(t.block(vec![ask, bid, quiet]), [OK, OK, OK]);
+    assert!(t.s.is_stale(PERP));
+    assert_eq!(t.s.mark(PERP), Some(1_000), "the last mark holds");
+    let more = t.place(0, PERP, Side::Bid, OrderKind::Limit, 990, 1);
+    let less = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_010, 4);
+    assert_eq!(t.block(vec![more, less]), [R(Code::Context), OK]);
 }

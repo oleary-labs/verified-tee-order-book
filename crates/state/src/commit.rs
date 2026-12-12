@@ -69,7 +69,13 @@ pub(crate) fn subtree(ns: u8) -> usize {
             0
         }
         n if n == Namespace::Order as u8 => 1,
-        n if n == Namespace::Market as u8 || n == Namespace::Global as u8 || n == Namespace::Collateral as u8 => 2,
+        n if n == Namespace::Market as u8
+            || n == Namespace::Global as u8
+            || n == Namespace::Collateral as u8
+            || n == Namespace::Oracle as u8 =>
+        {
+            2
+        }
         _ => 3,
     }
 }
@@ -131,6 +137,7 @@ pub(crate) fn namespace(ns: u8) -> Namespace {
         8 => Namespace::Position,
         9 => Namespace::Margin,
         10 => Namespace::Collateral,
+        11 => Namespace::Oracle,
         _ => unreachable!("unknown namespace {ns}"),
     }
 }

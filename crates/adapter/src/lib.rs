@@ -22,8 +22,8 @@ use types::AccountId;
 use types::hash::{Domain, hash_parts};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, MarketConfig, MarketStatus, OracleUpdate, PerpRisk,
-    RiskTier,
+    AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, MarketConfig, MarketStatus, OracleConfig,
+    OracleUpdate, PerpRisk, RiskTier,
 };
 use types::tx::Tx;
 use workload::{Fault, Op, PlaceKind, Workload};
@@ -271,12 +271,29 @@ pub fn perp_risk() -> PerpRisk {
     }
 }
 
+/// The oracle config for perps workloads: one source (pinned oracle 0) that
+/// never goes stale, and a 30-block basis EMA, so the mark follows the book
+/// slowly from the genesis quote.
+pub fn perp_oracle(market: u16) -> OracleConfig {
+    OracleConfig {
+        market,
+        sources: vec![0],
+        min_sources: 1,
+        max_age_ns: u64::MAX / 4,
+        max_lag_ns: u64::MAX / 4,
+        future_tolerance_ns: u64::MAX / 4,
+        max_move_bps: 0,
+        ema_blocks: 30,
+    }
+}
+
 /// Genesis as transactions: market configs and the channel policy (admin),
 /// one registration per account (account `i` is the `i`th registration), and
 /// one deposit per account balance. Signatures are zero placeholders.
 ///
 /// For a perps profile, the quote asset is the settlement asset, every
-/// market is a perp, and an oracle update marks each at its initial mid.
+/// market is a perp with an oracle config, and a quote marks each at its
+/// initial mid.
 /// Those oracle updates carry no signature, so this genesis suits the state
 /// machine directly (`inputs::StateStage`), not pre-validation.
 pub fn genesis(w: &Workload) -> Vec<Tx> {
@@ -315,6 +332,9 @@ pub fn genesis(w: &Workload) -> Vec<Tx> {
         } else {
             AdminAction::MarketConfig(config)
         }));
+        if perps {
+            txs.push(admin(AdminAction::OracleConfig(perp_oracle(m.id))));
+        }
     }
     txs.push(admin(AdminAction::ChannelPolicy(DEFAULT_CHANNEL_POLICY)));
     for a in &g.accounts {

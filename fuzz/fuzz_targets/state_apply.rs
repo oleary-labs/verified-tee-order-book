@@ -8,8 +8,8 @@ use libfuzzer_sys::fuzz_target;
 use state::{Effect, Input, InputBlock, State, Status};
 use types::account::RegisterAccount;
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
-    PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
+    OracleUpdate, PerpRisk, RiskTier,
 };
 
 /// Markets 0 and 1 are spot; 2 and 3 are perps settling in asset 0, which
@@ -24,6 +24,21 @@ fn config(m: u16) -> MarketConfig {
         maker_fee_bps: -1,
         taker_fee_bps: 3,
         status: MarketStatus::Active,
+    }
+}
+
+/// Sources 0 and 1, either enough; a few seconds of freshness, so fuzzed
+/// quotes and block times can make a market stale.
+fn oracle(market: u16) -> OracleConfig {
+    OracleConfig {
+        market,
+        sources: vec![0, 1],
+        min_sources: 1,
+        max_age_ns: 5_000_000_000,
+        max_lag_ns: 5_000_000_000,
+        future_tolerance_ns: 1_000_000_000,
+        max_move_bps: 500,
+        ema_blocks: 8,
     }
 }
 
@@ -44,6 +59,8 @@ fn genesis() -> (State, BTreeMap<u16, i128>) {
         AdminAction::Collateral(CollateralConfig { asset: 1, haircut_bps: 1_000, price: CollateralPrice::Market(0) }),
         AdminAction::PerpMarket { config: config(2), risk: PerpRisk { tiers: tiers.clone() } },
         AdminAction::PerpMarket { config: config(3), risk: PerpRisk { tiers } },
+        AdminAction::OracleConfig(oracle(2)),
+        AdminAction::OracleConfig(oracle(3)),
     ];
     for (i, action) in actions.into_iter().enumerate() {
         inputs.push(Input::Admin(AdminTx { seq: i as u64 + 1, action, sig: [0; 64] }));
@@ -68,7 +85,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(blocks) = borsh::from_slice::<Vec<Vec<Input>>>(data) else { return };
     let (mut s, mut supply) = genesis();
     for (i, inputs) in blocks.into_iter().take(64).enumerate() {
-        let out = s.apply(&InputBlock { height: i as u64 + 2, time_ns: 0, inputs }).unwrap();
+        // One second per block, so markets go stale unless fuzzed quotes keep them fresh.
+        let h = i as u64 + 2;
+        let out = s.apply(&InputBlock { height: h, time_ns: h * 1_000_000_000, inputs }).unwrap();
         for r in out.outcomes.iter().filter(|r| r.status == Status::Accepted) {
             for e in &r.effects {
                 match *e {

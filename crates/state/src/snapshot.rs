@@ -22,11 +22,13 @@ use merkle::{Blinding, Namespace, Tree, state_key};
 use types::hash::{Hash32, ProtocolHash};
 use types::order::Side;
 use types::system::{
-    ChannelPolicy, CollateralConfig, CollateralPrice, KeySchedule, MarketConfig, NotarySetChange, PerpRisk,
+    ChannelPolicy, CollateralConfig, CollateralPrice, KeySchedule, MarketConfig, NotarySetChange, OracleConfig,
+    PerpRisk,
 };
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 use crate::commit::{Committer, StateChanges, namespace, subtree};
+use crate::oracle::Oracle;
 use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Perp, Slot};
 use crate::{Account, Balance, Channel, Leaf, Lock, Market, OrderKey, State, Window, open_lots};
 
@@ -229,7 +231,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=10).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=11).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -435,8 +437,38 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                 book: Book::new(id, fees),
                 oracle_price,
                 perp,
+                oracle: None,
             },
         );
+    }
+
+    for l in by_ns(Namespace::Oracle) {
+        let id: MarketId = de(&l.id, "oracle ID")?;
+        type OracleLeaf = (OracleConfig, Vec<(u16, u64, u64)>, Option<u64>, bool, i128, Option<u64>);
+        let (config, quotes, index, stale, ema, mark): OracleLeaf = de(&l.value, "oracle leaf")?;
+        let m = s.markets.get_mut(&id).ok_or(malformed("oracle for an unknown market"))?;
+        config.validate().map_err(malformed)?;
+        let in_range = |p: u64| (1..=MAX_PERP_PRICE_TICKS).contains(&p);
+        if config.market != id
+            || m.oracle_price.is_some()
+            || quotes.windows(2).any(|w| w[0].0 >= w[1].0)
+            || quotes
+                .iter()
+                .any(|q| config.sources.binary_search(&q.0).is_err() || !in_range(q.1))
+            || index.is_some_and(|p| !in_range(p))
+            || mark.is_some_and(|p| !in_range(p))
+            || mark.is_some() != index.is_some()
+        {
+            return Err(malformed("oracle leaf inconsistent with its market or config"));
+        }
+        m.oracle = Some(Oracle {
+            config,
+            quotes: quotes.into_iter().map(|(src, p, t)| (src, (p, t))).collect(),
+            index,
+            stale,
+            ema,
+            mark,
+        });
     }
 
     let mut resting: BTreeMap<MarketId, Vec<Resting>> = BTreeMap::new();
@@ -661,6 +693,12 @@ impl State {
         all.extend(self.slots.keys().map(|(a, m)| Leaf::Position(*a, *m)));
         all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
         all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
+        all.extend(
+            self.markets
+                .iter()
+                .filter(|(_, m)| m.oracle.is_some())
+                .map(|(id, _)| Leaf::Oracle(*id)),
+        );
         all
     }
 }
