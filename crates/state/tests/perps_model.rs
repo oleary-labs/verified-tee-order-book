@@ -12,9 +12,12 @@
 //! `PERPS_MODEL_INPUTS` sets inputs per seed, over 3 seeds (default 30,000;
 //! the plan's gate is millions in total, for example 1,000,000).
 
+mod oracle_ref;
+
 use std::collections::BTreeMap;
 
 use detrand::Rng;
+use oracle_ref::RefOracle;
 use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
@@ -67,11 +70,38 @@ fn perp_config(market: u16) -> MarketConfig {
     }
 }
 
-/// The model: marks and positions it tracks itself.
+const SEC: u64 = 1_000_000_000;
+
+/// Three sources, two of which must be fresh; a source may lie or go quiet.
+fn oracle_config(market: u16) -> OracleConfig {
+    OracleConfig {
+        market,
+        sources: vec![0, 1, 2],
+        min_sources: 2,
+        max_age_ns: 200 * SEC,
+        max_lag_ns: 150 * SEC,
+        future_tolerance_ns: 2 * SEC,
+        max_move_bps: 300,
+        ema_blocks: 8,
+    }
+}
+
+/// What margin decides for a perp order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Pass,
+    /// Rejected `FUNDS`.
+    Funds,
+    /// Adds exposure on a stale mark: rejected `CONTEXT`.
+    Stale,
+}
+
+/// The model: marks and positions it derives itself.
 #[derive(Default)]
 struct Model {
-    /// Perp mark (ticks) per market, and the spot price of BTC.
-    marks: BTreeMap<u16, u64>,
+    /// Each perp market's oracle, aggregated by the reference aggregator.
+    oracles: BTreeMap<u16, RefOracle>,
+    /// BTC's spot price, set directly (its market has no oracle config).
     btc_price: Option<u64>,
     /// `(size, cost)` per (account, perp market).
     positions: BTreeMap<(u32, u16), (i128, i128)>,
@@ -88,6 +118,10 @@ struct ModelMargin {
 }
 
 impl Model {
+    fn mark(&self, market: u16) -> Option<u64> {
+        self.oracles.get(&market).and_then(|o| o.mark)
+    }
+
     fn tick(market: u16) -> u128 {
         perp_config(market).tick_size as u128
     }
@@ -172,7 +206,7 @@ impl Model {
             if size == 0 && bids == 0 && asks == 0 {
                 continue;
             }
-            let per_lot = self.marks.get(&m).copied().unwrap_or(0) as u128 * Self::tick(m);
+            let per_lot = self.mark(m).unwrap_or(0) as u128 * Self::tick(m);
             equity += size * per_lot as i128 - cost;
             let worse = (size + bids as i128).unsigned_abs().max((size - asks as i128).unsigned_abs());
             initial += Self::requirement(worse * per_lot, true);
@@ -197,13 +231,14 @@ impl Model {
             || !self.open_of(account).is_empty()
     }
 
-    /// The margin verdict for a perp order: `Some(true)` if margin allows
-    /// it, `Some(false)` for `FUNDS`, `None` if something else decides.
-    fn perp_order(&self, s: &State, account: u32, market: u16, side: Side, price: u64, qty: u64) -> Option<bool> {
+    /// The margin verdict for a perp order, or `None` if something else
+    /// decides it (an out-of-range order, or no mark yet).
+    fn perp_order(&self, s: &State, account: u32, market: u16, side: Side, price: u64, qty: u64) -> Option<Verdict> {
         if price > MAX_PERP_PRICE_TICKS || qty > MAX_PERP_LOTS {
             return None;
         }
-        let mark = *self.marks.get(&market)?;
+        let oracle = self.oracles.get(&market)?;
+        let mark = oracle.mark?;
         let (size, _) = self.positions.get(&(account, market)).copied().unwrap_or((0, 0));
         let (bids, asks) = self.open_of(account).get(&market).copied().unwrap_or((0, 0));
         let worse = |b: u128, a: u128| (size + b as i128).unsigned_abs().max((size - a as i128).unsigned_abs());
@@ -213,13 +248,17 @@ impl Model {
             Side::Ask => worse(bids, asks + qty as u128),
         };
         if after <= before {
-            return Some(true);
+            return Some(Verdict::Pass);
+        }
+        if oracle.stale {
+            return Some(Verdict::Stale);
         }
         let last = tiers().last().unwrap().notional_ceiling;
         if after > MAX_PERP_LOTS as u128 || after * mark as u128 * Self::tick(market) > last {
-            return Some(false);
+            return Some(Verdict::Funds);
         }
-        Some(Self::meets_initial(&self.margin(s, account, Some((market, side, qty)), None)))
+        let m = self.margin(s, account, Some((market, side, qty)), None);
+        Some(if Self::meets_initial(&m) { Verdict::Pass } else { Verdict::Funds })
     }
 
     /// A withdrawal's outcome: the free balance must cover it, the vault
@@ -385,18 +424,8 @@ impl Run {
                 config: perp_config(m),
                 risk: PerpRisk { tiers: tiers() },
             }));
-            // One source, never stale, EMA too slow to move: the mark is the
-            // latest quote. (The aggregation rules have their own gates.)
-            g.push(r.admin(AdminAction::OracleConfig(OracleConfig {
-                market: m,
-                sources: vec![0],
-                min_sources: 1,
-                max_age_ns: u64::MAX / 4,
-                max_lag_ns: u64::MAX / 4,
-                future_tolerance_ns: u64::MAX / 4,
-                max_move_bps: 0,
-                ema_blocks: u32::MAX,
-            })));
+            g.push(r.admin(AdminAction::OracleConfig(oracle_config(m))));
+            r.m.oracles.insert(m, RefOracle::new(oracle_config(m)));
         }
         let mut rng = Rng::new(seed);
         for a in 0..ACCOUNTS {
@@ -410,21 +439,28 @@ impl Run {
     /// Applies one block, updates the model, and checks every account.
     fn apply(&mut self, inputs: Vec<Input>) -> Vec<OutcomeRecord> {
         self.h += 1;
+        // One second of BFT time per block.
+        let now = self.h * SEC;
         let out = self
             .s
             .apply(&InputBlock {
                 height: self.h,
-                time_ns: 0,
+                time_ns: now,
                 inputs: inputs.clone(),
             })
             .unwrap();
         for rec in out.outcomes.iter().filter(|o| o.index != BLOCK_LEVEL) {
-            if rec.status == Status::Accepted {
-                if let Input::Oracle(o) = &inputs[rec.index as usize] {
-                    if o.market == SPOT {
+            if let Input::Oracle(o) = &inputs[rec.index as usize] {
+                if o.market == SPOT {
+                    if rec.status == Status::Accepted {
                         self.m.btc_price = Some(o.price_ticks);
-                    } else {
-                        self.m.marks.insert(o.market, o.price_ticks);
+                    }
+                } else {
+                    let r = self.m.oracles.get_mut(&o.market).expect("perp market's oracle");
+                    let ok = r.quote(o.oracle, o.price_ticks, o.publish_time_ns, now);
+                    assert_eq!(ok, rec.status == Status::Accepted, "quote (height {})", self.h);
+                    if !ok {
+                        self.count("quote rejected");
                     }
                 }
             }
@@ -436,6 +472,22 @@ impl Run {
                 }
             }
             self.m.observe(&rec.effects);
+        }
+        // The end-of-block oracle step, from quotes, block time and the book.
+        for m in PERPS {
+            let book = self.s.book(m).expect("perp market");
+            let r = self.m.oracles.get_mut(&m).expect("perp market's oracle");
+            r.end_block(now, book.best_bid(), book.best_ask());
+            let want = (r.index, r.mark, r.stale);
+            assert_eq!(
+                (self.s.index(m), self.s.mark(m), self.s.is_stale(m)),
+                want,
+                "oracle, market {m}, height {}",
+                self.h
+            );
+            if want.2 {
+                self.count("perp market stale at a block's end");
+            }
         }
         self.m.refresh_open(&self.s);
         // The full audit walks all state; the model's checks below run every input.
@@ -474,7 +526,7 @@ impl Run {
     fn step(&mut self, rng: &mut Rng) {
         let a = rng.below(ACCOUNTS as u64) as u32;
         let roll = rng.below(100);
-        let mut prediction: Option<(&'static str, bool)> = None;
+        let mut prediction: Option<Verdict> = None;
         let mut withdrawal: Option<Status> = None;
         // An account with many resting orders cancels its oldest, as a real
         // one would; this also keeps each input's cost flat over long runs.
@@ -494,7 +546,7 @@ impl Run {
             let side = if rng.below(2) == 0 { Side::Bid } else { Side::Ask };
             let kind = [OrderKind::Limit, OrderKind::Limit, OrderKind::Ioc, OrderKind::PostOnly][rng.below(4) as usize];
             let stp = [Stp::CancelTaker, Stp::CancelMaker, Stp::CancelBoth][rng.below(3) as usize];
-            let mark = self.m.marks.get(&m).copied().unwrap_or(100);
+            let mark = self.m.mark(m).unwrap_or(100);
             let price = match rng.below(50) {
                 0 => MAX_PERP_PRICE_TICKS + 1,
                 1 => 0,
@@ -505,9 +557,7 @@ impl Run {
                 1 => rng.range(300, 2_000),
                 _ => rng.range(1, 60),
             };
-            if let Some(v) = self.m.perp_order(&self.s, a, m, side, price, qty) {
-                prediction = Some(("perp order", v));
-            }
+            prediction = self.m.perp_order(&self.s, a, m, side, price, qty);
             let n = self.next_nonce(a);
             let r = &mut self.recent[a as usize];
             r.push(n);
@@ -547,23 +597,45 @@ impl Run {
                 },
             })
         } else if roll < 83 {
-            // Marks walk; BTC's price walks too.
-            let (market, price) = if rng.below(3) == 0 {
+            if rng.below(3) == 0 {
+                // BTC's price walks; its market sets it directly.
                 let p = self.m.btc_price.unwrap_or(80);
-                (SPOT, (p + rng.range(0, 16)).saturating_sub(8).clamp(10, 300))
+                self.quote_ns += 1;
+                Input::Oracle(OracleUpdate {
+                    oracle: 0,
+                    market: SPOT,
+                    price_ticks: (p + rng.range(0, 16)).saturating_sub(8).clamp(10, 300),
+                    publish_time_ns: self.quote_ns,
+                    sig: [0; 64],
+                })
             } else {
+                // A perp source quotes around the index. Sometimes it lies,
+                // sends an unusable price, or sends a late, very old or
+                // future-dated quote.
                 let m = PERPS[rng.below(2) as usize];
-                let p = self.m.marks.get(&m).copied().unwrap_or(100);
-                (m, (p + rng.range(0, 12)).saturating_sub(6).clamp(20, 400))
-            };
-            self.quote_ns += 1;
-            Input::Oracle(OracleUpdate {
-                oracle: 0,
-                market,
-                price_ticks: price,
-                publish_time_ns: self.quote_ns,
-                sig: [0; 64],
-            })
+                let base = self.m.oracles[&m].index.unwrap_or(100);
+                let price = match rng.below(30) {
+                    0..=3 => base * 3,
+                    4..=6 => (base / 3).max(1),
+                    7 => 0,
+                    8 => MAX_PERP_PRICE_TICKS + 1,
+                    _ => (base + rng.range(0, 12)).saturating_sub(6).clamp(20, 400),
+                };
+                let now = (self.h + 1) * SEC;
+                let publish = match rng.below(20) {
+                    0 => now + 5 * SEC,
+                    1 => now.saturating_sub(300 * SEC),
+                    2 => now.saturating_sub(rng.range(0, 100) * SEC),
+                    _ => now.saturating_sub(rng.range(0, 3) * SEC),
+                };
+                Input::Oracle(OracleUpdate {
+                    oracle: rng.below(4) as u16,
+                    market: m,
+                    price_ticks: price,
+                    publish_time_ns: publish,
+                    sig: [0; 64],
+                })
+            }
         } else if roll < 90 {
             let asset = if rng.below(2) == 0 { USDC } else { BTC };
             let free = self.s.balance(a, asset).free as u64;
@@ -613,19 +685,26 @@ impl Run {
             })
         );
         let had_perps = self.m.has_perps(&self.s, a);
+        // The marks inputs in this block are checked against.
+        let marks_during = self.m.oracles.clone();
         let outcomes = self.apply(vec![input]);
         let status = outcomes.iter().find(|o| o.index == 0).expect("one outcome").status;
-        if let Some((what, allowed)) = prediction {
-            match status {
-                Status::Rejected(Code::Funds) => {
-                    assert!(!allowed, "{what} rejected FUNDS but the model allows it (height {})", self.h);
-                    self.count("perp order rejected for margin");
-                }
-                Status::Accepted => {
-                    assert!(allowed, "{what} accepted but the model refuses it (height {})", self.h);
-                    self.count("perp order accepted");
-                }
-                _ => {}
+        if let Some(want) = prediction {
+            // Margin decides between these three; the book can still refuse
+            // an order margin allows (`BOOK`), which isn't checked here.
+            let got = match status {
+                Status::Accepted => Some(Verdict::Pass),
+                Status::Rejected(Code::Funds) => Some(Verdict::Funds),
+                Status::Rejected(Code::Context) => Some(Verdict::Stale),
+                _ => None,
+            };
+            if let Some(got) = got {
+                assert_eq!(got, want, "perp order (height {})", self.h);
+                self.count(match got {
+                    Verdict::Pass => "perp order accepted",
+                    Verdict::Funds => "perp order rejected for margin",
+                    Verdict::Stale => "perp order refused on a stale mark",
+                });
             }
         }
         if let Some(want) = withdrawal {
@@ -637,9 +716,11 @@ impl Run {
             });
         }
         // A spot lock of collateral never takes a perps account below its
-        // initial margin.
+        // initial margin, at the marks in force when it was placed.
         if spot_place && had_perps && status == Status::Accepted {
+            let after_block = std::mem::replace(&mut self.m.oracles, marks_during);
             let m = self.m.margin(&self.s, a, None, None);
+            self.m.oracles = after_block;
             assert!(Model::meets_initial(&m), "spot lock broke initial margin (height {})", self.h);
             self.count("spot order by a perps account");
         }
@@ -655,14 +736,14 @@ fn margin_matches_the_reference_model() {
     let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
     for seed in 1..=3 {
         let (mut run, mut rng) = Run::new(seed);
-        // Marks first, so perp orders can trade.
+        // Marks first, so perp orders can trade: two sources per perp market.
         let marks: Vec<Input> = PERPS
             .iter()
-            .map(|&m| (m, 100))
-            .chain([(SPOT, 80)])
-            .map(|(market, price_ticks)| {
+            .flat_map(|&m| [(m, 0, 100), (m, 1, 100)])
+            .chain([(SPOT, 0, 80)])
+            .map(|(market, oracle, price_ticks)| {
                 Input::Oracle(OracleUpdate {
-                    oracle: 0,
+                    oracle,
                     market,
                     price_ticks,
                     publish_time_ns: 0,
@@ -692,6 +773,9 @@ fn margin_matches_the_reference_model() {
         "withdrawal accepted",
         "withdrawal rejected",
         "withdrawal capped by the vault",
+        "perp order refused on a stale mark",
+        "quote rejected",
+        "perp market stale at a block's end",
         "account in debt",
         "spot order by a perps account",
     ] {
