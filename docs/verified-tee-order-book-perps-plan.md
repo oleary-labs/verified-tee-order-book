@@ -38,8 +38,8 @@ These chunks slot in before [chunk 10](verified-tee-order-book-implementation-pl
 
 - **Public conventions only.** Every rule in this plan follows a publicly documented convention, cited in [References](#references). Where venues differ, pick one, write it down, and parameterize it.
 - **Cost shape over feature completeness.** A feature is done when its per-input cost and its worst-case block are representative, and its behavior is correct and tested.
-- **Incremental, never full recomputation.** No input may cost time proportional to the number of accounts or positions. A mark move may cost time proportional to the positions *at risk* in that market, never all of them.
-- **Lazy where the math allows.** Funding and unrealized P&L are computed when an account is touched, not swept every block. Mark moves should write only the market leaf, not every position leaf.
+- **Incremental, never full recomputation.** No order, cancel or fill may cost time proportional to the number of accounts, or to positions outside the account it touches. The one exception is the liquidation check after a mark move: it starts as a full scan, measured as a baseline, and P3 replaces it with an index only if the scan misses its budget.
+- **Lazy where the math allows.** Funding and unrealized P&L are settled when an account is touched, not swept every block. The liquidation scan reads them without writing them. Mark moves should write only the market leaf, not every position leaf.
 - **Same determinism rules as `apply` today.** Integer arithmetic, `i128` for signed amounts, rounding in the protocol's favor, no floats, deterministic ordering for every set the code iterates. The determinism lint covers the new code.
 
 ## Chunk map
@@ -63,7 +63,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P1: Perps ledger and cross margin
 
-**Goal.** Positions and a cross-margin check on every order, at a cost that doesn't grow with the account's position count.
+**Goal.** Positions and a cross-margin check on every order, at a cost that depends only on the account's own positions, never on the number of accounts.
 
 **Build**
 
@@ -75,29 +75,33 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - `initial requirement = Σ_markets tier_im(|position + open-order exposure on the worse side|)`
   - `maintenance requirement = Σ_markets tier_mm(|position|)`
 - **Open-order margin.** A resting order reserves initial margin for the exposure it would add if filled. The worst side per market counts, not the sum of both sides. Reduce-only orders reserve nothing.
-- **Incremental risk aggregates.** For each account, keep cached totals: collateral value, unrealized P&L at the last mark, and initial and maintenance requirements. Also keep per-market contributions to each total. An order or fill in market *m* recomputes only *m*'s contribution and adjusts the totals: O(1) in the number of positions. A collateral-price change re-values only accounts holding that asset (see P2).
+- **Risk evaluated at current marks.** Marks move nearly every block (the mark includes the book mid and an EMA), so equity and the tiered requirements, which depend on notional, can't be cached at the last mark without going stale for every holder.
+  - **What's cached:** for each account, its positions and, per market, the open-order exposure on the worse side. These change only when the account is touched.
+  - **What's evaluated:** equity and requirements, at current marks and collateral prices, whenever they're needed. That's O(the account's positions and collateral assets): a few hundred integer operations at 200 positions.
+  - **What's never done:** an order, cancel or fill never touches another account's data.
 - **Order checks.** A place succeeds only if `equity ≥ initial requirement` after the order's exposure is added. Otherwise it is rejected with `FUNDS`. A fill that would leave the account below maintenance margin is never rejected; it is caught by P3.
 - **Withdrawals.** A withdrawal of asset *a* succeeds only if the account stays above its initial requirement afterward. This matches the settlement doc's rule ([settlement: perps](verified-tee-order-book-settlement.md#ideas-perps-and-moving-balances)).
 - **State leaves.**
   - A new `Position(account, market)` leaf.
   - The `Market` leaf gains mark price, funding index and open interest.
-  - The cached aggregates are not committed. They are derived from leaves and rebuilt on snapshot restore. Snapshot restore must rebuild them, and a restore test must check they match.
+  - The cached per-account state (position lists and open-order exposure) is not committed. It is derived from leaves and rebuilt on snapshot restore, and a restore test checks the rebuild matches.
 - **Spot unchanged.** Spot markets keep the lock-based path. A perp order and a spot order from the same account share collateral; spot locks reduce free collateral.
 
 **Gates**
 
-- **Reference model.** A naive model recomputes every account's equity and requirements from scratch after each input. Across millions of generated inputs, the incremental aggregates match it exactly.
+- **Reference model.** A naive model recomputes every account's equity and requirements from scratch after each input. Across millions of generated inputs, `apply`'s cached state and its margin decisions match it exactly.
 - **Invariants,** added to `State::audit`:
   - Quote collateral is conserved across all accounts, the insurance fund and the protocol fee account, counting realized P&L and fees.
   - Long open interest equals short open interest in every perp market.
-  - Cached aggregates equal recomputed aggregates.
+  - Cached per-account state equals state recomputed from leaves.
 - **Determinism.** The existing replay gates, rerun on perps workloads.
 - **Fuzzing.** `state_apply` covers perp inputs.
 
 **Measurements**
 
 - `apply` throughput for perps mixed flow, against spot mixed flow at the same arrival rate.
-- Per-input cost of the margin check, as a function of positions per account (1, 10, 50, 200). Expect it to be flat.
+- Per-input cost of the margin check, as a function of positions per account (1, 10, 50, 200). Expect it to be linear and small.
+- The same check at 10k and 1M accounts. Expect no difference.
 - Change-set leaves per input.
 
 ## Chunk P2: Oracle aggregation and mark price
@@ -111,19 +115,19 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - **Median:** median of the latest accepted price from each source; the mean of the two middle values for an even count.
   - **Minimum count:** with fewer than the minimum fresh sources, the market keeps its last price and is flagged stale.
   - **Rejections:** prices that are zero or out of range, and timestamps later than block time plus a small tolerance.
-  - **Staleness:** relative to the freshest source in the market, in block time, never wall-clock time. A source more than a set interval behind the freshest is excluded.
+  - **Staleness:** relative to the freshest source in the market, in block time, never wall-clock time. A source more than a set interval behind the freshest is excluded. A source is also excluded once its latest quote is older than a maximum age measured against block time, so sources that freeze together still leave the market stale.
   - **Clamps:** an optional per-block and per-window move limit.
   - This follows the median-of-publishers convention (see Pyth aggregation and Chainlink OCR in References).
 - **Mark price.** The median of three components: the oracle index; the oracle index plus an EMA of (book mid − index); and the book mid. This follows Hyperliquid's published mark price construction (see References). The EMA updates once per block, with integer arithmetic.
 - **Effects of a mark move.**
   - The market leaf is rewritten. Position leaves are not, because unrealized P&L is derived from position plus mark.
-  - Per-account cached aggregates for holders of the market are updated: see the at-risk index in P3.
-- **Collateral-price moves.** The same mechanism applies to accounts holding a non-quote collateral asset when that asset's index moves.
+  - No per-account work happens at the move itself. P3's liquidation check, which runs after the block's mark update, finds the accounts it put below maintenance.
+- **Collateral-price moves.** The same applies when a non-quote collateral asset's index moves.
 
 **Gates**
 
 - **Replay re-derivation.** Replaying the log reproduces every mark price exactly, and a test recomputes marks from the logged quotes alone.
-- **Adversarial sources.** A source that lies, freezes or sends future timestamps never moves the median beyond the honest sources' range. With fewer than the minimum count fresh, the market flags stale and no liquidations trigger on a stale mark.
+- **Adversarial sources.** A source that lies, freezes or sends future timestamps never moves the median beyond the honest sources' range. When every source freezes at once, the market goes stale after the maximum age. With fewer than the minimum count fresh, the market flags stale and no liquidations trigger on a stale mark.
 - **Determinism lint** passes on the aggregation code.
 
 **Measurements**
@@ -133,15 +137,27 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P3: Liquidation, insurance fund and ADL
 
-**Goal.** Find every account below maintenance margin after any mark move and liquidate it within the same block, without scanning all positions.
+**Goal.** Find every account below maintenance margin after any mark move and liquidate it within the same block. Start with a full scan; replace it with an index only if the scan misses its budget.
 
 **Build**
 
-- **At-risk index.** For each account with positions, compute a *safe band* per market: the range of that market's mark within which the account cannot fall below maintenance, given its other positions held at their current marks. Store accounts in per-market ordered indexes keyed by band edges (lower edge for net longs, upper edge for net shorts).
-  - A mark move in market *m* checks only accounts whose band edge it crossed: a range scan on the index.
-  - Any change to an account's positions, collateral or other marks recomputes its bands.
-  - Bands must be conservative: an account outside its band is checked, never assumed safe.
-  - The reference model in P1 proves no liquidatable account is missed.
+- **Liquidation check: a full scan first.** After the block's mark update, every account with positions is checked exactly, at current marks. Accounts touched by liquidation fills are then rechecked, until no more are found.
+  - **Cost:** O(total positions) per block. At 1M accounts averaging 3 positions, that's about 3M position evaluations: an estimated 15–30 ms on one thread, to be measured.
+  - **Why first:** it is simple and obviously correct, it is P1's reference model run as production code, and it is the baseline any index has to beat.
+  - **Parallel when needed:** the scan only reads state and its result is a set of accounts, so it can run as decision option 2's read-only pre-pass without affecting determinism. The serial `apply` then executes the liquidations in deterministic order.
+- **At-risk index: only if the scan misses its budget.** Built only if the P6 sweeps show the scan, even in parallel, is the stage that saturates. The design of record is *budget bands*:
+  - **The buffer splits by market.** An account's buffer is `B = collateral value + Σ_k c_k(p_k)`, where `c_k(p) = s_k·p − E_k − funding_k − MM_k(|s_k|·p)` depends only on market *k*'s mark. Each collateral asset likewise depends only on its own price. Each term has one adverse direction: down for longs and collateral, up for shorts.
+  - **Each account splits its buffer into budgets.** When an account's bands are computed, record its reference marks `P̄_k`, compute `B̄ = B(P̄)`, and allocate budgets `β_k ≥ 0` with `Σ β_k ≤ B̄`. Market *k*'s band is every mark where the loss `c_k(P̄_k) − c_k(p_k)` stays within `β_k`. It has one edge: lower for longs, upper for shorts.
+  - **Why it's safe:** with every mark inside its band, `B ≥ B̄ − Σ β_k ≥ 0`. The allocation affects only performance, never safety.
+  - **Bands are independent across markets.** A move in market *k* invalidates only bands in *k*: no global rebase, and no recomputing other markets' holders.
+  - **Index:** per market, an ordered set of band edges. A mark move range-scans the edges it crossed, checks those accounts exactly, and either liquidates them or recomputes their bands around current marks. The recompute also credits favourable moves in other markets.
+  - **Allocation:** in proportion to `|s_k|·p_k·σ_k`, with σ_k a per-market volatility parameter, so bands sit the same number of σ from their reference and cross about equally often. An account with one position gets its exact liquidation price.
+  - **Hysteresis:** after a recompute, the mark must move another `β_k` before crossing again, so wiggles at an edge don't churn.
+  - **Hot list:** an account whose buffer is below a threshold ε has tiny bands. It goes on a per-market list that's checked exactly every block, so the cost concentrates on accounts genuinely close to liquidation.
+  - **Touches:** placing and cancelling orders doesn't change the buffer, so it doesn't touch bands. A fill in *k* swaps the old `c_k(P̄_k)` for the new one in `B̄`; if what remains after the other budgets is still non-negative it becomes the new `β_k`, an O(log n) update. Otherwise the account's bands are fully recomputed.
+  - **Funding** (P4) folds in by keying edges on mark minus the cumulative funding index, since the equity part of `c_k` depends only on that difference. A funding tick is then a move of the key like any other. Maintenance margin still depends on the mark alone; a small slack covers that.
+  - **Collateral assets** are pseudo-markets with their own index, keyed on the haircut price, with lower edges only.
+  - **Gate:** across every P6 profile, the index finds exactly the same accounts as the scan, block by block.
 - **Liquidation.**
   - **Trigger:** `equity < maintenance requirement`.
   - **Orders cancelled first:** the account's open orders are cancelled, which frees order margin.
@@ -152,6 +168,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - This follows the published liquidation-price and bankruptcy-price conventions (see Binance USD-M liquidation in References).
 - **Insurance fund.** A protocol-owned account. It absorbs losses when a liquidation fills past the bankruptcy price, and collects the surplus when a liquidation fills better.
 - **ADL.** If the insurance fund can't cover a loss, profitable opposing positions are reduced at the bankruptcy price. They are ranked by profit ratio × effective leverage, highest first, with ties broken by account ID. This follows the published ADL ranking convention (see Binance ADL in References).
+  - **Candidates on demand:** the ranking moves with every mark, so it isn't kept in an index. When ADL triggers, the market's opposing holders are scanned and ranked. ADL is rare; the scan counts toward the worst-block budget.
 - **Cascades.** Liquidation fills move the book, which can move the mark (via the book-mid components), which can trigger more liquidations.
   - **Bound:** the mark is recomputed at most once per block, after the block's inputs, and liquidations run to a fixed point against that mark.
   - **Limit:** a per-block cap on liquidation work defers the remainder to the next block in deterministic order. Record the cap and any deferrals in the block's outcomes.
@@ -165,9 +182,11 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 **Measurements**
 
-- Cost per liquidation, and per index entry scanned.
+- Scan cost per block, as a function of total positions (100k, 1M, 3M, 10M), on one thread and in parallel.
+- Cost per liquidation.
 - Worst block under price shock, as a function of the fraction of accounts made liquidatable (1%, 5%, 20%).
-- Index maintenance cost per input, as overhead on ordinary flow.
+- Worst block in which ADL triggers, including the candidate scan.
+- If the index is built: cost per index entry scanned, index maintenance cost per input as overhead on ordinary flow, and worst block under correlated shock, where every near-limit multi-market account crosses at once.
 
 ## Chunk P4: Funding
 
@@ -177,7 +196,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 - **Rate.** Each funding interval, the rate is the average premium index over the interval plus an interest component, clamped to a configured band. Premium is `(impact bid/ask − index) / index`, sampled once per block. This follows the published funding formula (see Binance funding rate in References). Integer arithmetic throughout.
 - **Cumulative index.** At each funding interval, the market's cumulative funding index advances by `rate × mark`. An account's pending funding is `size × (index_now − index_at_entry)`. It is settled into collateral whenever the position is touched, and included in equity calculations without being settled. This is the standard lazy-accrual pattern (see dYdX v4 in References).
-- **Risk interaction.** A funding tick is a step change in equity for every holder. Treat it like a mark move for the at-risk index (P3): recompute bands only for accounts the tick could push across.
+- **Risk interaction.** A funding tick is a step change in equity for every holder. The P3 scan runs after it, so it needs no special handling. If the at-risk index is built, its edges are keyed on mark minus the cumulative funding index, so a tick moves the key like a mark move does (P3).
 
 **Gates**
 
@@ -201,6 +220,8 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 - **TWAP.** The parent order stores `(total, slices, interval in blocks, protection limit, reduce-only)` in state. At each scheduled height, `apply` emits one IOC child from the parent, driven by block height, so no external scheduler or signer is involved. The parent is cancelled on liquidation of the account or on cancel-all. Children that fail count against a configured failure budget. Hyperliquid documents a public example (see References).
 - **Speed bump.** Taker-capable inputs (any order that can match on arrival) received at height *h* are applied at height *h + N*. Cancels and post-only orders apply at *h*. *N* is a per-market parameter, which may be zero.
   - **Mechanism:** delayed inputs wait in a committed queue in state, and are applied at the start of their target block in their original order.
+  - **Margin:** a queued order reserves initial margin at *h*, counted as open-order exposure, so an account can't queue more than it could rest. The full check runs again at *h + N* against that block's state, and an order that fails it is rejected with `FUNDS`.
+  - **Liquidations skip the queue:** liquidation orders always execute in the block that triggers them. Whether fired triggers and TWAP children skip it is open (see Open questions).
   - **Purpose:** makers can cancel stale quotes before takers arrive. Encryption doesn't solve this; it hides orders, but not the latency race on a stale quote.
   - **Precedents:** IEX's speed bump, and Hyperliquid's ordering of cancels and post-only orders ahead of other actions within a block (see References).
 
@@ -209,7 +230,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 - **STP:** the differential test against the naive reference book covers all three modes, with cancel-maker as the default.
 - **Triggers:** a trigger never fires before its price is crossed, and fires exactly once.
 - **TWAP:** children are emitted at exactly their scheduled heights, through replays and snapshot restores.
-- **Speed bump:** with *N* > 0, no taker input ever applies before *h + N*. Cancels always apply at *h*. The queue survives snapshot and restore.
+- **Speed bump:** with *N* > 0, no taker input ever applies before *h + N*. Cancels always apply at *h*. A queued order that fails margin at *h + N* is rejected, never executed. Liquidation orders are never queued. The queue survives snapshot and restore.
 
 **Measurements**
 
@@ -226,7 +247,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 - **Workload intents.** Chunk 0's intent model gains perp places (with reduce-only and trigger flags), TWAP parents, collateral deposits in non-quote assets, and oracle quote streams per source.
 - **New profiles:**
   - *Perps mixed:* market-maker churn, takers and retail across perp and spot markets, with a leverage distribution and positions spread across markets.
-  - *Price shock:* a large index move in one block across a market where a configurable fraction of positions is highly leveraged.
+  - *Price shock:* a large index move in one block across a market where a configurable fraction of positions is highly leveraged. Market makers react as real ones do: they pull or widen their quotes during the shock, by a configurable amount of depth. Liquidations then meet a thin book, and the insurance fund and ADL paths actually run.
   - *Correlated shock:* the same move across many markets and a collateral asset at once, the worst case for cross margin.
   - *Mark storm:* fresh quotes from every source for every market every block.
   - *Funding tick:* a funding interval landing on a busy block.
@@ -246,20 +267,31 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 | Stage | Provisional budget | Why it matters |
 | --- | --- | --- |
 | `apply`, perps mixed, no crypto or hashing | ≥ 250k inputs/s | Serial critical path, now with margin |
-| Margin check per order | Flat in positions per account | Proves the incremental aggregates |
-| Mark move | ≤ 1 µs + cost proportional to at-risk positions crossed | Proves the at-risk index |
-| Worst block, price shock at 5% liquidatable, 1M accounts | ≤ 50% of the block interval | Leaves headroom for commit and the next block |
+| Margin check per order | Linear in the account's own positions; independent of account count | Orders never touch other accounts |
+| Liquidation scan per block, 1M accounts | Fits the worst-block budget below, on one thread or in parallel | Decides whether the at-risk index is needed |
+| Worst block, price shock at 5% liquidatable, 1M accounts | ≤ 100 ms: half of the design's 200 ms block interval (also reported at 500 ms) | Leaves headroom for commit and the next block |
 | Change-set leaves per mark move | O(1) plus liquidations | Keeps the Merkle budget intact |
-| Snapshot restore, including rebuilding aggregates and indexes | ≤ 30 s at 1M accounts | The existing failover budget |
+| Snapshot restore, including rebuilding cached state (and the index, if built) | ≤ 30 s at 1M accounts | The existing failover budget |
 
 These are starting assumptions, revised once each chunk has real numbers, as elsewhere in the implementation plan.
 
 **The decision.** Report which stage saturates first, and where. If serial `apply` misses its budget, the options in order of preference are:
 
 1. **Optimize the hot path:** remove per-input allocation and `BTreeMap` overhead, the hotspot chunk 3 already found.
-2. **Parallel read-only pre-pass:** compute liquidation candidates and band checks in parallel over a block-start snapshot, indexed by account so the result is independent of scheduling. The serial `apply` then confirms and executes them.
-3. **Adjust parameters:** a longer block interval, a lower per-block liquidation cap, or `state_root` every K blocks (the design's frequency knob).
-4. **Partition accounts:** split accounts into risk domains that never share collateral. This changes the product, and is a last resort.
+2. **Parallel read-only pre-pass:** run the liquidation scan in parallel over the post-mark state, indexed by account so the result is independent of scheduling. The serial `apply` then confirms and executes the liquidations.
+3. **The at-risk index (P3's budget bands):** only if the scan, even in parallel, is still the stage that saturates.
+4. **Adjust parameters:** a longer block interval, a lower per-block liquidation cap, or `state_root` every K blocks (the design's frequency knob).
+5. **Partition accounts:** split accounts into risk domains that never share collateral. This changes the product, and is a last resort.
+
+## Privacy of perps outputs
+
+The design's rule carries over: public outputs are commitments, the market-data feed and what settlement needs, and per-order and per-account outcomes go only to the owning account over its session ([design](verified-tee-order-book-design.md)). Perps adds outputs that could reveal positions:
+
+- **Public, per market, every block:** mark price, index, funding rate, open interest, insurance fund balance, and aggregate liquidation and ADL volume. These are standard venue disclosures, and what risk transparency needs.
+- **Private, to the owning account:** positions, margin, liquidations and ADL against it, and funding settled.
+- **Liquidation fills** appear in the feed as trades. Whether they are flagged is open (see Open questions).
+- **Position leaves are blinded** like every other leaf, since sizes and entry prices fall in guessable ranges.
+- **Accepted leak:** a large liquidation is visible as a run of trades after a mark move, and the aggregate volumes confirm one happened. They don't say whose.
 
 ## Design doc updates
 
@@ -270,6 +302,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - Add `Position` leaves and the new market-leaf fields to the state merkleization table.
 - Add the speed-bump queue to the TD runtime's apply order.
 - Add the oracle aggregation and mark price rules.
+- Add the perps outputs to the privacy rules.
 
 ## Open questions
 
@@ -277,7 +310,10 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [ ] Mark price for spot-collateral valuation: the index alone, or the same three-component median as the perp mark?
 - [ ] Per-block liquidation cap: a fixed count, or a time or work budget measured in deterministic units?
 - [ ] Speed bump default *N* per market, and whether it varies with block interval.
-- [ ] Whether TWAP children should bypass the speed bump, since their timing is already fixed by the parent.
+- [ ] Whether fired stop and take-profit triggers and TWAP children should bypass the speed bump. Their timing is already fixed by the mark or the parent, but they are taker flow.
+- [ ] Whether the feed flags liquidation fills, as many venues do, or shows them as ordinary trades.
+- [ ] If the at-risk index is built: whether to allocate budgets by `|s_k|·p_k·σ_k` or something simpler, such as notional alone.
+- [ ] If the at-risk index is built: the hot-list threshold ε, as a fixed fraction of the maintenance requirement or tied to each market's σ per block.
 
 ## References
 
