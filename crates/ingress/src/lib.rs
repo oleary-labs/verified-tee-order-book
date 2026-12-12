@@ -229,7 +229,7 @@ fn decode<K: KeyLookup>(ctx: &KeyContext<'_, K>, tx: &Tx, batch: &mut Batch) -> 
             let pk = ctx.pinned.admin.ok_or(Code::Context)?;
             let check = batch.push(&pk, &a.signing_message(chain), &a.sig);
             Ok(Pending {
-                input: Input::Admin(*a),
+                input: Input::Admin(a.clone()),
                 checks: vec![check],
             })
         }

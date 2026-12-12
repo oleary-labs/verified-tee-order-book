@@ -123,6 +123,17 @@ pub enum Effect {
     KeyEpochScheduled {
         epoch: KeyEpoch,
     },
+    /// One side of a perp fill: the account's position after it, and the
+    /// P&L it realized (before fees).
+    Position {
+        market: MarketId,
+        account: AccountId,
+        size: i64,
+        realized: i128,
+    },
+    CollateralConfigured {
+        asset: AssetId,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of the block-level

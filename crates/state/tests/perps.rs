@@ -1,0 +1,488 @@
+//! Perps ledger and cross margin (perps plan, chunk P1): hand-checked
+//! positions, P&L, margin decisions, debt and collateral.
+
+use std::collections::BTreeMap;
+
+use state::*;
+use types::account::{AccountOp, AccountOpBody, RegisterAccount};
+use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
+use types::system::{
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
+    PerpRisk, RiskTier,
+};
+
+const USDC: u16 = 0;
+const BTC: u16 = 1;
+const ETH: u16 = 2;
+/// Spot BTC/USDC, which prices BTC collateral.
+const SPOT: u16 = 0;
+/// ETH perp, no fees.
+const PERP: u16 = 1;
+/// ETH perp with a maker rebate and a taker fee.
+const FEES: u16 = 2;
+
+const R: fn(Code) -> Status = Status::Rejected;
+const OK: Status = Status::Accepted;
+
+fn spot() -> MarketConfig {
+    MarketConfig {
+        market: SPOT,
+        base_asset: BTC,
+        quote_asset: USDC,
+        tick_size: 1,
+        lot_size: 1,
+        maker_fee_bps: 0,
+        taker_fee_bps: 0,
+        status: MarketStatus::Active,
+    }
+}
+
+fn perp(market: u16, maker_fee_bps: i16, taker_fee_bps: u16) -> MarketConfig {
+    MarketConfig {
+        market,
+        base_asset: ETH,
+        quote_asset: USDC,
+        tick_size: 1,
+        lot_size: 1,
+        maker_fee_bps,
+        taker_fee_bps,
+        status: MarketStatus::Active,
+    }
+}
+
+/// 10% initial and 5% maintenance up to 100,000 notional, then 20% and 10%
+/// up to 1,000,000.
+fn risk() -> PerpRisk {
+    PerpRisk {
+        tiers: vec![
+            RiskTier {
+                notional_ceiling: 100_000,
+                initial_bps: 1_000,
+                maintenance_bps: 500,
+            },
+            RiskTier {
+                notional_ceiling: 1_000_000,
+                initial_bps: 2_000,
+                maintenance_bps: 1_000,
+            },
+        ],
+    }
+}
+
+struct T {
+    s: State,
+    h: u64,
+    nonce: BTreeMap<u32, u64>,
+    admin: u64,
+    deposit: u64,
+    supply: BTreeMap<u16, u128>,
+}
+
+impl T {
+    /// Accounts 0 and 1 hold 10,000 USDC; account 2 holds 100 BTC (worth
+    /// 9,000 as collateral at 100 with a 10% haircut). ETH marks at 1,000.
+    fn new() -> Self {
+        let mut t = T {
+            s: State::new(),
+            h: 0,
+            nonce: BTreeMap::new(),
+            admin: 0,
+            deposit: 0,
+            supply: BTreeMap::new(),
+        };
+        let mut g = vec![];
+        for i in 0..3u8 {
+            g.push(Input::RegisterAccount(RegisterAccount {
+                pubkey: [i; 32],
+                possession: [0; 64],
+            }));
+        }
+        g.push(t.admin(AdminAction::Collateral(CollateralConfig {
+            asset: USDC,
+            haircut_bps: 0,
+            price: CollateralPrice::Settlement,
+        })));
+        g.push(t.admin(AdminAction::MarketConfig(spot())));
+        g.push(t.admin(AdminAction::Collateral(CollateralConfig {
+            asset: BTC,
+            haircut_bps: 1_000,
+            price: CollateralPrice::Market(SPOT),
+        })));
+        g.push(t.admin(AdminAction::PerpMarket {
+            config: perp(PERP, 0, 0),
+            risk: risk(),
+        }));
+        g.push(t.admin(AdminAction::PerpMarket {
+            config: perp(FEES, -1, 4),
+            risk: risk(),
+        }));
+        g.push(oracle(SPOT, 100));
+        g.push(oracle(PERP, 1_000));
+        g.push(oracle(FEES, 1_000));
+        g.push(t.deposit(0, USDC, 10_000));
+        g.push(t.deposit(1, USDC, 10_000));
+        g.push(t.deposit(2, BTC, 100));
+        let out = t.block(g);
+        assert!(out.iter().all(|s| *s == OK), "{out:?}");
+        t
+    }
+
+    fn admin(&mut self, action: AdminAction) -> Input {
+        self.admin += 1;
+        Input::Admin(AdminTx {
+            seq: self.admin,
+            action,
+            sig: [0; 64],
+        })
+    }
+
+    fn deposit(&mut self, account: u32, asset: u16, amount: u64) -> Input {
+        self.deposit += 1;
+        *self.supply.entry(asset).or_default() += amount as u128;
+        Input::Deposit(Deposit {
+            account,
+            asset,
+            amount,
+            deposit_id: self.deposit,
+            attestations: vec![],
+        })
+    }
+
+    fn withdraw(&mut self, account: u32, asset: u16, amount: u64) -> Input {
+        let n = self.nonce.entry(account).or_insert(0);
+        *n += 1;
+        Input::AccountOp {
+            op: AccountOp {
+                account,
+                nonce: *n,
+                body: AccountOpBody::Withdraw {
+                    asset,
+                    amount,
+                    destination: [0; 32],
+                },
+                sig: [0; 64],
+            },
+            channel_key: None,
+        }
+    }
+
+    fn order(&mut self, account: u32, body: OrderBody) -> Input {
+        let n = self.nonce.entry(account).or_insert(0);
+        *n += 1;
+        Input::Order(Order {
+            account,
+            nonce: *n,
+            expiry_height: u32::MAX,
+            body,
+        })
+    }
+
+    fn place(&mut self, account: u32, market: u16, side: Side, kind: OrderKind, price: u64, qty: u64) -> Input {
+        self.order(
+            account,
+            OrderBody::Place {
+                market,
+                side_kind: SideKind::new(side, kind, Stp::CancelTaker),
+                price_ticks: price,
+                qty_lots: qty,
+            },
+        )
+    }
+
+    /// Applies a block, audits, and returns the per-input statuses.
+    fn block(&mut self, inputs: Vec<Input>) -> Vec<Status> {
+        self.h += 1;
+        let out = self
+            .s
+            .apply(&InputBlock {
+                height: self.h,
+                time_ns: 0,
+                inputs,
+            })
+            .unwrap();
+        // Withdrawals leave the supply.
+        for o in &out.outcomes {
+            for e in &o.effects {
+                if let Effect::Withdrawn { asset, amount, .. } = e {
+                    *self.supply.get_mut(asset).unwrap() -= *amount as u128;
+                }
+            }
+        }
+        self.s.audit(&self.supply);
+        out.outcomes
+            .iter()
+            .filter(|o| o.index != BLOCK_LEVEL)
+            .map(|o| o.status)
+            .collect()
+    }
+
+    fn usdc(&self, a: u32) -> u128 {
+        self.s.balance(a, USDC).free
+    }
+}
+
+fn oracle(market: u16, price_ticks: u64) -> Input {
+    Input::Oracle(OracleUpdate {
+        oracle: 0,
+        market,
+        price_ticks,
+        publish_time_ns: 0,
+        sig: [0; 64],
+    })
+}
+
+#[test]
+fn open_mark_and_close_realizes_pnl() {
+    let mut t = T::new();
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 10);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    assert_eq!(t.s.position(0, PERP), (10, 10_000));
+    assert_eq!(t.s.position(1, PERP), (-10, -10_000));
+    assert_eq!(t.s.open_interest(PERP), Some(10));
+    // No money moves on opening.
+    assert_eq!((t.usdc(0), t.usdc(1)), (10_000, 10_000));
+
+    assert_eq!(t.block(vec![oracle(PERP, 1_100)]), [OK]);
+    let m = t.s.margin(0);
+    assert_eq!(m.equity, 11_000);
+    assert_eq!((m.initial, m.maintenance), (1_100, 550));
+    assert_eq!(t.s.margin(1).equity, 9_000);
+
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_100, 10);
+    let bid = t.place(1, PERP, Side::Bid, OrderKind::Ioc, 1_100, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    assert_eq!(t.s.position(0, PERP), (0, 0));
+    assert_eq!(t.s.open_interest(PERP), Some(0));
+    assert_eq!((t.usdc(0), t.usdc(1)), (11_000, 9_000));
+    assert_eq!(t.s.margin(0), Margin {
+        equity: 11_000,
+        initial: 0,
+        maintenance: 0
+    });
+}
+
+#[test]
+fn initial_margin_counts_resting_orders_on_the_worse_side() {
+    let mut t = T::new();
+    // 100 lots at mark 1,000 is 100,000 notional: exactly 10,000 initial.
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 100);
+    assert_eq!(t.block(vec![b]), [OK]);
+    assert_eq!(t.s.margin(0).initial, 10_000);
+    // One more lot crosses into the 20% bracket.
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1);
+    assert_eq!(t.block(vec![b]), [R(Code::Funds)]);
+    // Asks up to the bids' size don't add to the worse side.
+    let a = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_200, 100);
+    assert_eq!(t.block(vec![a]), [OK]);
+    let a = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_200, 1);
+    assert_eq!(t.block(vec![a]), [R(Code::Funds)]);
+    // Cancel-all frees it all.
+    let c = t.order(0, OrderBody::CancelAll { market: PERP });
+    assert_eq!(t.block(vec![c]), [OK]);
+    assert_eq!(t.s.margin(0).initial, 0);
+}
+
+#[test]
+fn orders_stay_within_the_last_bracket() {
+    let mut t = T::new();
+    let d = t.deposit(0, USDC, 1_000_000_000);
+    assert_eq!(t.block(vec![d]), [OK]);
+    // 1,000 lots at 1,000 is the last ceiling; 1,001 is past it.
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1_001);
+    assert_eq!(t.block(vec![b]), [R(Code::Funds)]);
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1_000);
+    assert_eq!(t.block(vec![b]), [OK]);
+}
+
+#[test]
+fn an_account_below_initial_margin_can_still_reduce() {
+    let mut t = T::new();
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 90);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // Mark falls 5%: account 0's equity is 5,500 against 8,550 initial.
+    assert_eq!(t.block(vec![oracle(PERP, 950)]), [OK]);
+    assert!(!t.s.margin(0).meets_initial());
+    let more = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1);
+    let less = t.place(0, PERP, Side::Ask, OrderKind::Limit, 960, 30);
+    assert_eq!(t.block(vec![more, less]), [R(Code::Funds), OK]);
+    // Flipping short adds to the worse side, so it's checked.
+    let flip = t.place(0, PERP, Side::Ask, OrderKind::Limit, 960, 200);
+    assert_eq!(t.block(vec![flip]), [R(Code::Funds)]);
+}
+
+#[test]
+fn losses_past_the_settlement_balance_become_debt_backed_by_collateral() {
+    let mut t = T::new();
+    // Account 2 holds only BTC: 9,000 of collateral. Short 50 at 1,000.
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Limit, 1_000, 50);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_000, 50);
+    assert_eq!(t.block(vec![bid, ask]), [OK, OK]);
+    assert_eq!(t.s.margin(2).initial, 5_000);
+
+    assert_eq!(t.block(vec![oracle(PERP, 1_100)]), [OK]);
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_100, 50);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Ioc, 1_100, 50);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // Account 2 lost 5,000 with no USDC: it owes it.
+    assert_eq!(t.s.cash(2), -5_000);
+    assert_eq!(t.usdc(0), 15_000);
+    assert_eq!(t.s.margin(2).equity, 4_000);
+
+    // BTC backs the debt: 50 BTC would leave −500 of equity, 40 leaves 400.
+    let w = t.withdraw(2, BTC, 50);
+    assert_eq!(t.block(vec![w]), [R(Code::Funds)]);
+    let w = t.withdraw(2, BTC, 40);
+    assert_eq!(t.block(vec![w]), [OK]);
+    assert_eq!(t.s.margin(2).equity, 400);
+
+    // Opening 10 short at 1,100 needs 1,100 of initial margin.
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Limit, 1_100, 10);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_100, 10);
+    assert_eq!(t.block(vec![bid, ask]), [OK, R(Code::Funds)]);
+    // With 20 more BTC (1,800 of collateral) it can. A gain then pays the
+    // debt down before any USDC is credited.
+    let d = t.deposit(2, BTC, 20);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_100, 10);
+    assert_eq!(t.block(vec![d, ask]), [OK, OK]);
+    assert_eq!(t.block(vec![oracle(PERP, 1_000)]), [OK]);
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_000, 10);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    assert_eq!(t.s.cash(2), -4_000);
+    assert_eq!(t.usdc(2), 0);
+}
+
+#[test]
+fn fees_come_out_of_perps_cash() {
+    let mut t = T::new();
+    let ask = t.place(1, FEES, Side::Ask, OrderKind::Limit, 1_000, 10);
+    let bid = t.place(0, FEES, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // Notional 10,000: taker fee ceil(4) = 4, maker rebate floor(1) = 1.
+    assert_eq!((t.usdc(0), t.usdc(1)), (9_996, 10_001));
+    assert_eq!(t.s.balance(PROTOCOL_ACCOUNT, USDC).free, 3);
+}
+
+#[test]
+fn spot_locks_of_collateral_respect_perps_margin() {
+    let mut t = T::new();
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 100);
+    assert_eq!(t.block(vec![b]), [OK]);
+    // All 10,000 USDC backs the perp bid; a spot bid can't lock any of it.
+    let spot = t.place(0, SPOT, Side::Bid, OrderKind::Limit, 50, 1);
+    assert_eq!(t.block(vec![spot]), [R(Code::Funds)]);
+    let c = t.order(
+        0,
+        OrderBody::Cancel {
+            target: OrderId::Nonce(1),
+        },
+    );
+    let spot = t.place(0, SPOT, Side::Bid, OrderKind::Limit, 50, 1);
+    assert_eq!(t.block(vec![c, spot]), [OK, OK]);
+}
+
+#[test]
+fn perp_orders_need_a_mark_and_sane_prices() {
+    let mut t = T::new();
+    let new = t.admin(AdminAction::PerpMarket {
+        config: perp(7, 0, 0),
+        risk: risk(),
+    });
+    assert_eq!(t.block(vec![new]), [OK]);
+    let b = t.place(0, 7, Side::Bid, OrderKind::Limit, 900, 1);
+    assert_eq!(t.block(vec![b]), [R(Code::Context)]);
+    assert_eq!(t.block(vec![oracle(7, 0), oracle(7, MAX_PERP_PRICE_TICKS + 1)]), [
+        R(Code::Invalid),
+        R(Code::Invalid)
+    ]);
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, MAX_PERP_PRICE_TICKS + 1, 1);
+    assert_eq!(t.block(vec![b]), [R(Code::Book)]);
+}
+
+#[test]
+fn perps_admin_rules() {
+    let mut fresh = T {
+        s: State::new(),
+        h: 0,
+        nonce: BTreeMap::new(),
+        admin: 0,
+        deposit: 0,
+        supply: BTreeMap::new(),
+    };
+    // No perp market or priced collateral before the settlement asset.
+    let p = fresh.admin(AdminAction::PerpMarket {
+        config: perp(PERP, 0, 0),
+        risk: risk(),
+    });
+    assert_eq!(fresh.block(vec![p]), [R(Code::Invalid)]);
+
+    let mut t = T::new();
+    let cases = [
+        // The settlement asset is set once.
+        AdminAction::Collateral(CollateralConfig {
+            asset: ETH,
+            haircut_bps: 0,
+            price: CollateralPrice::Settlement,
+        }),
+        // The settlement asset has no haircut.
+        AdminAction::Collateral(CollateralConfig {
+            asset: USDC,
+            haircut_bps: 1,
+            price: CollateralPrice::Settlement,
+        }),
+        // Priced by a market that doesn't quote it in the settlement asset.
+        AdminAction::Collateral(CollateralConfig {
+            asset: ETH,
+            haircut_bps: 1_000,
+            price: CollateralPrice::Market(SPOT),
+        }),
+        // Priced by a perp market.
+        AdminAction::Collateral(CollateralConfig {
+            asset: ETH,
+            haircut_bps: 1_000,
+            price: CollateralPrice::Market(PERP),
+        }),
+        // A perp market must settle in the settlement asset.
+        AdminAction::PerpMarket {
+            config: MarketConfig {
+                quote_asset: BTC,
+                ..perp(9, 0, 0)
+            },
+            risk: risk(),
+        },
+        // Perp markets are created once.
+        AdminAction::PerpMarket {
+            config: perp(PERP, 0, 0),
+            risk: risk(),
+        },
+        // Tiers must rise.
+        AdminAction::PerpMarket {
+            config: perp(9, 0, 0),
+            risk: PerpRisk {
+                tiers: vec![risk().tiers[1], risk().tiers[0]],
+            },
+        },
+    ];
+    for action in cases {
+        let a = t.admin(action.clone());
+        assert_eq!(t.block(vec![a]), [R(Code::Invalid)], "{action:?}");
+        t.admin -= 1;
+    }
+    // A haircut may change; the price source may not.
+    let ok = t.admin(AdminAction::Collateral(CollateralConfig {
+        asset: BTC,
+        haircut_bps: 2_000,
+        price: CollateralPrice::Market(SPOT),
+    }));
+    assert_eq!(t.block(vec![ok]), [OK]);
+    assert_eq!(t.s.margin(2).equity, 8_000);
+    // A perp market's status can change like any other's.
+    let halt = t.admin(AdminAction::MarketConfig(MarketConfig {
+        status: MarketStatus::CancelOnly,
+        ..perp(PERP, 0, 0)
+    }));
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, 900, 1);
+    assert_eq!(t.block(vec![halt, b]), [OK, R(Code::Context)]);
+}

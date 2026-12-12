@@ -395,6 +395,8 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                 config,
                 book: Book::new(id, fees),
                 oracle_price,
+                // Perps state is restored in chunk P1, step 3.
+                perp: None,
             },
         );
     }

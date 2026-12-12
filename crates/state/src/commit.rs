@@ -60,9 +60,16 @@ pub struct Committer<H: HashFunction = ProtocolHash> {
 
 pub(crate) fn subtree(ns: u8) -> usize {
     match ns {
-        n if n == Namespace::Balance as u8 || n == Namespace::Account as u8 || n == Namespace::Deposit as u8 => 0,
+        n if n == Namespace::Balance as u8
+            || n == Namespace::Account as u8
+            || n == Namespace::Deposit as u8
+            || n == Namespace::Position as u8
+            || n == Namespace::Margin as u8 =>
+        {
+            0
+        }
         n if n == Namespace::Order as u8 => 1,
-        n if n == Namespace::Market as u8 || n == Namespace::Global as u8 => 2,
+        n if n == Namespace::Market as u8 || n == Namespace::Global as u8 || n == Namespace::Collateral as u8 => 2,
         _ => 3,
     }
 }
@@ -120,6 +127,10 @@ pub(crate) fn namespace(ns: u8) -> Namespace {
         4 => Namespace::Market,
         5 => Namespace::Channel,
         6 => Namespace::Global,
-        _ => Namespace::Deposit,
+        7 => Namespace::Deposit,
+        8 => Namespace::Position,
+        9 => Namespace::Margin,
+        10 => Namespace::Collateral,
+        _ => unreachable!("unknown namespace {ns}"),
     }
 }

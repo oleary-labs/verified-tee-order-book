@@ -75,6 +75,75 @@ pub struct MarketConfig {
     pub status: MarketStatus,
 }
 
+/// Brackets a perp market may have.
+pub const MAX_RISK_TIERS: usize = 16;
+/// Ceiling on any bracket's notional, so requirements and P&L fit in `i128`
+/// with room to spare.
+pub const MAX_TIER_NOTIONAL: u128 = 1 << 112;
+
+/// One leverage bracket of a perp market. Rates apply bracket by bracket:
+/// each one to the part of a position's notional between the previous
+/// bracket's ceiling and its own. This is the same requirement as the usual
+/// `notional × rate − cumulative offset` form, continuous across brackets.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RiskTier {
+    /// Notional, in quote units, up to which this bracket's rates apply.
+    pub notional_ceiling: u128,
+    /// The initial rate bounds leverage: 500 bps is at most 20×.
+    pub initial_bps: u16,
+    pub maintenance_bps: u16,
+}
+
+/// A perp market's risk parameters. A notional above the last ceiling is
+/// never allowed.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PerpRisk {
+    pub tiers: Vec<RiskTier>,
+}
+
+impl PerpRisk {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.tiers.is_empty() || self.tiers.len() > MAX_RISK_TIERS {
+            return Err("tier count out of range");
+        }
+        let mut prev: Option<&RiskTier> = None;
+        for t in &self.tiers {
+            if t.notional_ceiling == 0 || t.notional_ceiling > MAX_TIER_NOTIONAL {
+                return Err("tier ceiling out of range");
+            }
+            if t.maintenance_bps == 0 || t.maintenance_bps >= t.initial_bps || t.initial_bps > 10_000 {
+                return Err("tier rates out of order");
+            }
+            if let Some(p) = prev
+                && (t.notional_ceiling <= p.notional_ceiling
+                    || t.initial_bps < p.initial_bps
+                    || t.maintenance_bps < p.maintenance_bps)
+            {
+                return Err("tiers must rise");
+            }
+            prev = Some(t);
+        }
+        Ok(())
+    }
+}
+
+/// How a collateral asset is priced.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CollateralPrice {
+    /// The settlement asset: perps settle in it, and it is worth its face value.
+    Settlement,
+    /// By the oracle price of a spot market quoting this asset in the settlement asset.
+    Market(MarketId),
+}
+
+/// An asset that counts toward perps margin, at its price less a haircut.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CollateralConfig {
+    pub asset: AssetId,
+    pub haircut_bps: u16,
+    pub price: CollateralPrice,
+}
+
 /// Order channel collection policy (see the design doc).
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChannelPolicy {
@@ -83,15 +152,23 @@ pub struct ChannelPolicy {
     pub max_per_account: u16,
 }
 
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Variants may be added at the end without changing existing encodings.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AdminAction {
+    /// Creates a spot market, or changes any market's status.
     MarketConfig(MarketConfig),
     ChannelPolicy(ChannelPolicy),
+    /// Creates a perp market. `config.quote_asset` must be the settlement
+    /// asset; `base_asset` names the underlying and is never held.
+    PerpMarket { config: MarketConfig, risk: PerpRisk },
+    /// Adds a collateral asset or changes its haircut. The settlement asset
+    /// comes first, and is set once.
+    Collateral(CollateralConfig),
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`
 /// increases by one per admin tx.
-#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AdminTx {
     pub seq: u64,
     pub action: AdminAction,
@@ -99,9 +176,9 @@ pub struct AdminTx {
 }
 
 #[derive(BorshSerialize)]
-struct AdminPayload {
+struct AdminPayload<'a> {
     seq: u64,
-    action: AdminAction,
+    action: &'a AdminAction,
 }
 
 impl AdminTx {
@@ -111,7 +188,7 @@ impl AdminTx {
             chain,
             &AdminPayload {
                 seq: self.seq,
-                action: self.action,
+                action: &self.action,
             },
         )
     }

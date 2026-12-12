@@ -12,10 +12,13 @@
 //! fills never spend more than it locked. An ask locks base. Fees accrue to
 //! [`PROTOCOL_ACCOUNT`], so every movement is a transfer and balances are
 //! conserved exactly.
+//!
+//! Perp markets take no locks: positions and cross margin live in [`perp`].
 
 mod commit;
 pub mod input;
 pub mod outcome;
+mod perp;
 pub mod snapshot;
 mod window;
 
@@ -27,7 +30,10 @@ use merkle::Namespace;
 use types::account::{AccountOpBody, RegisterAccount};
 use types::market_data::{self, BookImage, Level, LevelUpdate, MarketData, MarketUpdate, Trade};
 use types::order::{OrderBody, OrderId, Side};
-use types::system::{AdminAction, ChannelPolicy, Deposit, KeySchedule, MarketConfig, MarketStatus, NotarySetChange};
+use types::system::{
+    AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, KeySchedule, MarketConfig, MarketStatus,
+    NotarySetChange,
+};
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 pub use commit::{Committer, StateChanges, StateRoots};
@@ -35,7 +41,10 @@ pub use input::{Input, InputBlock};
 pub use outcome::{
     BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Effect, OrderKey, OutcomeRecord, Status, outcomes_root,
 };
+pub use perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Margin};
 pub use window::Window;
+
+use perp::{Perp, Rate, Slot, collateral_value, requirement};
 
 /// Collects protocol fees. Not a real account: it has no key and can't trade.
 pub const PROTOCOL_ACCOUNT: AccountId = AccountId::MAX;
@@ -60,7 +69,10 @@ struct Account {
 struct Market {
     config: MarketConfig,
     book: Book,
+    /// The mark, for a perp market (a single oracle until chunk P2).
     oracle_price: Option<u64>,
+    /// Present for a perp market.
+    perp: Option<Perp>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +101,9 @@ enum Leaf {
     Channel(ChannelId),
     Global,
     Deposit(u64),
+    Position(AccountId, MarketId),
+    Margin(AccountId),
+    Collateral(AssetId),
 }
 
 /// What one block did.
@@ -136,6 +151,16 @@ pub struct State {
     dirty: BTreeSet<Leaf>,
     /// Trades in the current block, by market, in execution order.
     trades: BTreeMap<MarketId, Vec<Trade>>,
+    /// Collateral assets, and the settlement asset among them.
+    collateral: BTreeMap<AssetId, CollateralConfig>,
+    settlement: Option<AssetId>,
+    /// Every perp market an account has a position or resting order in.
+    slots: BTreeMap<(AccountId, MarketId), Slot>,
+    /// Perps cash: never positive (see [`perp`]); absent when zero.
+    cash: BTreeMap<AccountId, i128>,
+    /// Side and remaining lots of every resting perp order: what its
+    /// account's slot counts. Derived from the books.
+    perp_orders: BTreeMap<OrderKey, (Side, u64)>,
 }
 
 impl Default for State {
@@ -176,6 +201,11 @@ impl State {
             // leaves is a function of the state alone (see `snapshot`).
             dirty: BTreeSet::from([Leaf::Global]),
             trades: BTreeMap::new(),
+            collateral: BTreeMap::new(),
+            settlement: None,
+            slots: BTreeMap::new(),
+            cash: BTreeMap::new(),
+            perp_orders: BTreeMap::new(),
         }
     }
 
@@ -225,6 +255,32 @@ impl State {
                 Some((*m, r, self.locks.get(k).map_or(0, |l| l.amount)))
             })
             .collect()
+    }
+
+    /// An account's position in a perp market: signed lots and signed entry cost.
+    pub fn position(&self, account: AccountId, market: MarketId) -> (i64, i128) {
+        self.slots
+            .get(&(account, market))
+            .map_or((0, 0), |s| (s.size, s.cost))
+    }
+
+    /// An account's perps cash: zero or a debt.
+    pub fn cash(&self, account: AccountId) -> i128 {
+        self.cash.get(&account).copied().unwrap_or(0)
+    }
+
+    /// An account's margin at current marks.
+    pub fn margin(&self, account: AccountId) -> Margin {
+        self.margin_with(account, None)
+    }
+
+    /// Long lots in a perp market, which equal short lots.
+    pub fn open_interest(&self, market: MarketId) -> Option<u64> {
+        self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
+    }
+
+    pub fn settlement_asset(&self) -> Option<AssetId> {
+        self.settlement
     }
 
     pub fn resting_orders(&self) -> usize {
@@ -378,13 +434,16 @@ impl State {
                 if a.seq != self.admin_seq + 1 {
                     return Err(Code::Invalid);
                 }
-                self.apply_admin(a.action, fx)?;
+                self.apply_admin(&a.action, fx)?;
                 self.admin_seq = a.seq;
                 self.dirty.insert(Leaf::Global);
                 Ok(())
             }
             Input::Oracle(o) => {
                 let m = self.markets.get_mut(&o.market).ok_or(Code::Context)?;
+                if m.perp.is_some() && !(1..=MAX_PERP_PRICE_TICKS).contains(&o.price_ticks) {
+                    return Err(Code::Invalid);
+                }
                 m.oracle_price = Some(o.price_ticks);
                 self.dirty.insert(Leaf::Market(o.market));
                 fx.push(Effect::OraclePrice {
@@ -448,17 +507,12 @@ impl State {
                     return Err(Code::Book);
                 }
                 let side = side_kind.side();
-                let (asset, amount) = lock_for(&m.config, side, price_ticks, qty_lots).ok_or(Code::Funds)?;
-                // Rejection paths must not create empty balance entries.
-                let bal = self
-                    .balances
-                    .get_mut(&(account, asset))
-                    .filter(|b| b.free >= amount)
-                    .ok_or(Code::Funds)?;
-                bal.free -= amount;
-                bal.locked += amount;
-                self.dirty.insert(Leaf::Balance(account, asset));
-                self.locks.insert(me, Lock { asset, amount });
+                if m.perp.is_some() {
+                    self.check_perp_order(account, market, side, price_ticks, qty_lots)?;
+                } else {
+                    let cfg = m.config;
+                    self.lock_spot(account, &cfg, side, price_ticks, qty_lots, me)?;
+                }
                 let order = NewOrder {
                     account,
                     id,
@@ -512,6 +566,7 @@ impl State {
     /// the remaining lock of every touched order that is no longer resting.
     fn settle(&mut self, market: MarketId, events: &[Event], incoming: Option<OrderKey>, fx: &mut Vec<Effect>) {
         let cfg = self.markets[&market].config;
+        let is_perp = self.markets[&market].perp.is_some();
         let tick = cfg.tick_size as u128;
         let lot = cfg.lot_size as u128;
         let mut touched: BTreeSet<OrderKey> = incoming.into_iter().collect();
@@ -537,6 +592,40 @@ impl State {
                     } else {
                         (maker, taker)
                     };
+                    if is_perp {
+                        let price = price_ticks as u128 * tick;
+                        for (who, fee) in [(taker, taker_fee as i128), (maker, maker_fee)] {
+                            let realized = self.perp_fill(who.account, market, who == buyer, qty_lots, price);
+                            self.cash_delta(who.account, realized - fee);
+                            let size = self.slots[&(who.account, market)].size;
+                            fx.push(Effect::Position {
+                                market,
+                                account: who.account,
+                                size,
+                                realized,
+                            });
+                        }
+                        let net = taker_fee as i128 + maker_fee;
+                        let settlement = self.settlement.expect("perp markets need a settlement asset");
+                        self.credit(PROTOCOL_ACCOUNT, settlement, net as u128);
+                        self.trades.entry(market).or_default().push(Trade {
+                            price_ticks,
+                            qty_lots,
+                            taker_side: side_byte(taker_side),
+                        });
+                        fx.push(Effect::Fill {
+                            market,
+                            maker,
+                            taker,
+                            taker_side: side_byte(taker_side),
+                            price_ticks,
+                            qty_lots,
+                            quote_amount,
+                            maker_fee,
+                            taker_fee,
+                        });
+                        continue;
+                    }
                     // Buyer pays quote from its lock and receives base.
                     self.spend_lock(buyer, quote_amount);
                     self.credit(buyer.account, cfg.base_asset, base_amount);
@@ -635,6 +724,9 @@ impl State {
         for k in &touched {
             self.dirty.insert(Leaf::Order(market, *k));
         }
+        if is_perp {
+            self.reconcile_perp_orders(market, &touched);
+        }
         for k in gone {
             self.resting.remove(&k);
             if let Some(l) = self.locks.remove(&k) {
@@ -646,6 +738,220 @@ impl State {
                 b.free += l.amount;
                 self.dirty.insert(Leaf::Balance(k.account, l.asset));
             }
+        }
+    }
+
+    /// Locks what a spot order could spend. An account trading perps may
+    /// lock collateral only while it keeps its initial margin.
+    fn lock_spot(
+        &mut self,
+        account: AccountId,
+        cfg: &MarketConfig,
+        side: Side,
+        price_ticks: u64,
+        qty_lots: u64,
+        me: OrderKey,
+    ) -> Result<(), Code> {
+        let (asset, amount) = lock_for(cfg, side, price_ticks, qty_lots).ok_or(Code::Funds)?;
+        // Rejection paths must not create empty balance entries.
+        let bal = self
+            .balances
+            .get_mut(&(account, asset))
+            .filter(|b| b.free >= amount)
+            .ok_or(Code::Funds)?;
+        bal.free -= amount;
+        bal.locked += amount;
+        if self.collateral.contains_key(&asset) && self.has_perps(account) && !self.margin(account).meets_initial() {
+            let bal = self.balances.get_mut(&(account, asset)).expect("just locked");
+            bal.free += amount;
+            bal.locked -= amount;
+            return Err(Code::Funds);
+        }
+        self.dirty.insert(Leaf::Balance(account, asset));
+        self.locks.insert(me, Lock { asset, amount });
+        Ok(())
+    }
+
+    /// Checks a perp order, counting its full quantity as resting on its
+    /// side. An order that doesn't add to the account's worse side in this
+    /// market is always allowed, so an account below its initial margin can
+    /// still reduce. Any other order must stay within the market's last
+    /// bracket and leave the account at or above its initial margin.
+    fn check_perp_order(
+        &self,
+        account: AccountId,
+        market: MarketId,
+        side: Side,
+        price_ticks: u64,
+        qty_lots: u64,
+    ) -> Result<(), Code> {
+        if price_ticks > MAX_PERP_PRICE_TICKS || qty_lots > MAX_PERP_LOTS {
+            return Err(Code::Book);
+        }
+        let mk = &self.markets[&market];
+        let mark = mk.oracle_price.ok_or(Code::Context)?;
+        let before = self.slots.get(&(account, market)).copied().unwrap_or_default();
+        let mut after = before;
+        *open_lots(&mut after, side) += qty_lots;
+        let worse = after.worse_side();
+        if worse <= before.worse_side() {
+            return Ok(());
+        }
+        let per_lot = mark as u128 * mk.config.tick_size as u128;
+        let risk = &mk.perp.as_ref().expect("perp market").risk;
+        if worse > MAX_PERP_LOTS as u128 || worse * per_lot > perp::max_notional(risk) {
+            return Err(Code::Funds);
+        }
+        if !self.margin_with(account, Some((market, after))).meets_initial() {
+            return Err(Code::Funds);
+        }
+        Ok(())
+    }
+
+    /// Whether an account has anything at stake in perps.
+    fn has_perps(&self, account: AccountId) -> bool {
+        self.cash.contains_key(&account)
+            || self
+                .slots
+                .range((account, 0)..=(account, MarketId::MAX))
+                .next()
+                .is_some()
+    }
+
+    /// An account's margin at current marks, with `over` in place of (or
+    /// in addition to) its slot in one market. O(its slots and the
+    /// collateral assets).
+    fn margin_with(&self, account: AccountId, over: Option<(MarketId, Slot)>) -> Margin {
+        let mut m = Margin {
+            equity: self.cash(account),
+            ..Margin::default()
+        };
+        for (&asset, c) in &self.collateral {
+            let free = self.balances.get(&(account, asset)).map_or(0, |b| b.free);
+            if free == 0 {
+                continue;
+            }
+            let value = match c.price {
+                CollateralPrice::Settlement => collateral_value(free, 1, 1, 1, 0),
+                CollateralPrice::Market(id) => {
+                    let mk = &self.markets[&id];
+                    mk.oracle_price.map_or(0, |p| {
+                        collateral_value(free, p, mk.config.tick_size, mk.config.lot_size, c.haircut_bps)
+                    })
+                }
+            };
+            m.equity = m.equity.saturating_add(value as i128);
+        }
+        let mut add = |market: MarketId, s: &Slot| {
+            let mk = &self.markets[&market];
+            let risk = &mk.perp.as_ref().expect("slot in a perp market").risk;
+            let per_lot = mk.oracle_price.unwrap_or(0) as u128 * mk.config.tick_size as u128;
+            m.equity = m.equity.saturating_add(s.unrealized(per_lot));
+            m.initial = m
+                .initial
+                .saturating_add(requirement(risk, s.worse_side() * per_lot, Rate::Initial));
+            m.maintenance = m.maintenance.saturating_add(requirement(
+                risk,
+                s.size.unsigned_abs() as u128 * per_lot,
+                Rate::Maintenance,
+            ));
+        };
+        let mut over_seen = false;
+        for (&(_, market), s) in self.slots.range((account, 0)..=(account, MarketId::MAX)) {
+            match over {
+                Some((om, os)) if om == market => {
+                    add(market, &os);
+                    over_seen = true;
+                }
+                _ => add(market, s),
+            }
+        }
+        if let Some((om, os)) = over
+            && !over_seen
+        {
+            add(om, &os);
+        }
+        m
+    }
+
+    /// Applies one side of a perp fill to the account's slot and the
+    /// market's open interest. Returns the P&L it realizes.
+    fn perp_fill(&mut self, account: AccountId, market: MarketId, buy: bool, qty: u64, price: u128) -> i128 {
+        let s = self.slots.entry((account, market)).or_default();
+        let old = s.size;
+        let realized = s.fill(buy, qty, price);
+        let new = s.size;
+        let p = self
+            .markets
+            .get_mut(&market)
+            .and_then(|m| m.perp.as_mut())
+            .expect("perp market");
+        let oi = p.open_interest as i128 + new.max(0) as i128 - old.max(0) as i128;
+        p.open_interest = u64::try_from(oi).expect("open interest stays non-negative");
+        self.dirty
+            .extend([Leaf::Position(account, market), Leaf::Market(market)]);
+        realized
+    }
+
+    /// Moves an account's perps cash by `delta`. A gain first pays down any
+    /// debt and the rest goes to the settlement balance; a loss comes out of
+    /// the free settlement balance first and the rest becomes debt.
+    fn cash_delta(&mut self, account: AccountId, delta: i128) {
+        if delta == 0 {
+            return;
+        }
+        let settlement = self.settlement.expect("perp markets need a settlement asset");
+        let old = self.cash(account);
+        let mut v = old + delta;
+        if v > 0 {
+            self.credit(account, settlement, v as u128);
+            v = 0;
+        } else if v < 0
+            && let Some(b) = self.balances.get_mut(&(account, settlement))
+        {
+            let take = b.free.min(v.unsigned_abs());
+            if take > 0 {
+                b.free -= take;
+                v += take as i128;
+                self.dirty.insert(Leaf::Balance(account, settlement));
+            }
+        }
+        if v != old {
+            if v == 0 {
+                self.cash.remove(&account);
+            } else {
+                self.cash.insert(account, v);
+            }
+            self.dirty.insert(Leaf::Margin(account));
+        }
+    }
+
+    /// Brings slots' resting lots in line with the book for every order a
+    /// book call touched, and drops slots left empty.
+    fn reconcile_perp_orders(&mut self, market: MarketId, touched: &BTreeSet<OrderKey>) {
+        for k in touched {
+            let now = self.markets[&market]
+                .book
+                .get(&OrderRef {
+                    account: k.account,
+                    id: k.id,
+                })
+                .map(|r| (r.side, r.qty_lots));
+            let was = self.perp_orders.get(k).copied();
+            let slot = self.slots.entry((k.account, market)).or_default();
+            if let Some((side, q)) = was {
+                *open_lots(slot, side) -= q;
+            }
+            if let Some((side, q)) = now {
+                *open_lots(slot, side) += q;
+            }
+            if slot.is_empty() {
+                self.slots.remove(&(k.account, market));
+            }
+            match now {
+                Some(v) => self.perp_orders.insert(*k, v),
+                None => self.perp_orders.remove(k),
+            };
         }
     }
 
@@ -753,6 +1059,12 @@ impl State {
                     .filter(|b| b.free >= amount as u128)
                     .ok_or(Code::Funds)?;
                 b.free -= amount as u128;
+                // Collateral may leave only while the account keeps its initial margin.
+                if self.collateral.contains_key(&asset) && self.has_perps(account) && !self.margin(account).meets_initial()
+                {
+                    self.balances.get_mut(&(account, asset)).expect("just debited").free += amount as u128;
+                    return Err(Code::Funds);
+                }
                 self.dirty.insert(Leaf::Balance(account, asset));
                 fx.push(Effect::Withdrawn {
                     account,
@@ -779,18 +1091,11 @@ impl State {
         Ok(())
     }
 
-    fn apply_admin(&mut self, action: AdminAction, fx: &mut Vec<Effect>) -> Result<(), Code> {
+    fn apply_admin(&mut self, action: &AdminAction, fx: &mut Vec<Effect>) -> Result<(), Code> {
         match action {
             AdminAction::MarketConfig(cfg) => {
-                let fees = Fees {
-                    maker_bps: cfg.maker_fee_bps,
-                    taker_bps: cfg.taker_fee_bps,
-                };
-                let sizes_ok =
-                    (1..=MAX_TICK_OR_LOT).contains(&cfg.tick_size) && (1..=MAX_TICK_OR_LOT).contains(&cfg.lot_size);
-                if fees.validate().is_err() || !sizes_ok || cfg.base_asset == cfg.quote_asset {
-                    return Err(Code::Invalid);
-                }
+                let cfg = *cfg;
+                let fees = market_fees(&cfg).ok_or(Code::Invalid)?;
                 match self.markets.get_mut(&cfg.market) {
                     // Only status may change after creation: existing locks depend on the rest.
                     Some(m) => {
@@ -811,6 +1116,7 @@ impl State {
                                 config: cfg,
                                 book,
                                 oracle_price: None,
+                                perp: None,
                             },
                         );
                     }
@@ -822,8 +1128,60 @@ impl State {
                 if p.max_lifetime_blocks == 0 || p.idle_timeout_blocks == 0 {
                     return Err(Code::Invalid);
                 }
-                self.policy = p;
+                self.policy = *p;
                 fx.push(Effect::ChannelPolicySet);
+            }
+            AdminAction::PerpMarket { config, risk } => {
+                let fees = market_fees(config).ok_or(Code::Invalid)?;
+                if self.settlement != Some(config.quote_asset)
+                    || self.markets.contains_key(&config.market)
+                    || risk.validate().is_err()
+                {
+                    return Err(Code::Invalid);
+                }
+                self.markets.insert(
+                    config.market,
+                    Market {
+                        config: *config,
+                        book: Book::new(config.market, fees),
+                        oracle_price: None,
+                        perp: Some(Perp {
+                            risk: risk.clone(),
+                            open_interest: 0,
+                        }),
+                    },
+                );
+                self.dirty.insert(Leaf::Market(config.market));
+                fx.push(Effect::MarketConfigured { market: config.market });
+            }
+            AdminAction::Collateral(c) => {
+                if c.haircut_bps >= 10_000 {
+                    return Err(Code::Invalid);
+                }
+                match c.price {
+                    CollateralPrice::Settlement => {
+                        if c.haircut_bps != 0 || self.settlement.is_some_and(|a| a != c.asset) {
+                            return Err(Code::Invalid);
+                        }
+                    }
+                    CollateralPrice::Market(m) => {
+                        let settlement = self.settlement.ok_or(Code::Invalid)?;
+                        let mk = self.markets.get(&m).ok_or(Code::Invalid)?;
+                        if mk.perp.is_some() || mk.config.base_asset != c.asset || mk.config.quote_asset != settlement {
+                            return Err(Code::Invalid);
+                        }
+                    }
+                }
+                // Only the haircut may change.
+                if self.collateral.get(&c.asset).is_some_and(|old| old.price != c.price) {
+                    return Err(Code::Invalid);
+                }
+                self.collateral.insert(c.asset, *c);
+                if c.price == CollateralPrice::Settlement {
+                    self.settlement = Some(c.asset);
+                }
+                self.dirty.insert(Leaf::Collateral(c.asset));
+                fx.push(Effect::CollateralConfigured { asset: c.asset });
             }
         }
         Ok(())
@@ -919,11 +1277,24 @@ impl State {
             }
             Leaf::Market(m) => {
                 let mk = &self.markets[&m];
-                (
-                    Namespace::Market,
-                    enc(&m),
-                    Some(enc(&(mk.config, mk.oracle_price, mk.book.next_seq()))),
-                )
+                let v = match &mk.perp {
+                    None => enc(&(mk.config, mk.oracle_price, mk.book.next_seq())),
+                    Some(p) => enc(&(mk.config, mk.oracle_price, mk.book.next_seq(), &p.risk, p.open_interest)),
+                };
+                (Namespace::Market, enc(&m), Some(v))
+            }
+            Leaf::Position(a, m) => {
+                let v = self
+                    .slots
+                    .get(&(a, m))
+                    .filter(|s| s.size != 0)
+                    .map(|s| enc(&(s.size, s.cost)));
+                (Namespace::Position, enc(&(a, m)), v)
+            }
+            Leaf::Margin(a) => (Namespace::Margin, enc(&a), self.cash.get(&a).map(enc)),
+            Leaf::Collateral(asset) => {
+                let c = &self.collateral[&asset];
+                (Namespace::Collateral, enc(&asset), Some(enc(&(c.haircut_bps, c.price))))
             }
             Leaf::Channel(id) => {
                 let v = self.channels.get(&id).map(|c| {
@@ -952,6 +1323,43 @@ impl State {
         }
     }
 
+    /// Perps invariants: cash never positive, long and short open interest
+    /// equal and as recorded, and every slot matching what the books and
+    /// positions say it should be.
+    fn audit_perps(&self) {
+        assert!(self.cash.values().all(|&c| c < 0), "cash must be a debt, and absent when zero");
+        let mut expected: BTreeMap<(AccountId, MarketId), Slot> = BTreeMap::new();
+        let mut orders: BTreeMap<OrderKey, (Side, u64)> = BTreeMap::new();
+        for (&id, m) in &self.markets {
+            let Some(p) = &m.perp else { continue };
+            for r in m.book.orders() {
+                let e = expected.entry((r.order.account, id)).or_default();
+                *open_lots(e, r.side) += r.qty_lots;
+                orders.insert(key(&r.order), (r.side, r.qty_lots));
+            }
+            let (mut long, mut short) = (0u128, 0u128);
+            for (&(a, mid), s) in &self.slots {
+                if mid != id {
+                    continue;
+                }
+                if s.size > 0 {
+                    long += s.size as u128;
+                } else {
+                    short += s.size.unsigned_abs() as u128;
+                }
+                if s.size != 0 {
+                    let e = expected.entry((a, id)).or_default();
+                    (e.size, e.cost) = (s.size, s.cost);
+                }
+                assert!(s.size != 0 || s.cost == 0, "a flat position with cost left over");
+            }
+            assert_eq!(long, short, "market {id}: long and short open interest differ");
+            assert_eq!(long, p.open_interest as u128, "market {id}: open interest out of date");
+        }
+        assert_eq!(self.slots, expected, "slots out of sync with books and positions");
+        assert_eq!(self.perp_orders, orders, "perp order index out of sync with the books");
+    }
+
     /// The custody set's key schedule, once links have arrived.
     pub fn key_schedule(&self) -> Option<&KeySchedule> {
         self.key_schedule.as_ref()
@@ -968,9 +1376,21 @@ impl State {
                 locked_by_balance.insert((a, asset), b.locked);
             }
         }
+        // Fills are zero-sum, so in the settlement asset, balances plus
+        // perps cash less open entry cost is what came in.
+        let perps_adjust: i128 =
+            self.cash.values().sum::<i128>() - self.slots.values().map(|s| s.cost).sum::<i128>();
         for (asset, &s) in supply {
-            assert_eq!(held.get(asset).copied().unwrap_or(0), s, "asset {asset} not conserved");
+            let mut h = held.get(asset).copied().unwrap_or(0) as i128;
+            if Some(*asset) == self.settlement {
+                h += perps_adjust;
+            }
+            assert_eq!(h, s as i128, "asset {asset} not conserved");
         }
+        if self.settlement.is_none() {
+            assert_eq!(perps_adjust, 0, "perps cash without a settlement asset");
+        }
+        self.audit_perps();
         assert!(
             held.iter().all(|(a, &n)| n == 0 || supply.contains_key(a)),
             "an asset appeared from nowhere"
@@ -994,6 +1414,23 @@ impl State {
         let per_account: usize = self.accounts.iter().map(|a| a.channels as usize).sum();
         assert_eq!(per_account, self.channels.len(), "channel counts out of sync");
     }
+}
+
+fn open_lots(s: &mut Slot, side: Side) -> &mut u64 {
+    match side {
+        Side::Bid => &mut s.bids,
+        Side::Ask => &mut s.asks,
+    }
+}
+
+/// A market config's fees, if its fees, sizes and assets are valid.
+fn market_fees(cfg: &MarketConfig) -> Option<Fees> {
+    let fees = Fees {
+        maker_bps: cfg.maker_fee_bps,
+        taker_bps: cfg.taker_fee_bps,
+    };
+    let sizes_ok = (1..=MAX_TICK_OR_LOT).contains(&cfg.tick_size) && (1..=MAX_TICK_OR_LOT).contains(&cfg.lot_size);
+    (fees.validate().is_ok() && sizes_ok && cfg.base_asset != cfg.quote_asset).then_some(fees)
 }
 
 fn enc<T: BorshSerialize + ?Sized>(v: &T) -> Vec<u8> {

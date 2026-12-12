@@ -21,6 +21,12 @@ pub enum Namespace {
     Global = 6,
     /// `deposit id`: a deposit already credited, for replay protection.
     Deposit = 7,
+    /// `(account, market)`: a perp position's size and entry cost.
+    Position = 8,
+    /// `account`: perps cash, which is never positive (a debt backed by collateral).
+    Margin = 9,
+    /// `asset`: a collateral asset's haircut and price source.
+    Collateral = 10,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the
