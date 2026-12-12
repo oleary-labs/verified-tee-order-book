@@ -77,7 +77,7 @@ struct T {
     nonce: BTreeMap<u32, u64>,
     admin: u64,
     deposit: u64,
-    supply: BTreeMap<u16, u128>,
+    supply: BTreeMap<u16, i128>,
     committer: Committer,
     image: Image,
     /// Every block, its output and the state root after it.
@@ -155,7 +155,7 @@ impl T {
 
     fn deposit(&mut self, account: u32, asset: u16, amount: u64) -> Input {
         self.deposit += 1;
-        *self.supply.entry(asset).or_default() += amount as u128;
+        *self.supply.entry(asset).or_default() += amount as i128;
         Input::Deposit(Deposit {
             account,
             asset,
@@ -222,7 +222,7 @@ impl T {
         for o in &out.outcomes {
             for e in &o.effects {
                 if let Effect::Withdrawn { asset, amount, .. } = e {
-                    *self.supply.get_mut(asset).unwrap() -= *amount as u128;
+                    *self.supply.get_mut(asset).unwrap() -= *amount as i128;
                 }
             }
         }

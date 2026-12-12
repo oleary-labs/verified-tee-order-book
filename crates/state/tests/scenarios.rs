@@ -17,7 +17,7 @@ struct T {
     nonce: BTreeMap<u32, u64>,
     admin: u64,
     deposit: u64,
-    supply: BTreeMap<u16, u128>,
+    supply: BTreeMap<u16, i128>,
 }
 
 fn market(status: MarketStatus) -> MarketConfig {
@@ -71,7 +71,7 @@ impl T {
 
     fn deposit(&mut self, account: u32, asset: u16, amount: u64) -> Input {
         self.deposit += 1;
-        *self.supply.entry(asset).or_default() += amount as u128;
+        *self.supply.entry(asset).or_default() += amount as i128;
         Input::Deposit(Deposit {
             account,
             asset,

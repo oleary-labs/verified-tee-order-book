@@ -62,7 +62,7 @@ fn every_profile_keeps_invariants_and_records_expected_outcomes() {
     for profile in Profile::ALL {
         let w = generate(&cfg(profile, 6, 3_000)).unwrap();
         let adapted = adapter::adapt(&w).unwrap();
-        let supply = genesis_supply(&w);
+        let supply = genesis_supply(&w).into_iter().map(|(a, n)| (a, n as i128)).collect();
         let mut stage = StateStage::new(&w).unwrap();
         stage.state.audit(&supply);
         let (bytes, _) = encode_log(&w);

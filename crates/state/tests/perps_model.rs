@@ -1,0 +1,675 @@
+//! Gate (perps plan, P1): a naive reference model recomputes every
+//! account's equity and requirements from scratch after every input, and
+//! predicts every perp order's and withdrawal's margin decision before it
+//! is applied. `apply` must agree exactly.
+//!
+//! The model is written independently of `state`: positions from fill
+//! effects with their own average-entry arithmetic, requirements in the
+//! `notional × rate − cumulative offset` form rather than bracket by
+//! bracket, and every account recomputed in full each time. It reads only
+//! primary state from `apply`: balances, cash and resting orders.
+//!
+//! `PERPS_MODEL_INPUTS` sets inputs per seed, over 3 seeds (default 30,000;
+//! the plan's gate is millions in total, for example 1,000,000).
+
+use std::collections::BTreeMap;
+
+use detrand::Rng;
+use state::*;
+use types::account::{AccountOp, AccountOpBody, RegisterAccount};
+use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
+use types::system::{
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleUpdate,
+    PerpRisk, RiskTier,
+};
+
+const USDC: u16 = 0;
+const BTC: u16 = 1;
+const SPOT: u16 = 0;
+const PERPS: [u16; 2] = [1, 2];
+const ACCOUNTS: u32 = 12;
+const HAIRCUT: u16 = 1_500;
+const SPOT_LOT: u64 = 2;
+/// Resting orders per account before it cancels its oldest.
+const MAX_RESTING: usize = 20;
+
+fn tiers() -> Vec<RiskTier> {
+    vec![
+        RiskTier {
+            notional_ceiling: 5_000,
+            initial_bps: 1_000,
+            maintenance_bps: 500,
+        },
+        RiskTier {
+            notional_ceiling: 20_000,
+            initial_bps: 2_000,
+            maintenance_bps: 1_000,
+        },
+        RiskTier {
+            notional_ceiling: 60_000,
+            initial_bps: 5_000,
+            maintenance_bps: 2_500,
+        },
+    ]
+}
+
+/// Market 1 has tick 1 and no fees; market 2 has tick 3, a rebate and a fee.
+fn perp_config(market: u16) -> MarketConfig {
+    MarketConfig {
+        market,
+        base_asset: 10 + market,
+        quote_asset: USDC,
+        tick_size: if market == 1 { 1 } else { 3 },
+        lot_size: 1,
+        maker_fee_bps: if market == 1 { 0 } else { -2 },
+        taker_fee_bps: if market == 1 { 0 } else { 7 },
+        status: MarketStatus::Active,
+    }
+}
+
+/// The model: marks and positions it tracks itself.
+#[derive(Default)]
+struct Model {
+    /// Perp mark (ticks) per market, and the spot price of BTC.
+    marks: BTreeMap<u16, u64>,
+    btc_price: Option<u64>,
+    /// `(size, cost)` per (account, perp market).
+    positions: BTreeMap<(u32, u16), (i128, i128)>,
+    /// Resting lots per account and perp market, `(bids, asks)`: rebuilt
+    /// from the books once per input.
+    open: BTreeMap<u32, BTreeMap<u16, (u128, u128)>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ModelMargin {
+    equity: i128,
+    initial: u128,
+    maintenance: u128,
+}
+
+impl Model {
+    fn tick(market: u16) -> u128 {
+        perp_config(market).tick_size as u128
+    }
+
+    /// `notional × rate − cumulative offset`, for the bracket the notional
+    /// falls in (the last one past every ceiling), rounded up.
+    fn requirement(notional: u128, initial: bool) -> u128 {
+        let t = tiers();
+        let rate = |i: usize| {
+            (if initial {
+                t[i].initial_bps
+            } else {
+                t[i].maintenance_bps
+            }) as u128
+        };
+        let k = t
+            .iter()
+            .position(|x| notional <= x.notional_ceiling)
+            .unwrap_or(t.len() - 1);
+        let mut offset = 0u128;
+        for j in 0..k {
+            offset += t[j].notional_ceiling * (rate(j + 1) - rate(j));
+        }
+        (notional * rate(k) - offset).div_ceil(10_000)
+    }
+
+    fn refresh_open(&mut self, s: &State) {
+        for a in 0..ACCOUNTS {
+            self.open.insert(a, Self::open_lots(s, a));
+        }
+    }
+
+    fn open_of(&self, account: u32) -> BTreeMap<u16, (u128, u128)> {
+        self.open.get(&account).cloned().unwrap_or_default()
+    }
+
+    /// Open lots per (market, side) from the account's resting orders.
+    fn open_lots(s: &State, account: u32) -> BTreeMap<u16, (u128, u128)> {
+        let mut out: BTreeMap<u16, (u128, u128)> = BTreeMap::new();
+        for (m, r, _) in s.orders_of(account) {
+            if PERPS.contains(&m) {
+                let e = out.entry(m).or_default();
+                match r.side {
+                    Side::Bid => e.0 += r.qty_lots as u128,
+                    Side::Ask => e.1 += r.qty_lots as u128,
+                }
+            }
+        }
+        out
+    }
+
+    /// Everything recomputed from scratch, optionally with an extra order
+    /// counted as resting and a different free balance of one asset.
+    fn margin(
+        &self,
+        s: &State,
+        account: u32,
+        extra: Option<(u16, Side, u64)>,
+        free_override: Option<(u16, u128)>,
+    ) -> ModelMargin {
+        let free = |asset: u16| match free_override {
+            Some((a, f)) if a == asset => f,
+            _ => s.balance(account, asset).free,
+        };
+        let mut equity = s.cash(account) + free(USDC) as i128;
+        if let Some(p) = self.btc_price {
+            let gross = free(BTC) * p as u128 / SPOT_LOT as u128;
+            equity += (gross * (10_000 - HAIRCUT as u128) / 10_000) as i128;
+        }
+        let mut open = self.open_of(account);
+        if let Some((m, side, q)) = extra {
+            let e = open.entry(m).or_default();
+            match side {
+                Side::Bid => e.0 += q as u128,
+                Side::Ask => e.1 += q as u128,
+            }
+        }
+        let (mut initial, mut maintenance) = (0u128, 0u128);
+        for m in PERPS {
+            let (size, cost) = self.positions.get(&(account, m)).copied().unwrap_or((0, 0));
+            let (bids, asks) = open.get(&m).copied().unwrap_or((0, 0));
+            if size == 0 && bids == 0 && asks == 0 {
+                continue;
+            }
+            let per_lot = self.marks.get(&m).copied().unwrap_or(0) as u128 * Self::tick(m);
+            equity += size * per_lot as i128 - cost;
+            let worse = (size + bids as i128).unsigned_abs().max((size - asks as i128).unsigned_abs());
+            initial += Self::requirement(worse * per_lot, true);
+            maintenance += Self::requirement(size.unsigned_abs() * per_lot, false);
+        }
+        ModelMargin {
+            equity,
+            initial,
+            maintenance,
+        }
+    }
+
+    fn meets_initial(m: &ModelMargin) -> bool {
+        m.equity >= 0 && m.equity as u128 >= m.initial
+    }
+
+    fn has_perps(&self, s: &State, account: u32) -> bool {
+        s.cash(account) != 0
+            || PERPS
+                .iter()
+                .any(|m| self.positions.get(&(account, *m)).is_some_and(|p| p.0 != 0))
+            || !self.open_of(account).is_empty()
+    }
+
+    /// The margin verdict for a perp order: `Some(true)` if margin allows
+    /// it, `Some(false)` for `FUNDS`, `None` if something else decides.
+    fn perp_order(&self, s: &State, account: u32, market: u16, side: Side, price: u64, qty: u64) -> Option<bool> {
+        if price > MAX_PERP_PRICE_TICKS || qty > MAX_PERP_LOTS {
+            return None;
+        }
+        let mark = *self.marks.get(&market)?;
+        let (size, _) = self.positions.get(&(account, market)).copied().unwrap_or((0, 0));
+        let (bids, asks) = self.open_of(account).get(&market).copied().unwrap_or((0, 0));
+        let worse = |b: u128, a: u128| (size + b as i128).unsigned_abs().max((size - a as i128).unsigned_abs());
+        let before = worse(bids, asks);
+        let after = match side {
+            Side::Bid => worse(bids + qty as u128, asks),
+            Side::Ask => worse(bids, asks + qty as u128),
+        };
+        if after <= before {
+            return Some(true);
+        }
+        let last = tiers().last().unwrap().notional_ceiling;
+        if after > MAX_PERP_LOTS as u128 || after * mark as u128 * Self::tick(market) > last {
+            return Some(false);
+        }
+        Some(Self::meets_initial(&self.margin(s, account, Some((market, side, qty)), None)))
+    }
+
+    /// The margin verdict for a withdrawal that the free balance covers.
+    fn withdrawal(&self, s: &State, account: u32, asset: u16, amount: u64) -> Option<bool> {
+        let free = s.balance(account, asset).free;
+        if amount as u128 > free {
+            return Some(false);
+        }
+        if !self.has_perps(s, account) {
+            return Some(true);
+        }
+        Some(Self::meets_initial(&self.margin(s, account, None, Some((asset, free - amount as u128)))))
+    }
+
+    /// Positions from fill effects, with the model's own arithmetic, and
+    /// a check of each side's realized P&L.
+    fn observe(&mut self, effects: &[Effect]) {
+        let mut realized: BTreeMap<u32, i128> = BTreeMap::new();
+        for e in effects {
+            match *e {
+                Effect::Fill {
+                    market,
+                    maker,
+                    taker,
+                    taker_side,
+                    price_ticks,
+                    qty_lots,
+                    ..
+                } if PERPS.contains(&market) => {
+                    let (buyer, seller) = if taker_side == 0 {
+                        (taker.account, maker.account)
+                    } else {
+                        (maker.account, taker.account)
+                    };
+                    let price = price_ticks as i128 * Self::tick(market) as i128;
+                    for (who, sign) in [(buyer, 1i128), (seller, -1)] {
+                        let (size, cost) = self.positions.entry((who, market)).or_default();
+                        let q = qty_lots as i128;
+                        let mut r = 0;
+                        // Closing part, at average entry, truncated toward zero.
+                        if *size != 0 && size.signum() != sign {
+                            let close = q.min(size.abs());
+                            let removed = *cost * close / size.abs();
+                            r = -sign * close * price - removed;
+                            *cost -= removed;
+                            *size -= -sign * close;
+                            let open = q - close;
+                            *size += sign * open;
+                            *cost += sign * open * price;
+                        } else {
+                            *size += sign * q;
+                            *cost += sign * q * price;
+                        }
+                        realized.insert(who, r);
+                    }
+                }
+                Effect::Position {
+                    account,
+                    market,
+                    size,
+                    realized: got,
+                } => {
+                    assert_eq!(realized.remove(&account), Some(got), "realized P&L, account {account}");
+                    assert_eq!(self.positions[&(account, market)].0, size as i128, "size after fill");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Run {
+    s: State,
+    m: Model,
+    h: u64,
+    admin: u64,
+    deposit: u64,
+    nonce: Vec<u64>,
+    recent: Vec<Vec<u64>>,
+    supply: BTreeMap<u16, i128>,
+    stats: BTreeMap<&'static str, u64>,
+}
+
+impl Run {
+    fn admin(&mut self, action: AdminAction) -> Input {
+        self.admin += 1;
+        Input::Admin(AdminTx {
+            seq: self.admin,
+            action,
+            sig: [0; 64],
+        })
+    }
+
+    fn deposit(&mut self, account: u32, asset: u16, amount: u64) -> Input {
+        self.deposit += 1;
+        Input::Deposit(Deposit {
+            account,
+            asset,
+            amount,
+            deposit_id: self.deposit,
+            attestations: vec![],
+        })
+    }
+
+    fn next_nonce(&mut self, account: u32) -> u64 {
+        self.nonce[account as usize] += 1;
+        self.nonce[account as usize]
+    }
+
+    fn new(seed: u64) -> (Self, Rng) {
+        let mut r = Run {
+            s: State::new(),
+            m: Model::default(),
+            h: 0,
+            admin: 0,
+            deposit: 0,
+            nonce: vec![0; ACCOUNTS as usize],
+            recent: vec![Vec::new(); ACCOUNTS as usize],
+            supply: BTreeMap::new(),
+            stats: BTreeMap::new(),
+        };
+        let mut g: Vec<Input> = (0..ACCOUNTS)
+            .map(|i| {
+                Input::RegisterAccount(RegisterAccount {
+                    pubkey: [i as u8; 32],
+                    possession: [0; 64],
+                })
+            })
+            .collect();
+        g.push(r.admin(AdminAction::Collateral(CollateralConfig {
+            asset: USDC,
+            haircut_bps: 0,
+            price: CollateralPrice::Settlement,
+        })));
+        g.push(r.admin(AdminAction::MarketConfig(MarketConfig {
+            market: SPOT,
+            base_asset: BTC,
+            quote_asset: USDC,
+            tick_size: 1,
+            lot_size: SPOT_LOT,
+            maker_fee_bps: 0,
+            taker_fee_bps: 0,
+            status: MarketStatus::Active,
+        })));
+        g.push(r.admin(AdminAction::Collateral(CollateralConfig {
+            asset: BTC,
+            haircut_bps: HAIRCUT,
+            price: CollateralPrice::Market(SPOT),
+        })));
+        for m in PERPS {
+            g.push(r.admin(AdminAction::PerpMarket {
+                config: perp_config(m),
+                risk: PerpRisk { tiers: tiers() },
+            }));
+        }
+        let mut rng = Rng::new(seed);
+        for a in 0..ACCOUNTS {
+            g.push(r.deposit(a, USDC, rng.range(500, 8_000)));
+            g.push(r.deposit(a, BTC, rng.range(0, 60)));
+        }
+        r.apply(g);
+        (r, rng)
+    }
+
+    /// Applies one block, updates the model, and checks every account.
+    fn apply(&mut self, inputs: Vec<Input>) -> Vec<OutcomeRecord> {
+        self.h += 1;
+        let out = self
+            .s
+            .apply(&InputBlock {
+                height: self.h,
+                time_ns: 0,
+                inputs: inputs.clone(),
+            })
+            .unwrap();
+        for rec in out.outcomes.iter().filter(|o| o.index != BLOCK_LEVEL) {
+            if rec.status == Status::Accepted {
+                if let Input::Oracle(o) = &inputs[rec.index as usize] {
+                    if o.market == SPOT {
+                        self.m.btc_price = Some(o.price_ticks);
+                    } else {
+                        self.m.marks.insert(o.market, o.price_ticks);
+                    }
+                }
+            }
+            for e in &rec.effects {
+                match *e {
+                    Effect::Deposited { asset, amount, .. } => *self.supply.entry(asset).or_default() += amount as i128,
+                    Effect::Withdrawn { asset, amount, .. } => *self.supply.entry(asset).or_default() -= amount as i128,
+                    _ => {}
+                }
+            }
+            self.m.observe(&rec.effects);
+        }
+        self.m.refresh_open(&self.s);
+        // The full audit walks all state; the model's checks below run every input.
+        if self.h.is_multiple_of(100) {
+            self.s.audit(&self.supply);
+        }
+        for a in 0..ACCOUNTS {
+            for m in PERPS {
+                let (size, cost) = self.m.positions.get(&(a, m)).copied().unwrap_or((0, 0));
+                let (gs, gc) = self.s.position(a, m);
+                assert_eq!((gs as i128, gc), (size, cost), "position, account {a} market {m}");
+            }
+            let want = self.m.margin(&self.s, a, None, None);
+            let got = self.s.margin(a);
+            assert_eq!(
+                (got.equity, got.initial, got.maintenance),
+                (want.equity, want.initial, want.maintenance),
+                "margin, account {a}, height {}",
+                self.h
+            );
+            if got.equity < 0 {
+                self.count("account with negative equity");
+            }
+            if self.s.cash(a) < 0 {
+                self.count("account in debt");
+            }
+        }
+        out.outcomes
+    }
+
+    fn count(&mut self, what: &'static str) {
+        *self.stats.entry(what).or_default() += 1;
+    }
+
+    /// One random input, with the model's prediction where margin decides.
+    fn step(&mut self, rng: &mut Rng) {
+        let a = rng.below(ACCOUNTS as u64) as u32;
+        let roll = rng.below(100);
+        let mut prediction: Option<(&'static str, bool)> = None;
+        // An account with many resting orders cancels its oldest, as a real
+        // one would; this also keeps each input's cost flat over long runs.
+        let resting = self.s.orders_of(a);
+        let input = if resting.len() > MAX_RESTING {
+            let n = self.next_nonce(a);
+            Input::Order(Order {
+                account: a,
+                nonce: n,
+                expiry_height: u32::MAX,
+                body: OrderBody::Cancel {
+                    target: resting[0].1.order.id,
+                },
+            })
+        } else if roll < 55 {
+            let m = PERPS[rng.below(2) as usize];
+            let side = if rng.below(2) == 0 { Side::Bid } else { Side::Ask };
+            let kind = [OrderKind::Limit, OrderKind::Limit, OrderKind::Ioc, OrderKind::PostOnly][rng.below(4) as usize];
+            let stp = [Stp::CancelTaker, Stp::CancelMaker, Stp::CancelBoth][rng.below(3) as usize];
+            let mark = self.m.marks.get(&m).copied().unwrap_or(100);
+            let price = match rng.below(50) {
+                0 => MAX_PERP_PRICE_TICKS + 1,
+                1 => 0,
+                _ => (mark + rng.range(0, 10)).saturating_sub(5).max(1),
+            };
+            let qty = match rng.below(40) {
+                0 => MAX_PERP_LOTS + 1,
+                1 => rng.range(300, 2_000),
+                _ => rng.range(1, 60),
+            };
+            if let Some(v) = self.m.perp_order(&self.s, a, m, side, price, qty) {
+                prediction = Some(("perp order", v));
+            }
+            let n = self.next_nonce(a);
+            let r = &mut self.recent[a as usize];
+            r.push(n);
+            if r.len() > 6 {
+                r.remove(0);
+            }
+            Input::Order(Order {
+                account: a,
+                nonce: n,
+                expiry_height: u32::MAX,
+                body: OrderBody::Place {
+                    market: m,
+                    side_kind: SideKind::new(side, kind, stp),
+                    price_ticks: price,
+                    qty_lots: qty,
+                },
+            })
+        } else if roll < 70 {
+            let target = self.recent[a as usize].pop().unwrap_or(0);
+            let n = self.next_nonce(a);
+            Input::Order(Order {
+                account: a,
+                nonce: n,
+                expiry_height: u32::MAX,
+                body: OrderBody::Cancel {
+                    target: OrderId::Nonce(target),
+                },
+            })
+        } else if roll < 73 {
+            let n = self.next_nonce(a);
+            Input::Order(Order {
+                account: a,
+                nonce: n,
+                expiry_height: u32::MAX,
+                body: OrderBody::CancelAll {
+                    market: PERPS[rng.below(2) as usize],
+                },
+            })
+        } else if roll < 83 {
+            // Marks walk; BTC's price walks too.
+            let (market, price) = if rng.below(3) == 0 {
+                let p = self.m.btc_price.unwrap_or(80);
+                (SPOT, (p + rng.range(0, 16)).saturating_sub(8).clamp(10, 300))
+            } else {
+                let m = PERPS[rng.below(2) as usize];
+                let p = self.m.marks.get(&m).copied().unwrap_or(100);
+                (m, (p + rng.range(0, 12)).saturating_sub(6).clamp(20, 400))
+            };
+            Input::Oracle(OracleUpdate {
+                oracle: 0,
+                market,
+                price_ticks: price,
+                publish_time_ns: 0,
+                sig: [0; 64],
+            })
+        } else if roll < 90 {
+            let asset = if rng.below(2) == 0 { USDC } else { BTC };
+            let free = self.s.balance(a, asset).free as u64;
+            let amount = rng.range(1, free.max(1) + 20);
+            if let Some(v) = self.m.withdrawal(&self.s, a, asset, amount) {
+                prediction = Some(("withdrawal", v));
+            }
+            let n = self.next_nonce(a);
+            Input::AccountOp {
+                op: AccountOp {
+                    account: a,
+                    nonce: n,
+                    body: AccountOpBody::Withdraw {
+                        asset,
+                        amount,
+                        destination: [0; 32],
+                    },
+                    sig: [0; 64],
+                },
+                channel_key: None,
+            }
+        } else if roll < 93 {
+            let asset = if rng.below(2) == 0 { USDC } else { BTC };
+            let amount = rng.range(1, 3_000);
+            self.deposit(a, asset, amount)
+        } else {
+            // Spot BTC trading moves collateral between assets.
+            let side = if rng.below(2) == 0 { Side::Bid } else { Side::Ask };
+            let p = self.m.btc_price.unwrap_or(80);
+            let n = self.next_nonce(a);
+            Input::Order(Order {
+                account: a,
+                nonce: n,
+                expiry_height: u32::MAX,
+                body: OrderBody::Place {
+                    market: SPOT,
+                    side_kind: SideKind::new(side, OrderKind::Limit, Stp::CancelTaker),
+                    price_ticks: (p + rng.range(0, 6)).saturating_sub(3).max(1),
+                    qty_lots: rng.range(1, 10),
+                },
+            })
+        };
+        let spot_place = matches!(
+            &input,
+            Input::Order(Order {
+                body: OrderBody::Place { market: SPOT, .. },
+                ..
+            })
+        );
+        let had_perps = self.m.has_perps(&self.s, a);
+        let outcomes = self.apply(vec![input]);
+        let status = outcomes.iter().find(|o| o.index == 0).expect("one outcome").status;
+        if let Some((what, allowed)) = prediction {
+            match status {
+                Status::Rejected(Code::Funds) => {
+                    assert!(!allowed, "{what} rejected FUNDS but the model allows it (height {})", self.h);
+                    self.count(if what == "perp order" {
+                        "perp order rejected for margin"
+                    } else {
+                        "withdrawal rejected"
+                    });
+                }
+                Status::Accepted => {
+                    assert!(allowed, "{what} accepted but the model refuses it (height {})", self.h);
+                    self.count(if what == "perp order" {
+                        "perp order accepted"
+                    } else {
+                        "withdrawal accepted"
+                    });
+                }
+                _ => {}
+            }
+        }
+        // A spot lock of collateral never takes a perps account below its
+        // initial margin.
+        if spot_place && had_perps && status == Status::Accepted {
+            let m = self.m.margin(&self.s, a, None, None);
+            assert!(Model::meets_initial(&m), "spot lock broke initial margin (height {})", self.h);
+            self.count("spot order by a perps account");
+        }
+    }
+}
+
+#[test]
+fn margin_matches_the_reference_model() {
+    let per_seed: u64 = std::env::var("PERPS_MODEL_INPUTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30_000);
+    let mut stats: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for seed in 1..=3 {
+        let (mut run, mut rng) = Run::new(seed);
+        // Marks first, so perp orders can trade.
+        let marks: Vec<Input> = PERPS
+            .iter()
+            .map(|&m| (m, 100))
+            .chain([(SPOT, 80)])
+            .map(|(market, price_ticks)| {
+                Input::Oracle(OracleUpdate {
+                    oracle: 0,
+                    market,
+                    price_ticks,
+                    publish_time_ns: 0,
+                    sig: [0; 64],
+                })
+            })
+            .collect();
+        run.apply(marks);
+        for i in 1..=per_seed {
+            run.step(&mut rng);
+            if i.is_multiple_of(100_000) {
+                eprintln!("seed {seed}: {i} inputs");
+            }
+        }
+        run.s.audit(&run.supply);
+        for (k, v) in run.stats {
+            *stats.entry(k).or_default() += v;
+        }
+    }
+    for (k, v) in &stats {
+        println!("{k:>40}: {v}");
+    }
+    // Every decision path must actually be exercised.
+    for k in [
+        "perp order accepted",
+        "perp order rejected for margin",
+        "withdrawal accepted",
+        "withdrawal rejected",
+        "account in debt",
+        "spot order by a perps account",
+    ] {
+        assert!(stats.get(k).copied().unwrap_or(0) > 100, "too few: {k}");
+    }
+}

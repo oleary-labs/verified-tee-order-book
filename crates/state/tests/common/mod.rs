@@ -5,11 +5,14 @@ use state::{Code, Input};
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{ChannelOrder, Order, OrderBody, OrderId, SideKind};
 use types::system::{
-    AdminAction, AdminTx, ChannelPolicy, Deposit, MarketConfig, MarketStatus, NotaryInfo, NotarySetChange, OracleUpdate,
+    AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus,
+    NotaryInfo, NotarySetChange, OracleUpdate, PerpRisk, RiskTier,
 };
 
+/// Markets 0–3 are usually spot and 4–7 usually perps, but admin txs may
+/// try either kind on any ID.
 pub fn body(r: &mut Rng) -> OrderBody {
-    let market = r.below(4) as u16;
+    let market = r.below(8) as u16;
     match r.below(10) {
         0..=6 => {
             let side_kind = loop {
@@ -126,26 +129,45 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
             } else {
                 *admin_seq + 1
             };
-            let action = if r.below(3) == 0 {
-                AdminAction::ChannelPolicy(ChannelPolicy {
+            let action = match r.below(8) {
+                0 => AdminAction::ChannelPolicy(ChannelPolicy {
                     max_lifetime_blocks: r.below(400) as u32,
                     idle_timeout_blocks: r.below(200) as u32,
                     max_per_account: r.below(4) as u16,
-                })
-            } else {
-                let status =
-                    [MarketStatus::Active, MarketStatus::CancelOnly, MarketStatus::Halted][r.below(3) as usize];
-                let tick = if r.below(10) == 0 { r.next_u64() } else { r.range(1, 3) };
-                AdminAction::MarketConfig(MarketConfig {
-                    market: r.below(4) as u16,
-                    base_asset: 1 + r.below(2) as u16,
-                    quote_asset: 0,
-                    tick_size: tick,
-                    lot_size: r.range(1, 3),
-                    maker_fee_bps: r.below(20) as i16 - 10,
-                    taker_fee_bps: r.below(20) as u16,
-                    status,
-                })
+                }),
+                1..=3 => {
+                    let m = r.below(4) as u16;
+                    AdminAction::MarketConfig(config(r, m))
+                },
+                4 => {
+                    let m = r.below(8) as u16;
+                    AdminAction::MarketConfig(config(r, m))
+                },
+                // Usually asset 0 as the settlement asset, so perp markets
+                // (which quote in asset 0) can exist.
+                5 => AdminAction::Collateral(match r.below(4) {
+                    0 | 1 => CollateralConfig {
+                        asset: 0,
+                        haircut_bps: 0,
+                        price: CollateralPrice::Settlement,
+                    },
+                    _ => CollateralConfig {
+                        asset: r.below(3) as u16,
+                        haircut_bps: r.below(11_000) as u16,
+                        price: if r.below(4) == 0 {
+                            CollateralPrice::Settlement
+                        } else {
+                            CollateralPrice::Market(r.below(8) as u16)
+                        },
+                    },
+                }),
+                _ => {
+                    let m = 4 + r.below(4) as u16;
+                    AdminAction::PerpMarket {
+                        config: config(r, m),
+                        risk: risk(r),
+                    }
+                }
             };
             Input::Admin(AdminTx {
                 seq,
@@ -153,11 +175,11 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
                 sig: [0; 64],
             })
         }
-        94..=96 => Input::Rejected([Code::Decrypt, Code::Sig, Code::Context, Code::Channel][r.below(4) as usize]),
-        97 => Input::Oracle(OracleUpdate {
+        94 | 95 => Input::Rejected([Code::Decrypt, Code::Sig, Code::Context, Code::Channel][r.below(4) as usize]),
+        96 | 97 => Input::Oracle(OracleUpdate {
             oracle: 0,
-            market: r.below(5) as u16,
-            price_ticks: r.next_u64(),
+            market: r.below(9) as u16,
+            price_ticks: if r.below(4) == 0 { r.next_u64() } else { r.range(80, 120) },
             publish_time_ns: 0,
             sig: [0; 64],
         }),
@@ -167,5 +189,37 @@ pub fn input(r: &mut Rng, h: u64, admin_seq: &mut u64, accounts: &mut u32) -> In
                 power: 1,
             }],
         }),
+    }
+}
+
+/// Usually valid tiers; sometimes out of order or out of range.
+fn risk(r: &mut Rng) -> PerpRisk {
+    let mut ceiling = 0u128;
+    let tiers = (0..r.range(0, 4))
+        .map(|i| {
+            ceiling += if r.below(20) == 0 { 0 } else { r.range(1_000, 100_000) as u128 };
+            RiskTier {
+                notional_ceiling: ceiling,
+                initial_bps: (500 * (i + 1) + r.below(3) * 50) as u16,
+                maintenance_bps: (250 * (i + 1)) as u16,
+            }
+        })
+        .collect();
+    PerpRisk { tiers }
+}
+
+fn config(r: &mut Rng, market: u16) -> MarketConfig {
+    let status = [MarketStatus::Active, MarketStatus::Active, MarketStatus::CancelOnly, MarketStatus::Halted]
+        [r.below(4) as usize];
+    let tick = if r.below(10) == 0 { r.next_u64() } else { r.range(1, 3) };
+    MarketConfig {
+        market,
+        base_asset: 1 + r.below(2) as u16,
+        quote_asset: 0,
+        tick_size: tick,
+        lot_size: r.range(1, 3),
+        maker_fee_bps: r.below(20) as i16 - 10,
+        taker_fee_bps: r.below(20) as u16,
+        status,
     }
 }

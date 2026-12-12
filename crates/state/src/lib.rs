@@ -593,6 +593,17 @@ impl State {
                         (maker, taker)
                     };
                     if is_perp {
+                        fx.push(Effect::Fill {
+                            market,
+                            maker,
+                            taker,
+                            taker_side: side_byte(taker_side),
+                            price_ticks,
+                            qty_lots,
+                            quote_amount,
+                            maker_fee,
+                            taker_fee,
+                        });
                         let price = price_ticks as u128 * tick;
                         for (who, fee) in [(taker, taker_fee as i128), (maker, maker_fee)] {
                             let realized = self.perp_fill(who.account, market, who == buyer, qty_lots, price);
@@ -612,17 +623,6 @@ impl State {
                             price_ticks,
                             qty_lots,
                             taker_side: side_byte(taker_side),
-                        });
-                        fx.push(Effect::Fill {
-                            market,
-                            maker,
-                            taker,
-                            taker_side: side_byte(taker_side),
-                            price_ticks,
-                            qty_lots,
-                            quote_amount,
-                            maker_fee,
-                            taker_fee,
                         });
                         continue;
                     }
@@ -1366,8 +1366,10 @@ impl State {
     }
 
     /// Checks the accounting invariants; for tests. `supply` is deposits
-    /// minus withdrawals per asset.
-    pub fn audit(&self, supply: &BTreeMap<AssetId, u128>) {
+    /// minus withdrawals per asset. It can be negative for the settlement
+    /// asset: perps gains can be withdrawn while the matching losses are
+    /// still debt backed by other collateral.
+    pub fn audit(&self, supply: &BTreeMap<AssetId, i128>) {
         let mut held: BTreeMap<AssetId, u128> = BTreeMap::new();
         let mut locked_by_balance: BTreeMap<(AccountId, AssetId), u128> = BTreeMap::new();
         for (&(a, asset), b) in &self.balances {
@@ -1385,7 +1387,7 @@ impl State {
             if Some(*asset) == self.settlement {
                 h += perps_adjust;
             }
-            assert_eq!(h, s as i128, "asset {asset} not conserved");
+            assert_eq!(h, s, "asset {asset} not conserved");
         }
         if self.settlement.is_none() {
             assert_eq!(perps_adjust, 0, "perps cash without a settlement asset");
