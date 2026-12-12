@@ -161,6 +161,12 @@ pub struct State {
     /// Side and remaining lots of every resting perp order: what its
     /// account's slot counts. Derived from the books.
     perp_orders: BTreeMap<OrderKey, (Side, u64)>,
+    /// What the vault holds of each token: deposits less withdrawals.
+    /// Withdrawals may never take it below zero, so the vault never owes
+    /// more of a token than it holds, even while an account owes the
+    /// settlement asset against other collateral. Derived: it equals each
+    /// token's balances, plus cash less entry cost for the settlement asset.
+    net_deposits: BTreeMap<AssetId, u128>,
 }
 
 impl Default for State {
@@ -206,6 +212,7 @@ impl State {
             slots: BTreeMap::new(),
             cash: BTreeMap::new(),
             perp_orders: BTreeMap::new(),
+            net_deposits: BTreeMap::new(),
         }
     }
 
@@ -1058,6 +1065,9 @@ impl State {
                     .get_mut(&(account, asset))
                     .filter(|b| b.free >= amount as u128)
                     .ok_or(Code::Funds)?;
+                if self.net_deposits.get(&asset).copied().unwrap_or(0) < amount as u128 {
+                    return Err(Code::Vault);
+                }
                 b.free -= amount as u128;
                 // Collateral may leave only while the account keeps its initial margin.
                 if self.collateral.contains_key(&asset) && self.has_perps(account) && !self.margin(account).meets_initial()
@@ -1066,6 +1076,7 @@ impl State {
                     return Err(Code::Funds);
                 }
                 self.dirty.insert(Leaf::Balance(account, asset));
+                *self.net_deposits.get_mut(&asset).expect("checked above") -= amount as u128;
                 fx.push(Effect::Withdrawn {
                     account,
                     asset,
@@ -1083,6 +1094,7 @@ impl State {
         }
         self.dirty.insert(Leaf::Deposit(d.deposit_id));
         self.credit(d.account, d.asset, d.amount as u128);
+        *self.net_deposits.entry(d.asset).or_default() += d.amount as u128;
         fx.push(Effect::Deposited {
             account: d.account,
             asset: d.asset,
@@ -1366,9 +1378,8 @@ impl State {
     }
 
     /// Checks the accounting invariants; for tests. `supply` is deposits
-    /// minus withdrawals per asset. It can be negative for the settlement
-    /// asset: perps gains can be withdrawn while the matching losses are
-    /// still debt backed by other collateral.
+    /// minus withdrawals per asset. Signed, though the vault cap keeps it
+    /// non-negative: a negative supply is a failure `audit` reports.
     pub fn audit(&self, supply: &BTreeMap<AssetId, i128>) {
         let mut held: BTreeMap<AssetId, u128> = BTreeMap::new();
         let mut locked_by_balance: BTreeMap<(AccountId, AssetId), u128> = BTreeMap::new();
@@ -1392,6 +1403,15 @@ impl State {
         if self.settlement.is_none() {
             assert_eq!(perps_adjust, 0, "perps cash without a settlement asset");
         }
+        for (asset, &s) in supply {
+            assert!(s >= 0, "asset {asset}: more withdrawn than deposited");
+            let net = self.net_deposits.get(asset).copied().unwrap_or(0);
+            assert_eq!(net as i128, s, "asset {asset}: tracked vault holdings out of date");
+        }
+        assert!(
+            self.net_deposits.keys().all(|a| supply.contains_key(a)),
+            "vault holdings of an asset nobody deposited"
+        );
         self.audit_perps();
         assert!(
             held.iter().all(|(a, &n)| n == 0 || supply.contains_key(a)),

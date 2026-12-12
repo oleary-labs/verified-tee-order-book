@@ -27,6 +27,9 @@ pub enum Code {
     Channel,
     /// A malformed system or account transaction (bad admin sequence, replayed deposit, ...).
     Invalid,
+    /// A withdrawal of more of a token than the vault holds: another
+    /// account's debt in it isn't repaid yet.
+    Vault,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]

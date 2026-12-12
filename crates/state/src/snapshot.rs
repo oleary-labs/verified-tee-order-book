@@ -615,6 +615,35 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     {
         return Err(malformed("channel counts don't match open channels"));
     }
+    // What the vault holds of each token, by the conservation identity:
+    // balances, plus cash less entry cost for the settlement asset. It can
+    // never be negative (see `State::net_deposits`).
+    let overflow = || malformed("token totals overflow");
+    let mut net: BTreeMap<AssetId, i128> = BTreeMap::new();
+    for (&(_, asset), b) in &s.balances {
+        let held = b.free.checked_add(b.locked).ok_or_else(overflow)?;
+        let e = net.entry(asset).or_default();
+        *e = e
+            .checked_add(i128::try_from(held).map_err(|_| overflow())?)
+            .ok_or_else(overflow)?;
+    }
+    if let Some(a) = s.settlement {
+        let mut adjust = 0i128;
+        for c in s.cash.values() {
+            adjust = adjust.checked_add(*c).ok_or_else(overflow)?;
+        }
+        for slot in s.slots.values() {
+            adjust = adjust.checked_sub(slot.cost).ok_or_else(overflow)?;
+        }
+        let e = net.entry(a).or_default();
+        *e = e.checked_add(adjust).ok_or_else(overflow)?;
+    }
+    for (asset, n) in net {
+        if n < 0 {
+            return Err(malformed("more of a token owed than the vault holds"));
+        }
+        s.net_deposits.insert(asset, n as u128);
+    }
     Ok(s)
 }
 

@@ -372,6 +372,32 @@ fn losses_past_the_settlement_balance_become_debt_backed_by_collateral() {
     assert_eq!(t.usdc(2), 0);
 }
 
+/// The settlement doc's example: winners can't withdraw more USDC than the
+/// vault holds while a loser's debt in it is backed only by BTC.
+#[test]
+fn withdrawals_never_take_more_of_a_token_than_the_vault_holds() {
+    let mut t = T::new();
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Limit, 1_000, 50);
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Ioc, 1_000, 50);
+    assert_eq!(t.block(vec![bid, ask, oracle(PERP, 1_100)]), [OK, OK, OK]);
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_100, 50);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Ioc, 1_100, 50);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // The vault holds 20,000 USDC; accounts 0 and 1 hold 25,000 between
+    // them, and account 2 owes the other 5,000 against its BTC.
+    assert_eq!((t.usdc(0), t.usdc(1), t.s.cash(2)), (15_000, 10_000, -5_000));
+    let w1 = t.withdraw(1, USDC, 10_000);
+    let w0 = t.withdraw(0, USDC, 15_000);
+    let w0_part = t.withdraw(0, USDC, 10_000);
+    assert_eq!(t.block(vec![w1, w0, w0_part]), [OK, R(Code::Vault), OK]);
+    // Account 0's last 5,000 waits until USDC comes back in.
+    let w0 = t.withdraw(0, USDC, 5_000);
+    assert_eq!(t.block(vec![w0]), [R(Code::Vault)]);
+    let d = t.deposit(2, USDC, 5_000);
+    let w0 = t.withdraw(0, USDC, 5_000);
+    assert_eq!(t.block(vec![d, w0]), [OK, OK]);
+}
+
 #[test]
 fn fees_come_out_of_perps_cash() {
     let mut t = T::new();

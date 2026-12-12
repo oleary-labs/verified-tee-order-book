@@ -222,16 +222,24 @@ impl Model {
         Some(Self::meets_initial(&self.margin(s, account, Some((market, side, qty)), None)))
     }
 
-    /// The margin verdict for a withdrawal that the free balance covers.
-    fn withdrawal(&self, s: &State, account: u32, asset: u16, amount: u64) -> Option<bool> {
+    /// A withdrawal's outcome: the free balance must cover it, the vault
+    /// must hold that much of the token (`vault`: deposits less withdrawals,
+    /// as the model has seen them), and the account must keep its initial
+    /// margin.
+    fn withdrawal(&self, s: &State, account: u32, asset: u16, amount: u64, vault: i128) -> Status {
         let free = s.balance(account, asset).free;
         if amount as u128 > free {
-            return Some(false);
+            return Status::Rejected(Code::Funds);
         }
-        if !self.has_perps(s, account) {
-            return Some(true);
+        if (amount as i128) > vault {
+            return Status::Rejected(Code::Vault);
         }
-        Some(Self::meets_initial(&self.margin(s, account, None, Some((asset, free - amount as u128)))))
+        if self.has_perps(s, account)
+            && !Self::meets_initial(&self.margin(s, account, None, Some((asset, free - amount as u128))))
+        {
+            return Status::Rejected(Code::Funds);
+        }
+        Status::Accepted
     }
 
     /// Positions from fill effects, with the model's own arithmetic, and
@@ -452,6 +460,7 @@ impl Run {
         let a = rng.below(ACCOUNTS as u64) as u32;
         let roll = rng.below(100);
         let mut prediction: Option<(&'static str, bool)> = None;
+        let mut withdrawal: Option<Status> = None;
         // An account with many resting orders cancels its oldest, as a real
         // one would; this also keeps each input's cost flat over long runs.
         let resting = self.s.orders_of(a);
@@ -543,9 +552,8 @@ impl Run {
             let asset = if rng.below(2) == 0 { USDC } else { BTC };
             let free = self.s.balance(a, asset).free as u64;
             let amount = rng.range(1, free.max(1) + 20);
-            if let Some(v) = self.m.withdrawal(&self.s, a, asset, amount) {
-                prediction = Some(("withdrawal", v));
-            }
+            let vault = self.supply.get(&asset).copied().unwrap_or(0);
+            withdrawal = Some(self.m.withdrawal(&self.s, a, asset, amount, vault));
             let n = self.next_nonce(a);
             Input::AccountOp {
                 op: AccountOp {
@@ -595,22 +603,22 @@ impl Run {
             match status {
                 Status::Rejected(Code::Funds) => {
                     assert!(!allowed, "{what} rejected FUNDS but the model allows it (height {})", self.h);
-                    self.count(if what == "perp order" {
-                        "perp order rejected for margin"
-                    } else {
-                        "withdrawal rejected"
-                    });
+                    self.count("perp order rejected for margin");
                 }
                 Status::Accepted => {
                     assert!(allowed, "{what} accepted but the model refuses it (height {})", self.h);
-                    self.count(if what == "perp order" {
-                        "perp order accepted"
-                    } else {
-                        "withdrawal accepted"
-                    });
+                    self.count("perp order accepted");
                 }
                 _ => {}
             }
+        }
+        if let Some(want) = withdrawal {
+            assert_eq!(status, want, "withdrawal (height {})", self.h);
+            self.count(match status {
+                Status::Accepted => "withdrawal accepted",
+                Status::Rejected(Code::Vault) => "withdrawal capped by the vault",
+                _ => "withdrawal rejected",
+            });
         }
         // A spot lock of collateral never takes a perps account below its
         // initial margin.
@@ -667,6 +675,7 @@ fn margin_matches_the_reference_model() {
         "perp order rejected for margin",
         "withdrawal accepted",
         "withdrawal rejected",
+        "withdrawal capped by the vault",
         "account in debt",
         "spot order by a perps account",
     ] {
