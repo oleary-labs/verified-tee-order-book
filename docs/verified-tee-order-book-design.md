@@ -21,7 +21,7 @@ The PoC starts with a notary set of one. The TD code verifies commit certificate
 
 - A production multi-notary deployment (the interfaces must support it; operating it comes later).
 - Settlement contracts beyond a minimal verifier stub.
-- Perps-specific risk: margin, funding and liquidations are designed for but not implemented.
+- The rest of perps: margin, oracle marks and liquidation are built (perps plan, chunks P1–P3); funding and the later chunks are not ([perps plan](verified-tee-order-book-perps-plan.md)).
 - ZK proofs of batches (the replayable log keeps this path open).
 - Censorship resistance beyond noting where forced inclusion plugs in.
 
@@ -533,6 +533,8 @@ The TD runs one state machine: `apply(state, FinalizedBlock) -> (state', Outputs
 4. **Apply (serial).** For each tx in block order, take its pre-validation result and run the stateful checks: nonce or channel `seq`, expiry against the block height, market and epoch, and balance. Then pass valid orders to the matching core.
 5. **Commit.** Emit fills, recorded rejections and a state commitment for the block (see Outputs).
 
+**Inside `apply`** (perps plan, P2–P3), in this order: channel collection (expired and idle channels), then the inputs in block order, then oracle aggregation (each perp market's index and mark, once per block), then the liquidation pass, against the marks just set. Each block-level stage that does anything writes its own outcome record, with index `BLOCK_LEVEL`: channel collection's before the inputs' records, liquidation's after them.
+
 > **Review:**
 > - **Don't halt on an invalid block.** "Reject the block and stop" lets the host halt the TD for good by feeding it garbage. Discard invalid blocks and keep waiting for a valid one at height h. Halt only on two valid certificates for the same height, which proves equivocation.
 > - **Set-change activation.** Specify when a `NotarySetChange` takes effect (h+1 or h+2, matching Malachite). Snapshots must include the current notary set.
@@ -665,7 +667,7 @@ struct SignedCommitment { c: BlockCommitment, sig: Ed25519Sig } // TD output key
 - **Replica agreement.** Honest replicas produce identical `BlockCommitment` bytes. Any difference is a bug or a compromise, and is detectable by comparing hashes.
 - **Settlement.** A settlement contract accepts a checkpoint signed by a TD output key registered via attestation (the Flashtestations/Automata pattern), or by an attestor quorum (Ondo's model). The PoC ships a Rust verifier stub; the contract comes later.
 - **Checkpoints.** Settlement need not act on every block. Post a commitment every N blocks, with net balance deltas since the last checkpoint.
-- **Privacy.** Public outputs are commitments, plus whatever the settlement layer needs (net transfers). Per-order outcomes go only to the owning account, over its session.
+- **Privacy.** Public outputs are commitments, plus whatever the settlement layer needs (net transfers). Per-account outcomes go only to the owning account, over its session. They include what happened to the account without an input of its own: an order of its cancelled or expired, being liquidated, an opposing position deleveraged against a bankrupt one, collateral passing to the insurance fund, a payout, waiting for liquidation, a channel expiring. A per-account result never names another account (see Sessions).
 
 > **Review:**
 > - **Single-signer checkpoints (critical).** A checkpoint signed by one TD key is a single point of failure for funds. Require k-of-n replica signatures, ideally from different operators, or add a challenge window before settlement acts.
@@ -711,8 +713,14 @@ state_root = H(0x02 || accounts_root || orders_root || markets_root || channels_
 | Accounts | `state_key(Balance, account \|\| asset)` | Balance, locked amount |
 | Nonces | `state_key(Account, account)` | Registered key, nonce high-water mark and window (kept under `accounts_root`) |
 | Orders | `state_key(Order, market \|\| order_id)` | Account, side, price, remaining qty, priority sequence, flags |
-| Markets | `state_key(Market, market)` | Config, next sequence number, status |
+| Markets | `state_key(Market, market)` | Config (with status), directly set price, next sequence number; for a perp market, its risk tiers and open interest |
 | Channels | `state_key(Channel, channel)` | Account, expiry height, last-used height, `seq` high-water mark (never the key) |
+| Deposits | `state_key(Deposit, deposit_id)` | Seen, so a deposit credits once (under `accounts_root`) |
+| Positions | `state_key(Position, account \|\| market)` | Signed lots and signed entry cost; absent when flat (under `accounts_root`) |
+| Perps cash | `state_key(Margin, account)` | The account's debt; absent when zero (under `accounts_root`) |
+| Global | `state_key(Global, ·)` | Admin sequence, next channel ID, channel policy, notary set hash; the key schedule's hash once there is one, and the liquidation cap when it isn't the default (under `markets_root`) |
+| Collateral | `state_key(Collateral, asset)` | Haircut and how it's priced (under `markets_root`) |
+| Oracles | `state_key(Oracle, market)` | Config, latest quote per source, index, stale flag, basis EMA, mark (under `markets_root`) |
 
 `state_key(ns, id) = H_state-key(ns || id)`, with a one-byte namespace, so keys from different subsystems can't collide.
 
@@ -770,6 +778,10 @@ The book must be visible from outside to support price discovery, but order-leve
 | Trades (price, size, aggressor side) | Yes | Needed for marks and charts |
 | Best bid/offer, last price | Yes | Derived from the above |
 | Account identities | Never | Not even in trade prints |
+| Perps, per market: mark, index, open interest, insurance fund balance, liquidation and ADL volume | Policy: yes | Standard venue disclosures. Not yet in the feed (perps plan, open questions) |
+| Perps, per account: positions, margin, liquidations, ADL | Never | To the owning account only, over its session |
+
+Perps accept one leak: a large liquidation shows as a run of trades after a mark move, and the aggregate volumes confirm one happened. They don't say whose. Liquidation fills appear in the feed as ordinary trades; whether to flag them is open.
 
 The mitigations for L2 leakage are configurable per market: publish only the top N levels, bucket or round quantities, or publish depth every k blocks instead of every block. The PoC publishes full L2 every block and measures what it reveals; the production policy comes later.
 
@@ -801,13 +813,19 @@ The feed is a deterministic output of `apply`. For each block it contains L2 del
   A level that changes and changes back within a block is left out. The book records which levels a block touched, so building the message costs O(changes). The schema carries market, side, price, quantity, count and trade fields and nothing else, so no account or order identifier can appear. About 55 KB per block at 20k orders/s, under 0.5 MB/s per subscriber even in bursts.
 - **Clients** start from an image, apply deltas, detect gaps by height, fill them from relay history (or restart from the latest image), and check their rebuilt book against every later image. Verifying and applying a frame costs about 60 µs.
 
-Private data works the other way: pulled, authenticated and attested. Open orders, balances, fills and nonce state are served by the TD over the account's RA-TLS session. So public data is pushed and verifiable, and private data is pulled and attested.
+Private data works the other way: pulled, authenticated and attested. Open orders, balances, fills, activity, perp positions and margin are served by the TD over the account's RA-TLS session. So public data is pushed and verifiable, and private data is pulled and attested.
 
 **Sessions (chunk 8).**
 1. **TLS 1.3** under a key the TD generates at boot. The server's first message is a quote whose report data is `H(certificate || output key)`. The client checks the quote against its pinned trust root and approved measurements, and that it names the certificate this connection used, so a genuine quote replayed by a man in the middle fails. The PoC quote is a mock; chunk 9 makes it a TDX quote.
 2. **Authentication.** The client signs the TLS session's exported keying material with its account key. The proof is bound to the connection, so it can't be replayed or relayed.
 3. **Answers** cover only the authenticated account, and only once the replica has caught up; otherwise it answers `NotCaughtUp`.
-4. **Fills** come from an index the node keeps from block outputs. It is not committed state, so it starts empty after a restart.
+4. **Fills and activity** come from an index the node keeps from block outputs. It is not committed state, so it starts empty after a restart.
+5. **Requests:** `Balances`, `OpenOrders`, `Fills { after }`, `Activity { after }` and `Positions`. The two streams are paged by a per-account sequence number.
+   - **Fills** are every fill the account took part in, as maker or taker, including those of the closing orders that liquidate it.
+   - **Activity** is one timeline of what happened to the account, in block order (`td_node::Event`): each order and account operation it submitted (filled, rested, cancelled or rejected), and every effect of block-level work that names it. That is: a closing order placed to liquidate it (quantity, limit, lots filled, fee); an order of its cancelled for liquidation, or expired when a closing order reached it; being deleveraged, as the bankrupt account or the opposing holder (lots, price and its side, never the other account); collateral passing to the insurance fund; an insurance payout; waiting for liquidation, and why; a channel closing on expiry or idleness.
+   - **Waits are recorded when they start or change reason,** not every block, so an account waiting out a stale market gets one row. The index keeps each account's last reason; a wait in progress across a node restart is recorded again.
+   - **Positions** returns each open position (market, signed lots, entry cost, the market's mark) and the account's equity and initial and maintenance requirements, at the replica's height.
+   - **Not yet delivered:** an order removed during another account's input (expiry while matching, self-trade cancel-maker) appears only as missing from `OpenOrders` (perps plan, open questions).
 
 Measured on loopback: 0.3 ms to connect, attest and authenticate; 15–60 µs per query; over 100k queries/s across clients. A query that arrives while a block is being applied waits for it, because the state is behind one lock. Serving from the previous block's snapshot would remove that wait if it matters.
 

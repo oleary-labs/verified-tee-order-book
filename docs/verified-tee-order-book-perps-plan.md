@@ -337,7 +337,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 
 ## Liquidation outcomes to owners
 
-**Status: steps 1–3 of 4 done (Dec 13, 2026).** The private half of the rules above, for what P3 built. Before this, the end-of-block records reached no one but the fill index: an account saw its closing fills, but not the liquidation itself, the orders cancelled for it, ADL against it, collateral passing to the fund, payouts, or why it was waiting. Nor could it query its positions or margin.
+**Status: done (Dec 13, 2026).** The private half of the rules above, for what P3 built. Before this, the end-of-block records reached no one but the fill index: an account saw its closing fills, but not the liquidation itself, the orders cancelled for it, ADL against it, collateral passing to the fund, payouts, or why it was waiting. Nor could it query its positions or margin.
 
 **How results reach owners.** An owner authenticates over a TLS session to a TD node and pulls `Balances`, `OpenOrders`, `Fills { after }`, `Activity { after }` and now `Positions`. The node keeps recent rows per account in an index built from each block's output. The index isn't committed state, and starts empty after a restart.
 
@@ -356,7 +356,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 | 1 | `td-node`: account events from every outcome record, end-of-block ones included (`td_node::events`) | **Done** |
 | 2 | `session`: the event in `ActivityRow`, wait deduplication, the `Positions` request | **Done** |
 | 3 | An end-to-end check through a real replica and sessions; devnet gateway, HTTP JSON and UI | **Done** |
-| 4 | Docs: the design doc's privacy rules and outcome delivery | Next |
+| 4 | Docs: the design doc's privacy rules and outcome delivery | **Done** |
 
 **Built so far**
 
@@ -378,13 +378,13 @@ The design's rule carries over: public outputs are commitments, the market-data 
 
 When these chunks land, update the [design](verified-tee-order-book-design.md):
 
-- Remove "perps-specific risk" from the non-goals.
+- ~~Remove "perps-specific risk" from the non-goals.~~ Done: the non-goal now covers funding and the later chunks.
 - Change the self-trade prevention default to cancel-maker.
-- Add `Position` leaves and the new market-leaf fields to the state merkleization table.
+- ~~Add `Position` leaves and the new market-leaf fields to the state merkleization table.~~ Done, with the margin, collateral, oracle, global and deposit leaves.
 - Add the speed-bump queue to the TD runtime's apply order.
-- Add the end-of-block oracle step and liquidation pass to `apply`'s order: channel collection, inputs, oracle aggregation, liquidation.
+- ~~Add the end-of-block oracle step and liquidation pass to `apply`'s order: channel collection, inputs, oracle aggregation, liquidation.~~ Done.
 - Add the oracle aggregation and mark price rules.
-- Add the perps outputs to the privacy rules.
+- ~~Add the perps outputs to the privacy rules.~~ Done, with outcome delivery over sessions.
 
 ## Open questions
 
@@ -395,7 +395,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [x] Per-block liquidation cap: a fixed count of closing orders, admin-set (decided in P3). The default of 4,096 fits the worst-block budget at 1M accounts (measured in step 5).
 - [ ] Converting the insurance fund's seized collateral: selling it into the spot market to repay the debt the fund took on with it. Until then, the debt is carried and the vault cap keeps the vault solvent per token.
 - [ ] Bad debt the fund can't cover stays as the account's debt, recorded every block. Whether to socialize it (across opposing holders, or all holders) or leave it to the operator is open.
-- [ ] Delivering liquidation outcomes to the owning accounts. In progress: see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
+- [x] Delivering liquidation outcomes to the owning accounts: done, see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
 - [ ] Perps on the devnet: a perp market, a pinned oracle key and a signed oracle feed, so the UI and the process-level tests can exercise positions, liquidation and ADL.
 - [ ] A resting order removed during another account's input (expiry while matching, self-trade cancel-maker) reaches its owner only through `OpenOrders`, not as an activity row. The same fix as for end-of-block cancellations would apply: a row for every `Cancelled` effect naming the account.
 - [ ] An account the book can't close waits and retries one closing order per market every block, each counting against the cap. Step 5 showed this can stall the pass: in a bench run with no bids at all in two of three markets, accounts left below maintenance only by those positions retried with unfilled orders every block. At least 2,048 of them, two orders each, used the whole cap for 1,000 blocks until the run stopped, and any account ranked behind them waited. Options: retry an empty market only after a backoff, or once its book changes; count unfilled orders against a separate smaller budget; or hand the remainder to a backstop.
