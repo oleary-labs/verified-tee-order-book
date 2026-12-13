@@ -52,6 +52,13 @@ fn devnet_trades_agrees_and_survives_kills() {
         || !gw.lock().account.fills.is_empty(),
     );
     wait("replicas agree", Duration::from_secs(10), || tds_agree(&gw, &d));
+    // Perps trade: their orders add exposure only on a fresh mark, so the
+    // gateway's signed oracle quotes are getting through.
+    for m in d.markets..d.markets + d.perps {
+        wait(&format!("trades in {}", d.market_name(m)), Duration::from_secs(20), || {
+            gw.lock().trades.get(&m).is_some_and(|t| !t.is_empty())
+        });
+    }
 
     // Kill each role in turn under load, then restart it.
     let mut report = Vec::new();

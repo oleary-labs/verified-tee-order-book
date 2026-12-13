@@ -10,7 +10,10 @@ use crypto::sig::Keypair;
 use state::Input;
 use types::account::RegisterAccount;
 use types::hash::{Domain, hash_parts};
-use types::system::{AdminAction, AdminTx, ChannelPolicy, Deposit, MarketConfig, MarketStatus, NotaryInfo};
+use types::system::{
+    AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus,
+    NotaryInfo, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
+};
 use types::{ChainId, ProducerId, PublicKey};
 
 /// A process in the devnet.
@@ -65,6 +68,14 @@ pub const MARKET_NAMES: [&str; 4] = ["BTC-USD", "ETH-USD", "SOL-USD", "ATOM-USD"
 /// unit, so these are kept large enough that a tick is a few basis points
 /// or less (read SOL as 150.00 and ATOM as 8.000).
 pub const START_MID: [u64; 4] = [60_000, 3_000, 15_000, 8_000];
+/// The settlement asset, and the perps' only collateral.
+pub const USDC: u16 = 0;
+/// What each UI account (0..HUMANS) holds in USDC: little enough that a
+/// leveraged perp position can be liquidated.
+pub const HUMAN_USDC: u64 = 1_000_000;
+pub const INSURANCE_SEED: u64 = 10_000_000;
+/// The oracle stops counting a source after this long without a quote.
+pub const ORACLE_MAX_AGE_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Debug)]
 pub struct Devnet {
@@ -72,7 +83,11 @@ pub struct Devnet {
     pub base_port: u16,
     pub notaries: u16,
     pub tds: u16,
+    /// Spot markets, IDs `0..markets`.
     pub markets: u16,
+    /// Perp markets, IDs `markets..markets + perps`: perp `p` tracks spot
+    /// market `p`'s asset, settles in USDC and is marked by the oracle.
+    pub perps: u16,
     pub accounts: u32,
     pub data_dir: PathBuf,
     /// Block target and propose timeout, in ms.
@@ -104,6 +119,7 @@ impl Default for Devnet {
             notaries: 4,
             tds: 3,
             markets: 4,
+            perps: 2,
             accounts: 64,
             data_dir: PathBuf::from("target/devnet"),
             block_ms: 200,
@@ -228,6 +244,48 @@ impl Devnet {
 
     pub fn notary_key(&self, i: u16) -> Keypair {
         Keypair::from_seed(seed_bytes(self.seed, b"notary", i as u64))
+    }
+
+    /// Every market: spot, then perps.
+    pub fn all_markets(&self) -> std::ops::Range<u16> {
+        0..self.markets + self.perps
+    }
+
+    pub fn is_perp(&self, m: u16) -> bool {
+        (self.markets..self.markets + self.perps).contains(&m)
+    }
+
+    /// The spot market whose asset market `m` trades: itself, or a perp's
+    /// underlying.
+    pub fn underlying(&self, m: u16) -> u16 {
+        if self.is_perp(m) { m - self.markets } else { m }
+    }
+
+    pub fn market_name(&self, m: u16) -> String {
+        let spot = MARKET_NAMES.get(self.underlying(m) as usize).copied().unwrap_or("?");
+        if self.is_perp(m) {
+            format!("{}-PERP", spot.trim_end_matches("-USD"))
+        } else {
+            spot.to_string()
+        }
+    }
+
+    /// Where a market starts: its underlying's reference price, in ticks.
+    pub fn start_mid(&self, m: u16) -> u64 {
+        START_MID[self.underlying(m) as usize % START_MID.len()]
+    }
+
+    /// Signs the perps' oracle quotes; TDs pin its public key.
+    pub fn oracle_key(&self) -> Keypair {
+        Keypair::from_seed(seed_bytes(self.seed, b"oracle", 0))
+    }
+
+    /// What TDs pin for pre-validation: the oracle key.
+    pub fn pinned(&self) -> ingress::Pinned {
+        ingress::Pinned {
+            oracles: vec![self.oracle_key().public()],
+            ..ingress::Pinned::default()
+        }
     }
 
     pub fn account_key(&self, a: u32) -> Keypair {
@@ -449,6 +507,7 @@ impl Devnet {
                 &enc(&|| borsh::to_vec(&self.notary_infos())),
                 &enc(&|| borsh::to_vec(&self.producer_keys())),
                 &enc(&|| borsh::to_vec(&self.genesis())),
+                &enc(&|| borsh::to_vec(&self.pinned().oracles)),
                 &key_source,
             ],
         )
@@ -463,8 +522,9 @@ impl Devnet {
         }
     }
 
-    /// Markets, dev accounts and their deposits. Deterministic, so every TD
-    /// starts from the same state.
+    /// Markets, dev accounts and their deposits, USDC collateral, the perps
+    /// with their oracle configs and first quotes, and the insurance fund.
+    /// Deterministic, so every TD starts from the same state.
     pub fn genesis(&self) -> Vec<Input> {
         let mut v = Vec::new();
         let mut seq = 0;
@@ -480,12 +540,45 @@ impl Devnet {
             v.push(admin(AdminAction::MarketConfig(MarketConfig {
                 market: m,
                 base_asset: m + 1,
-                quote_asset: 0,
+                quote_asset: USDC,
                 tick_size: 1,
                 lot_size: 1,
                 maker_fee_bps: -1,
                 taker_fee_bps: 4,
                 status: MarketStatus::Active,
+            })));
+        }
+        if self.perps > 0 {
+            v.push(admin(AdminAction::Collateral(CollateralConfig {
+                asset: USDC,
+                haircut_bps: 0,
+                price: CollateralPrice::Settlement,
+            })));
+        }
+        for m in self.markets..self.markets + self.perps {
+            v.push(admin(AdminAction::PerpMarket {
+                config: MarketConfig {
+                    market: m,
+                    // Never held: a perp's base is a label.
+                    base_asset: 100 + m,
+                    quote_asset: USDC,
+                    tick_size: 1,
+                    lot_size: 1,
+                    maker_fee_bps: -1,
+                    taker_fee_bps: 4,
+                    status: MarketStatus::Active,
+                },
+                risk: perp_risk(),
+            }));
+            v.push(admin(AdminAction::OracleConfig(OracleConfig {
+                market: m,
+                sources: vec![0],
+                min_sources: 1,
+                max_age_ns: ORACLE_MAX_AGE_NS,
+                max_lag_ns: ORACLE_MAX_AGE_NS,
+                future_tolerance_ns: 5_000_000_000,
+                max_move_bps: 0,
+                ema_blocks: 30,
             })));
         }
         v.push(admin(AdminAction::ChannelPolicy(ChannelPolicy {
@@ -501,16 +594,59 @@ impl Devnet {
             }));
             for asset in 0..=self.markets {
                 deposit += 1;
+                let human_usdc = asset == USDC && a < crate::gateway::HUMANS && self.perps > 0;
                 v.push(Input::Deposit(Deposit {
                     account: a,
                     asset,
-                    amount: 1 << 50,
+                    amount: if human_usdc { HUMAN_USDC } else { 1 << 50 },
                     deposit_id: deposit,
                     attestations: vec![],
                 }));
             }
         }
+        if self.perps > 0 {
+            deposit += 1;
+            v.push(Input::Deposit(Deposit {
+                account: state::INSURANCE_ACCOUNT,
+                asset: USDC,
+                amount: INSURANCE_SEED,
+                deposit_id: deposit,
+                attestations: vec![],
+            }));
+        }
+        // Each perp's first quote, at its underlying's starting price. At
+        // genesis, inputs aren't pre-validated, so it carries no signature;
+        // the gateway signs every later one.
+        for m in self.markets..self.markets + self.perps {
+            v.push(Input::Oracle(OracleUpdate {
+                oracle: 0,
+                market: m,
+                price_ticks: self.start_mid(m),
+                publish_time_ns: 0,
+                sig: [0; 64],
+            }));
+        }
         v
+    }
+}
+
+/// 5% initial (20×) and 2.5% maintenance up to 10^9 of notional, then 10%
+/// and 5%; a 1% liquidation fee.
+pub fn perp_risk() -> PerpRisk {
+    PerpRisk {
+        tiers: vec![
+            RiskTier {
+                notional_ceiling: 1_000_000_000,
+                initial_bps: 500,
+                maintenance_bps: 250,
+            },
+            RiskTier {
+                notional_ceiling: 1 << 100,
+                initial_bps: 1_000,
+                maintenance_bps: 500,
+            },
+        ],
+        liquidation_fee_bps: 100,
     }
 }
 

@@ -8,7 +8,11 @@
 //!   falling back to a notary if no receipt arrives.
 //! - **Sessions:** keeps an attested session to a serving replica for the
 //!   account the UI is showing.
-//! - **Bots:** market makers and takers around a drifting mid.
+//! - **Prices:** a reference price per asset, drifting; perps and their
+//!   spot markets share it. The gateway signs the oracle's quotes for the
+//!   perps from it every second (it holds the devnet's oracle key, as a
+//!   stand-in for external price signers), and can shock it.
+//! - **Bots:** market makers and takers around the reference prices.
 //! - **Stats:** receipt and finality latency, node status.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -26,10 +30,11 @@ use types::batch::Receipt;
 use types::hash::Hash32;
 use types::market_data::MarketData;
 use types::order::{OrderBody, OrderKind, Side, SideKind, Stp};
+use types::system::OracleUpdate;
 use types::tx::Tx;
 use types::{AccountId, Height, MarketId};
 
-use crate::config::{Devnet, MARKET_NAMES, Node, START_MID, now_ns};
+use crate::config::{Devnet, Node, START_MID, now_ns};
 use crate::net::{Event, Msg, Net, NodeStatus, next_event};
 
 /// Accounts 0..HUMANS are for the UI; bots use the rest.
@@ -90,6 +95,13 @@ pub struct State {
     pub account: AccountView,
     pub stats: Stats,
     pub bots_rate: u64,
+    /// Log reference price per spot market, and what it reverts towards.
+    reference: Vec<f64>,
+    anchor: Vec<f64>,
+    /// The last oracle price published per perp market.
+    pub oracle: BTreeMap<MarketId, u64>,
+    /// Publish the oracle now, not at the next second (after a shock).
+    oracle_due: bool,
     pending: BTreeMap<u64, Pending>,
     /// Receipted batches awaiting finality: batch ID to submission tags.
     awaiting: BTreeMap<Hash32, Vec<u64>>,
@@ -188,6 +200,9 @@ impl Gateway {
                 (a, acc)
             })
             .collect();
+        let anchor: Vec<f64> = (0..d.markets)
+            .map(|m| (START_MID[m as usize % START_MID.len()] as f64).ln())
+            .collect();
         let gw = Arc::new(Gateway {
             epoch: Mutex::new(epoch),
             custody_chain,
@@ -202,6 +217,10 @@ impl Gateway {
                 account: AccountView::default(),
                 stats: Stats::default(),
                 bots_rate,
+                reference: anchor.clone(),
+                anchor,
+                oracle: BTreeMap::new(),
+                oracle_due: true,
                 pending: BTreeMap::new(),
                 awaiting: BTreeMap::new(),
                 finalized_height: 0,
@@ -214,6 +233,8 @@ impl Gateway {
         std::thread::spawn(move || g.io_loop(rx));
         let g = gw.clone();
         std::thread::spawn(move || g.session_loop());
+        let g = gw.clone();
+        std::thread::spawn(move || g.prices_loop());
         let g = gw.clone();
         std::thread::spawn(move || g.bots_loop());
         Ok(gw)
@@ -608,11 +629,86 @@ impl Gateway {
         }
     }
 
-    /// Trading bots, at `bots_rate` transactions per second in total.
+    /// Moves a market's asset price by `bps` (negative for a drop): its
+    /// spot market and perp both, and what the price reverts towards, so
+    /// it stays there. Makers re-quote around it, and the oracle publishes
+    /// it at once.
+    pub fn shock(&self, m: MarketId, bps: i64) {
+        let u = self.d.underlying(m) as usize;
+        let delta = (1.0 + bps as f64 / 10_000.0).max(0.01).ln();
+        let mut s = self.lock();
+        if u < s.reference.len() {
+            s.reference[u] += delta;
+            s.anchor[u] += delta;
+            s.oracle_due = true;
+        }
+    }
+
+    /// The reference price of market `m`'s asset, in ticks.
+    fn reference(&self, m: MarketId) -> f64 {
+        let s = self.lock();
+        s.reference[self.d.underlying(m) as usize].exp()
+    }
+
+    /// Advances each asset's reference price, a mean-reverting random walk
+    /// in log price, every 50 ms: d(log p) = −0.02 (log p − anchor) dt +
+    /// 0.0004 √dt z. Every second (or at once after a shock), signs and
+    /// submits an oracle quote for each perp at its asset's price.
+    fn prices_loop(self: Arc<Self>) {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // Box-Muller from the xorshift.
+        let mut normal = move || {
+            let u1 = ((rand() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
+            let u2 = (rand() >> 11) as f64 / (1u64 << 53) as f64;
+            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+        };
+        let key = self.d.oracle_key();
+        let mut last_tick = Instant::now();
+        let mut last_quote: Option<Instant> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            let dt = last_tick.elapsed().as_secs_f64();
+            last_tick = Instant::now();
+            let quotes: Vec<(MarketId, u64)> = {
+                let mut s = self.lock();
+                for u in 0..s.reference.len() {
+                    let z = normal();
+                    s.reference[u] += -0.02 * (s.reference[u] - s.anchor[u]) * dt + 0.0004 * dt.sqrt() * z;
+                }
+                if !(s.oracle_due || last_quote.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))) {
+                    continue;
+                }
+                s.oracle_due = false;
+                let quotes: Vec<_> = (self.d.markets..self.d.markets + self.d.perps)
+                    .map(|m| (m, s.reference[self.d.underlying(m) as usize].exp().round().max(1.0) as u64))
+                    .collect();
+                s.oracle.extend(quotes.iter().copied());
+                quotes
+            };
+            last_quote = Some(Instant::now());
+            for (market, price_ticks) in quotes {
+                let mut o = OracleUpdate {
+                    oracle: 0,
+                    market,
+                    price_ticks,
+                    publish_time_ns: now_ns(),
+                    sig: [0; 64],
+                };
+                o.sig = key.sign(&o.signing_message(&self.d.chain()));
+                self.submit(Tx::OracleUpdate(o));
+            }
+        }
+    }
+
+    /// Trading bots, at `bots_rate` transactions per second in total, in
+    /// every market, spot and perp, around its asset's reference price.
     ///
-    /// - Each market has a reference price: a mean-reverting random walk
-    ///   in log price, advanced by the clock (not per order), so it wanders
-    ///   around its starting level without running off.
     /// - **Makers** (8 per market) each keep a ladder of six levels per side
     ///   around the reference, 1 bp apart from 1.5 bps out. When the reference has moved away from
     ///   their ladder, or the ladder is a few seconds old (some of it has
@@ -632,7 +728,7 @@ impl Gateway {
             x ^= x << 17;
             x
         };
-        let markets = d.markets as usize;
+        let markets = d.all_markets().len();
         let makers_total = (MAKERS_PER_MARKET as usize * markets).min((d.accounts - HUMANS) as usize / 2);
         let per_market = (makers_total / markets).max(1);
         let mut accounts: Vec<Account> = (HUMANS..d.accounts)
@@ -650,17 +746,6 @@ impl Gateway {
             todo: Vec<(bool, usize)>,
         }
         let mut ladders: Vec<Option<Ladder>> = (0..per_market * markets).map(|_| None).collect();
-        let anchor: Vec<f64> = (0..markets)
-            .map(|m| (START_MID[m % START_MID.len()] as f64).ln())
-            .collect();
-        let mut log_ref = anchor.clone();
-        let mut last_tick = Instant::now();
-        // Box-Muller from the xorshift.
-        let normal = |r: &mut dyn FnMut() -> u64| {
-            let u1 = ((r() >> 11) as f64 + 1.0) / (1u64 << 53) as f64;
-            let u2 = (r() >> 11) as f64 / (1u64 << 53) as f64;
-            (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
-        };
         let start = Instant::now();
         let mut sent = 0u64;
         let mut rate_was = 0u64;
@@ -680,21 +765,11 @@ impl Gateway {
                 continue;
             }
             sent += 1;
-            // Advance every reference price by the time elapsed:
-            // d(log p) = -0.02 (log p - anchor) dt + 0.0004 sqrt(dt) z.
-            let dt = last_tick.elapsed().as_secs_f64();
-            if dt > 0.01 {
-                last_tick = Instant::now();
-                for m in 0..markets {
-                    let z = normal(&mut rand);
-                    log_ref[m] += -0.02 * (log_ref[m] - anchor[m]) * dt + 0.0004 * dt.sqrt() * z;
-                }
-            }
             let maker_turn = rand() % 100 < 82;
             let (acct, body) = if maker_turn {
                 let k = (rand() % ladders.len() as u64) as usize;
                 let m = (k % markets) as MarketId;
-                let reference = log_ref[m as usize].exp();
+                let reference = self.reference(m);
                 // Quotes start 1.5 bps from the reference, 1 bp apart.
                 let bp = (reference * 0.0001).max(1.0);
                 let stale = match &ladders[k] {
@@ -740,7 +815,7 @@ impl Gateway {
                 let takers = accounts.len() - ladders.len();
                 let k = ladders.len() + (rand() % takers.max(1) as u64) as usize;
                 let m = (rand() % markets as u64) as MarketId;
-                let reference = log_ref[m as usize].exp();
+                let reference = self.reference(m);
                 let reach = (reference * 0.0003).max(2.0);
                 let bid = rand() % 2 == 0;
                 let price = if bid {
@@ -769,8 +844,8 @@ impl Gateway {
         }
     }
 
-    pub fn market_name(m: MarketId) -> String {
-        MARKET_NAMES.get(m as usize).map_or(format!("M{m}"), |s| s.to_string())
+    pub fn market_name(&self, m: MarketId) -> String {
+        self.d.market_name(m)
     }
 }
 

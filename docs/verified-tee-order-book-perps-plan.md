@@ -375,6 +375,38 @@ The design's rule carries over: public outputs are commitments, the market-data 
   - **The maker** sees only its own orders, its 30-lot fill against the closing order, and its position.
 - **Devnet:** the gateway also requests `Positions`. The HTTP state carries every activity row, with block-level events described in text, and the positions with equity and maintenance. The UI's activity table shows them, and a positions table appears when the account holds any. The devnet has no perps yet, so liquidation rows won't appear there until it does.
 
+## Perps on the devnet
+
+**Status: steps 1–2 of 4 done (Dec 13, 2026).** The local devnet (`crates/devnet`) ran only spot markets, and its TDs pinned no oracle key, so the UI and the process-level tests couldn't exercise perps at all.
+
+**Decisions (Dec 13, 2026).**
+
+1. **Markets:** two perps, BTC-PERP and ETH-PERP, after the four spot markets (IDs 4 and 5; `Devnet::perps`, default 2). Both settle in USDC (asset 0), the only collateral, with the workload risk tiers (5% initial and 2.5% maintenance to 10^9 of notional, then 10% and 5%; a 1% liquidation fee).
+2. **Oracle:** one oracle key, derived from the devnet seed like every other dev key. TDs pin it (`Devnet::pinned`), and the trust-roots digest includes it, so a TD's quote binds it with everything else it trusts. Each perp's config: one source, stale after 10 s without a quote, a 30-block basis EMA. Genesis carries each perp's first quote, at its asset's starting price.
+3. **Who signs quotes:** the gateway, a stand-in for external price signers. It already keeps the bots' reference prices; it signs an `OracleUpdate` per perp every second, at the asset's reference.
+4. **Bots** trade the perps too, around the same reference prices as the spot markets. Their accounts hold 2^50 of everything, so they're never liquidated.
+5. **Making liquidation happen:** the four UI accounts hold 1,000,000 USDC instead of 2^50, so a leveraged position can be liquidated. A shock control moves an asset's reference price by ±x%: its spot and perp books both re-quote around it, and the oracle publishes it at once. The insurance fund starts at 10,000,000.
+6. **UI:** perp tabs reuse the book and trade views; a price panel shows the oracle price the gateway publishes (marks stay out of the feed for now); the positions table and liquidation rows exist already.
+7. **GCP:** genesis and the trust roots change, so the testnet picks this up at its next deploy.
+
+**Steps**
+
+| Step | What | Status |
+| --- | --- | --- |
+| 1 | Config: perp markets, collateral, the oracle key (pinned, and in the trust roots), the insurance fund, the UI accounts' balances | **Done** |
+| 2 | Gateway: reference prices and the signed oracle feed, perp bots, the shock control | **Done** |
+| 3 | UI: perp tabs, the oracle price panel, a shock button | Next |
+| 4 | A process-level test: a UI account goes leveraged long, a shock comes, and the liquidation reaches its session activity and positions. Docs | |
+
+**Built so far**
+
+- **Config (`devnet::config`):** `Devnet::perps` and helpers for every market's name, underlying and starting price; `Devnet::oracle_key` and `Devnet::pinned`; genesis adds USDC as settlement collateral, the perps with their oracle configs, the insurance fund and the first quotes.
+- **Gateway:**
+  - A prices thread advances each asset's reference price every 50 ms (the same mean-reverting walk the bots used, now shared by spot and perp), and every second signs and submits an oracle quote per perp.
+  - `Gateway::shock(market, bps)` moves an asset's price and the level it reverts towards, and publishes the oracle at once.
+  - The bots quote and take in every market, spot and perp.
+- **Checked:** the devnet process test now waits for trades in both perps before its kill-and-restart rounds. A perp order that adds exposure is refused on a stale mark, so trades also show the signed quotes are accepted. It passes, kills and restarts included.
+
 ## Design doc updates
 
 When these chunks land, update the [design](verified-tee-order-book-design.md):
@@ -397,7 +429,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [ ] Converting the insurance fund's seized collateral: selling it into the spot market to repay the debt the fund took on with it. Until then, the debt is carried and the vault cap keeps the vault solvent per token.
 - [ ] Bad debt the fund can't cover stays as the account's debt, recorded every block. Whether to socialize it (across opposing holders, or all holders) or leave it to the operator is open.
 - [x] Delivering liquidation outcomes to the owning accounts: done, see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
-- [ ] Perps on the devnet: a perp market, a pinned oracle key and a signed oracle feed, so the UI and the process-level tests can exercise positions, liquidation and ADL.
+- [ ] Perps on the devnet: in progress, see [Perps on the devnet](#perps-on-the-devnet).
 - [ ] A resting order removed during another account's input (expiry while matching, self-trade cancel-maker) reaches its owner only through `OpenOrders`, not as an activity row. The same fix as for end-of-block cancellations would apply: a row for every `Cancelled` effect naming the account.
 - [x] An account the book can't close used to place an unfilled closing order in each market every block, each counting against the cap; step 5 showed that could stall the pass. Resolved (Dec 13, 2026): a closing order is placed only when the book holds something within its limit (see Liquidation, above). Rejected: a backoff per account and market (new committed state, and it delays a close once liquidity returns) and a separate budget for unfilled orders (still wasted work and effects every block). A stuck solvent account still waits indefinitely; whether to hand it to a backstop sooner stays with the backstop question above.
 - [ ] The worst ADL block (120 ms at 1M accounts) and the scan at 10M positions (171 ms) miss the budget on one thread. The next remedy in P6's order is the parallel read-only pre-pass: the scan on 4 threads takes 13 ms at 3M positions and 46 ms at 10M. Scoring for ADL could run in the same pre-pass, keyed to the block's marks.

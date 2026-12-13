@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use crypto::envelope::EpochSecret;
 use faults::Injector;
-use ingress::Pinned;
 use session::proto::Hello;
 use session::view::NodeView;
 use session::{Identity, Server, TlsKey};
@@ -943,7 +942,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
         chain: d.chain(),
         custody,
         epochs: b.epochs,
-        pinned: Pinned::default(),
+        pinned: d.pinned(),
         threads: 4,
     };
     let t = Instant::now();
