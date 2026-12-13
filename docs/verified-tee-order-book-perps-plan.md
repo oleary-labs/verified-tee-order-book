@@ -377,7 +377,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 
 ## Perps on the devnet
 
-**Status: steps 1–3 of 4 done (Dec 13, 2026).** The local devnet (`crates/devnet`) ran only spot markets, and its TDs pinned no oracle key, so the UI and the process-level tests couldn't exercise perps at all.
+**Status: done (Dec 13, 2026).** The local devnet (`crates/devnet`) ran only spot markets, and its TDs pinned no oracle key, so the UI and the process-level tests couldn't exercise perps at all.
 
 **Decisions (Dec 13, 2026).**
 
@@ -396,7 +396,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 | 1 | Config: perp markets, collateral, the oracle key (pinned, and in the trust roots), the insurance fund, the UI accounts' balances | **Done** |
 | 2 | Gateway: reference prices and the signed oracle feed, perp bots, the shock control | **Done** |
 | 3 | UI: perp tabs, the oracle price panel, a shock button | **Done** |
-| 4 | A process-level test: a UI account goes leveraged long, a shock comes, and the liquidation reaches its session activity and positions. Docs | Next |
+| 4 | A process-level test: a UI account goes leveraged long, a shock comes, and the liquidation reaches its session activity and positions. Docs | **Done** |
 
 **Built so far**
 
@@ -406,6 +406,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
   - `Gateway::shock(market, bps)` moves an asset's price and the level it reverts towards, and publishes the oracle at once.
   - The bots quote and take in every market, spot and perp.
 - **UI (step 3):** the HTTP state lists all six markets, with a perp flag and each perp's published oracle price; the book header shows it. A `shock` action (±50% at most) and buttons for ±5% and ±10% move the selected tab's asset. The positions table and liquidation rows from the previous section now have perps to show.
+- **Process-level test (step 4), `devnet/tests/perps.rs`:** a UI account buys BTC-PERP from the bots, 20 lots at a time, until it holds about 100. The shock is sized from its own position, equity and margin as its session reports them: the drop that leaves equity at half the new maintenance requirement, so it's below maintenance but solvent, with about 125 bps of slack against the bots' drift. The test waits for a closing order that filled in the account's activity and a smaller position, then for the replicas to agree. In one run: 116 lots at 60,055 and a 13.18% drop; closes of 59 and 99 lots, at limits of 50,891 and 51,397, each filled 24 into the re-quoting book, and the account went on closing over the next blocks. It passes in about 30 s.
 - **Checked:** the devnet process test now waits for trades in both perps before its kill-and-restart rounds. A perp order that adds exposure is refused on a stale mark, so trades also show the signed quotes are accepted. It passes, kills and restarts included.
 
 ## Design doc updates
@@ -430,7 +431,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [ ] Converting the insurance fund's seized collateral: selling it into the spot market to repay the debt the fund took on with it. Until then, the debt is carried and the vault cap keeps the vault solvent per token.
 - [ ] Bad debt the fund can't cover stays as the account's debt, recorded every block. Whether to socialize it (across opposing holders, or all holders) or leave it to the operator is open.
 - [x] Delivering liquidation outcomes to the owning accounts: done, see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
-- [ ] Perps on the devnet: in progress, see [Perps on the devnet](#perps-on-the-devnet).
+- [x] Perps on the devnet: done, see [Perps on the devnet](#perps-on-the-devnet).
 - [ ] A resting order removed during another account's input (expiry while matching, self-trade cancel-maker) reaches its owner only through `OpenOrders`, not as an activity row. The same fix as for end-of-block cancellations would apply: a row for every `Cancelled` effect naming the account.
 - [x] An account the book can't close used to place an unfilled closing order in each market every block, each counting against the cap; step 5 showed that could stall the pass. Resolved (Dec 13, 2026): a closing order is placed only when the book holds something within its limit (see Liquidation, above). Rejected: a backoff per account and market (new committed state, and it delays a close once liquidity returns) and a separate budget for unfilled orders (still wasted work and effects every block). A stuck solvent account still waits indefinitely; whether to hand it to a backstop sooner stays with the backstop question above.
 - [ ] The worst ADL block (120 ms at 1M accounts) and the scan at 10M positions (171 ms) miss the budget on one thread. The next remedy in P6's order is the parallel read-only pre-pass: the scan on 4 threads takes 13 ms at 3M positions and 46 ms at 10M. Scoring for ADL could run in the same pre-pass, keyed to the block's marks.
