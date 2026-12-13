@@ -377,7 +377,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 
 ## Perps on the devnet
 
-**Status: steps 1–2 of 4 done (Dec 13, 2026).** The local devnet (`crates/devnet`) ran only spot markets, and its TDs pinned no oracle key, so the UI and the process-level tests couldn't exercise perps at all.
+**Status: steps 1–3 of 4 done (Dec 13, 2026).** The local devnet (`crates/devnet`) ran only spot markets, and its TDs pinned no oracle key, so the UI and the process-level tests couldn't exercise perps at all.
 
 **Decisions (Dec 13, 2026).**
 
@@ -395,8 +395,8 @@ The design's rule carries over: public outputs are commitments, the market-data 
 | --- | --- | --- |
 | 1 | Config: perp markets, collateral, the oracle key (pinned, and in the trust roots), the insurance fund, the UI accounts' balances | **Done** |
 | 2 | Gateway: reference prices and the signed oracle feed, perp bots, the shock control | **Done** |
-| 3 | UI: perp tabs, the oracle price panel, a shock button | Next |
-| 4 | A process-level test: a UI account goes leveraged long, a shock comes, and the liquidation reaches its session activity and positions. Docs | |
+| 3 | UI: perp tabs, the oracle price panel, a shock button | **Done** |
+| 4 | A process-level test: a UI account goes leveraged long, a shock comes, and the liquidation reaches its session activity and positions. Docs | Next |
 
 **Built so far**
 
@@ -405,6 +405,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
   - A prices thread advances each asset's reference price every 50 ms (the same mean-reverting walk the bots used, now shared by spot and perp), and every second signs and submits an oracle quote per perp.
   - `Gateway::shock(market, bps)` moves an asset's price and the level it reverts towards, and publishes the oracle at once.
   - The bots quote and take in every market, spot and perp.
+- **UI (step 3):** the HTTP state lists all six markets, with a perp flag and each perp's published oracle price; the book header shows it. A `shock` action (±50% at most) and buttons for ±5% and ±10% move the selected tab's asset. The positions table and liquidation rows from the previous section now have perps to show.
 - **Checked:** the devnet process test now waits for trades in both perps before its kill-and-restart rounds. A perp order that adds exposure is refused on a stale mark, so trades also show the signed quotes are accepted. It passes, kills and restarts included.
 
 ## Design doc updates

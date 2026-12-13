@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use types::order::{OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 
-use crate::config::{MARKET_NAMES, Node, now_ns};
+use crate::config::{Node, now_ns};
 use crate::gateway::{Gateway, HUMANS, percentile};
 use crate::supervisor::Supervisor;
 
@@ -121,6 +121,15 @@ fn action(name: &str, v: &Value, gw: &Gateway, sup: Option<&Supervisor>) -> Resu
             gw.lock().bots_rate = num(v, "rate")?.min(20_000);
             Ok(json!({ "ok": true }))
         }
+        "shock" => {
+            let market = num(v, "market")? as u16;
+            let bps = v.get("bps").and_then(Value::as_i64).ok_or("missing bps")?;
+            if !gw.d.all_markets().contains(&market) || !(-5_000..=5_000).contains(&bps) {
+                return Err("a market, and a move within ±50%".into());
+            }
+            gw.shock(market, bps);
+            Ok(json!({ "ok": true }))
+        }
         "kill" | "restart" | "start" => {
             let sup = sup.ok_or("node controls are only available in a local devnet")?;
             let n: Node = v.get("node").and_then(Value::as_str).ok_or("missing node")?.parse()?;
@@ -144,7 +153,8 @@ fn hex8(h: &[u8; 32]) -> String {
 pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
     let s = gw.lock();
     let d = &gw.d;
-    let markets: Vec<Value> = (0..d.markets)
+    let markets: Vec<Value> = d
+        .all_markets()
         .map(|m| {
             let (bids, asks) = s.client.book(m).map(|b| b.depth()).unwrap_or_default();
             let lvl = |v: &[(u64, u128, u32)]| -> Vec<Value> {
@@ -165,7 +175,10 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
                 .unwrap_or_default();
             json!({
                 "id": m,
-                "name": MARKET_NAMES.get(m as usize).copied().unwrap_or("?"),
+                "name": d.market_name(m),
+                "perp": d.is_perp(m),
+                // The price the gateway's oracle last published (perps only).
+                "oracle": s.oracle.get(&m),
                 "bids": lvl(&bids),
                 "asks": lvl(&asks),
                 "trades": trades,

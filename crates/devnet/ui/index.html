@@ -53,7 +53,7 @@
 <main>
   <section>
     <div class="tabs" id="tabs"></div>
-    <h2>Book <span class="dim" id="bookname"></span></h2>
+    <h2>Book <span class="dim" id="bookname"></span> <span class="dim" id="oracle"></span></h2>
     <table class="ladder"><thead><tr><th>price</th><th>size</th><th>orders</th></tr></thead><tbody id="asks"></tbody></table>
     <div class="spread" id="spread"></div>
     <table class="ladder"><tbody id="bids"></tbody></table>
@@ -86,7 +86,12 @@
   </section>
 
   <section>
-    <h2>Bots</h2>
+    <h2>Price shock</h2>
+    <div class="row"><span class="dim" id="shockname"></span>
+      <button onclick="shock(-1000)">−10%</button><button onclick="shock(-500)">−5%</button>
+      <button onclick="shock(500)">+5%</button><button onclick="shock(1000)">+10%</button></div>
+    <p class="dim">Moves the asset's price: its spot and perp books re-quote around it, and the oracle publishes it at once.</p>
+    <h2 style="margin-top:12px">Bots</h2>
     <div class="row"><input id="rate" type="range" min="0" max="5000" step="50" style="width:200px" onchange="setRate(this.value)"><b id="ratev"></b><span class="dim">orders/s</span></div>
     <h2 style="margin-top:12px">Nodes</h2>
     <table class="nodes"><thead><tr><th>node</th><th>height</th><th>info</th><th></th></tr></thead><tbody id="nodes"></tbody></table>
@@ -129,6 +134,10 @@ async function post(path, body) {
   return r.json();
 }
 function setRate(v) { rateTouched = true; post("bots", { rate: Number(v) }); }
+async function shock(bps) {
+  const r = await post("shock", { market, bps });
+  $("msg").textContent = r.error ? "error: " + r.error : `${last.markets[market].name}: price moved ${bps > 0 ? "+" : ""}${bps / 100}%`;
+}
 async function place(side) {
   const body = { account: Number($("acct").value), market, side, kind: $("kind").value,
                  price: Number($("price").value), qty: Number($("qty").value) };
@@ -156,6 +165,9 @@ function render(s) {
   $("tabs").innerHTML = s.markets.map(m => `<button class="${m.id === market ? "on" : ""}" onclick="selectMarket(${m.id})">${m.name}</button>`).join("");
   const m = s.markets[market];
   $("bookname").textContent = m.name;
+  $("oracle").textContent = m.perp ? (m.oracle != null ? `· oracle ${fmt(m.oracle)}` : "· oracle: waiting") : "";
+  const asset = m.name.split("-")[0];
+  $("shockname").textContent = asset;
   const maxq = Math.max(1, ...m.bids.concat(m.asks).map(l => Number(l[1])));
   const row = (l, cls) => `<tr onclick="$('price').value=${l[0]}" style="cursor:pointer"><td class="${cls}">${fmt(l[0])}</td><td>${fmt(l[1])}<span class="bar" style="width:${100 * Number(l[1]) / maxq}%;background:var(--${cls})"></span></td><td class="dim">${l[2]}</td></tr>`;
   $("asks").innerHTML = m.asks.slice(0, 12).reverse().map(l => row(l, "ask")).join("");

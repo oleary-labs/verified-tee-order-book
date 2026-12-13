@@ -50,10 +50,11 @@ Day-to-day work happens on `develop`, which has no CI; it lands on `main` at mil
 cargo run --release -p devnet --bin vtob-devnet -- up --fresh
 ```
 
-This starts a sequencer, 4 notaries, 3 TD replicas and a feed relay as separate processes on localhost (ports 27000–27050), plus trading bots at 200 orders/s. The UI is at http://127.0.0.1:27050. From it you can:
-- watch books and trades;
-- place and cancel orders as one of four dev accounts;
-- see balances, open orders and fills from that account's attested session;
+This starts a sequencer, 4 notaries, 3 TD replicas and a feed relay as separate processes on localhost (ports 27000–27050), plus trading bots at 200 orders/s. There are four spot markets and two perps (BTC-PERP and ETH-PERP, settling in USDC), whose oracle quotes the gateway signs every second from the bots' reference prices. The UI is at http://127.0.0.1:27050. From it you can:
+- watch books and trades, and each perp's oracle price;
+- place and cancel orders as one of four dev accounts, which hold 1,000,000 USDC, so leveraged perp positions can be liquidated;
+- see balances, open orders, fills, positions and activity (including liquidations) from that account's attested session;
+- shock an asset's price by ±5% or ±10%;
 - change the bot rate;
 - kill (SIGKILL) and restart any process.
 
