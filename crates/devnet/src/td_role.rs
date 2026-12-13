@@ -61,6 +61,9 @@ struct Td {
     /// When catch-up progress was last logged.
     last_report: Instant,
     last_progress: Instant,
+    /// The next block, once its certificate has checked out: it waits for
+    /// its batches without being checked again for every message.
+    prechecked: Option<(Height, Hash32)>,
     last_agreement: Option<Hash32>,
     started: Instant,
     subscribed: BTreeSet<u16>,
@@ -243,7 +246,7 @@ impl Td {
 
     /// Asks for the batches of blocks `from..from + FETCH_AHEAD` we hold
     /// but lack batches for, so catch-up isn't one round trip per block.
-    /// Each retry of a batch goes to the next notary.
+    /// Each retry of a batch goes to the next notary, after a backoff.
     fn fetch_ahead(&mut self, from: Height) {
         let now = Instant::now();
         let mut asks = Vec::new();
@@ -253,7 +256,10 @@ impl Td {
                     continue;
                 }
                 let tries = match self.requested.get(&r.id) {
-                    Some((t, _)) if now < *t + RETRY => continue,
+                    // Each retry waits twice as long as the last, to 8 s:
+                    // replies still queued behind others aren't lost, and
+                    // asking again only lengthens the queue.
+                    Some((t, n)) if now < *t + RETRY * (1 << (*n).min(5)) => continue,
                     Some((_, n)) => n + 1,
                     None => 0,
                 };
@@ -280,14 +286,18 @@ impl Td {
         loop {
             let h = self.height() + 1;
             let Some(fb) = self.blocks.get(&h).cloned() else { return };
-            match self.view.with_replica(|r| (r.precheck(&fb), None)) {
-                Ok(()) => {}
+            let id = (h, fb.block.hash());
+            match self.prechecked {
+                Some(p) if p == id => {}
+                _ => match self.view.with_replica(|r| (r.precheck(&fb), None)) {
+                    Ok(()) => self.prechecked = Some(id),
                 Err(StepError::Rejected(why)) => {
                     eprintln!("td-{}: rejected block {h}: {why:?}", self.j);
                     self.blocks.remove(&h);
                     return;
                 }
                 Err(StepError::Halted(_) | StepError::MissingKey(_)) => return,
+                },
             }
             if fb.block.batches.iter().any(|r| !self.batches.contains_key(&r.id)) {
                 self.fetch_ahead(h);
@@ -972,6 +982,7 @@ pub fn run(d: &Devnet, j: u16) -> io::Result<()> {
         latest_seen,
         last_report: Instant::now(),
         last_progress: Instant::now(),
+        prechecked: None,
         last_agreement: None,
         started,
         subscribed: BTreeSet::new(),

@@ -19,6 +19,10 @@ use devnet::gateway::Gateway;
 use devnet::supervisor::Supervisor;
 
 #[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "release only: a debug TD can't replay 300+ blocks of encrypted orders within the 90 s limit (CI runs it in release)"
+)]
 fn tds_catch_up_with_a_notary_gone_for_good() {
     let d = Devnet {
         base_port: 28_300,
