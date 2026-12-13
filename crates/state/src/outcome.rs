@@ -218,6 +218,23 @@ pub enum Effect {
         account: AccountId,
         amount: u128,
     },
+    /// A funding interval ended: the rate (ppb of the mark; positive, longs
+    /// pay shorts) and the market's cumulative index after it.
+    FundingTick {
+        market: MarketId,
+        rate_ppb: i64,
+        index: i128,
+    },
+    /// A position's pending funding was paid (negative) or received, as
+    /// the position changed.
+    FundingSettled {
+        market: MarketId,
+        account: AccountId,
+        amount: i128,
+    },
+    FundingConfigured {
+        market: MarketId,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of block-level

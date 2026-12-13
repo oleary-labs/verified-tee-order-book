@@ -233,6 +233,19 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P4: Funding
 
+**Status: steps 1–2 of 5 done (Dec 13, 2026).** The funding config, premium sampling, the tick, lazy settlement and pending funding in every margin path are built. Outputs, gates and measurements remain. [Progress](../bench/results/perps-p4/results.md).
+
+**Decisions (Dec 13, 2026).**
+
+1. **Config:** a per-market `FundingConfig` (interval, interest per interval, a cap on the rate, the impact notional), set by `AdminAction::FundingConfig`. Funding is off until a market is configured, so existing chains encode as before.
+2. **Ticks** fall at fixed boundaries of BFT block time, every `interval` since the epoch. A block crossing one or more boundaries ticks once: a long stall is one charge, not a pile.
+3. **Premium**, sampled every block after the oracle step: (impact bid − index)⁺ − (index − impact ask)⁺, over the index, where an impact price is the average price of a fill of the impact notional against that side. No sample while the mark is stale or a side can't fill it. **Rate** = average premium + clamp(interest − premium, ±5 bps), clamped to ±cap; fixed point at 10⁻⁹; positive means longs pay shorts.
+4. **Cumulative index:** each tick adds rate × mark per lot. A tick is one update per market.
+5. **Lazy settlement:** each position records the index at its last settlement and owes `size × (index − recorded)`. That counts in equity everywhere (orders, the liquidation scan, the bankruptcy price, ADL scores, withdrawals), and is paid when the position changes: a fill, a liquidation close, ADL. Payers round up and receivers down. *Refined in implementation:* settlement is a transfer with the protocol account, which pools funding. Paid straight into each account's cash, a payer and its receiver settling at different times would create or destroy money; through the pool, every movement is a transfer and the existing audit holds as it is. The pool keeps the rounding residue.
+6. **Outputs:** an end-of-block `FundingTick` (market, rate, index), a per-account `FundingSettled` that becomes an activity event, pending funding in `Positions`. Publishing the rate waits on perps data in the feed.
+7. **State encoding:** the `Position` leaf gains the recorded index once it's nonzero. *Refined in implementation:* funding state goes in a new `Funding` leaf per funded market (config, index, premium sum and count, the last interval, the last rate), under `markets_root`, rather than inside the oracle leaf, whose encoding stays as it is.
+8. **The devnet:** 60 s intervals on both perps.
+
 **Goal.** Funding that costs nothing per block for accounts that aren't touched.
 
 **Build**

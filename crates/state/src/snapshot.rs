@@ -22,8 +22,8 @@ use merkle::{Blinding, Namespace, Tree, state_key};
 use types::hash::{Hash32, ProtocolHash};
 use types::order::Side;
 use types::system::{
-    ChannelPolicy, CollateralConfig, CollateralPrice, KeySchedule, MarketConfig, NotarySetChange, OracleConfig,
-    PerpRisk,
+    ChannelPolicy, CollateralConfig, CollateralPrice, FundingConfig, KeySchedule, MarketConfig, NotarySetChange,
+    OracleConfig, PerpRisk,
 };
 use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
@@ -231,7 +231,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=11).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=12).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -429,7 +429,16 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                     {
                         return Err(malformed("perp market off the settlement asset, or mark out of range"));
                     }
-                    (c, o, n, Some(Perp { risk, open_interest }))
+                    (
+                        c,
+                        o,
+                        n,
+                        Some(Perp {
+                            risk,
+                            open_interest,
+                            funding: None,
+                        }),
+                    )
                 }
             };
         if config.market != id {
@@ -479,6 +488,29 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             stale,
             ema,
             mark,
+        });
+    }
+
+    for l in by_ns(Namespace::Funding) {
+        let id: MarketId = de(&l.id, "funding ID")?;
+        type FundingLeaf = (FundingConfig, i128, i128, u64, Option<u64>, i64);
+        let (config, index, premium_sum, samples, last_interval, rate): FundingLeaf = de(&l.value, "funding leaf")?;
+        let p = s
+            .markets
+            .get_mut(&id)
+            .and_then(|m| m.perp.as_mut())
+            .ok_or(malformed("funding for an unknown perp market"))?;
+        config.validate().map_err(malformed)?;
+        if config.market != id || rate.unsigned_abs() > config.cap_ppb {
+            return Err(malformed("funding leaf inconsistent with its market or config"));
+        }
+        p.funding = Some(crate::funding::Funding {
+            config,
+            index,
+            premium_sum,
+            samples,
+            last_interval,
+            rate,
         });
     }
 
@@ -553,7 +585,15 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
 
     for l in by_ns(Namespace::Position) {
         let (account, market): (AccountId, MarketId) = de(&l.id, "position ID")?;
-        let (size, cost): (i64, i128) = de(&l.value, "position leaf")?;
+        // The funding entry is encoded once it's nonzero.
+        let (size, cost, funding_entry): (i64, i128, i128) = match de::<(i64, i128, i128)>(&l.value, "position leaf") {
+            Ok((size, cost, e)) if e != 0 => (size, cost, e),
+            Ok(_) => return Err(malformed("position leaf with a zero funding entry")),
+            Err(_) => {
+                let (size, cost): (i64, i128) = de(&l.value, "position leaf")?;
+                (size, cost, 0)
+            }
+        };
         let perp = s.markets.get(&market).is_some_and(|m| m.perp.is_some());
         if !perp || account as usize >= s.accounts.len() || size == 0 || size.unsigned_abs() > MAX_PERP_LOTS {
             return Err(malformed("position in an unknown perp market or account, flat, or too large"));
@@ -563,6 +603,7 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             Slot {
                 size,
                 cost,
+                funding_entry,
                 ..Slot::default()
             },
         );
@@ -570,8 +611,11 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     for l in by_ns(Namespace::Margin) {
         let account: AccountId = de(&l.id, "margin ID")?;
         let cash: i128 = de(&l.value, "margin leaf")?;
-        // The insurance fund can owe what it took on with seized collateral.
-        let unknown = account as usize >= s.accounts.len() && account != crate::INSURANCE_ACCOUNT;
+        // The insurance fund can owe what it took on with seized collateral,
+        // and the protocol account funding it has paid before collecting.
+        let unknown = account as usize >= s.accounts.len()
+            && account != crate::INSURANCE_ACCOUNT
+            && account != crate::PROTOCOL_ACCOUNT;
         if unknown || cash >= 0 {
             return Err(malformed("cash for an unknown account, or not a debt"));
         }
@@ -711,6 +755,12 @@ impl State {
                 .iter()
                 .filter(|(_, m)| m.oracle.is_some())
                 .map(|(id, _)| Leaf::Oracle(*id)),
+        );
+        all.extend(
+            self.markets
+                .iter()
+                .filter(|(_, m)| m.perp.as_ref().is_some_and(|p| p.funding.is_some()))
+                .map(|(id, _)| Leaf::Funding(*id)),
         );
         all
     }

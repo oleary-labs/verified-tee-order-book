@@ -17,6 +17,7 @@
 //! and the end-of-block liquidation pass in [`liquidate`].
 
 mod commit;
+mod funding;
 pub mod input;
 mod liquidate;
 mod oracle;
@@ -134,6 +135,7 @@ enum Leaf {
     Margin(AccountId),
     Collateral(AssetId),
     Oracle(MarketId),
+    Funding(MarketId),
 }
 
 /// What one block did.
@@ -455,6 +457,15 @@ impl State {
             });
         }
         self.aggregate_oracles(block.time_ns);
+        let mut funding = Vec::new();
+        self.fund(block.time_ns, &mut funding);
+        if !funding.is_empty() {
+            outcomes.push(OutcomeRecord {
+                index: BLOCK_LEVEL,
+                status: Status::Accepted,
+                effects: funding,
+            });
+        }
         // Liquidation runs against the marks just set.
         let mut liquidations = Vec::new();
         if !self.liquidation_skipped() {
@@ -752,6 +763,7 @@ impl State {
                         });
                         let price = price_ticks as u128 * tick;
                         for (who, fee) in [(taker, taker_fee as i128), (maker, maker_fee)] {
+                            self.settle_funding(who.account, market, fx);
                             let realized = self.perp_fill(who.account, market, who == buyer, qty_lots, price);
                             self.cash_delta(who.account, realized - fee);
                             let size = self.slots[&(who.account, market)].size;
@@ -987,9 +999,13 @@ impl State {
         }
         let mut add = |market: MarketId, s: &Slot| {
             let mk = &self.markets[&market];
-            let risk = &mk.perp.as_ref().expect("slot in a perp market").risk;
+            let perp = mk.perp.as_ref().expect("slot in a perp market");
+            let risk = &perp.risk;
             let per_lot = mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128;
             m.equity = m.equity.saturating_add(s.unrealized(per_lot));
+            if let Some(f) = &perp.funding {
+                m.equity = m.equity.saturating_add(funding::pending(s, f.index));
+            }
             m.initial = m
                 .initial
                 .saturating_add(requirement(risk, s.worse_side() * per_lot, Rate::Initial));
@@ -1033,7 +1049,14 @@ impl State {
     /// Applies one side of a perp fill to the account's slot and the
     /// market's open interest. Returns the P&L it realizes.
     fn perp_fill(&mut self, account: AccountId, market: MarketId, buy: bool, qty: u64, price: u128) -> i128 {
+        let index = self.funding_index(market);
         let s = self.slots.entry((account, market)).or_default();
+        // Funding was settled before the fill; a position opening from flat
+        // owes nothing for intervals before it.
+        if s.size == 0 {
+            s.funding_entry = index;
+        }
+        debug_assert_eq!(s.funding_entry, index, "funding settled before the position changes");
         let old = s.size;
         let realized = s.fill(buy, qty, price);
         let new = s.size;
@@ -1314,6 +1337,7 @@ impl State {
                         perp: Some(Perp {
                             risk: risk.clone(),
                             open_interest: 0,
+                            funding: None,
                         }),
                         oracle: None,
                     },
@@ -1365,6 +1389,20 @@ impl State {
                 }
                 self.dirty.insert(Leaf::Oracle(c.market));
                 fx.push(Effect::OracleConfigured { market: c.market });
+            }
+            AdminAction::FundingConfig(c) => {
+                let p = self
+                    .markets
+                    .get_mut(&c.market)
+                    .and_then(|m| m.perp.as_mut())
+                    .ok_or(Code::Invalid)?;
+                c.validate().map_err(|_| Code::Invalid)?;
+                match &mut p.funding {
+                    Some(f) => f.reconfigure(*c),
+                    None => p.funding = Some(funding::Funding::new(*c)),
+                }
+                self.dirty.insert(Leaf::Funding(c.market));
+                fx.push(Effect::FundingConfigured { market: c.market });
             }
             AdminAction::LiquidationCap(cap) => {
                 if *cap == 0 {
@@ -1491,11 +1529,12 @@ impl State {
                 (Namespace::Market, enc(&m), Some(v))
             }
             Leaf::Position(a, m) => {
-                let v = self
-                    .slots
-                    .get(&(a, m))
-                    .filter(|s| s.size != 0)
-                    .map(|s| enc(&(s.size, s.cost)));
+                // The funding entry joins once it's nonzero, so positions in
+                // markets without funding encode as before.
+                let v = self.slots.get(&(a, m)).filter(|s| s.size != 0).map(|s| match s.funding_entry {
+                    0 => enc(&(s.size, s.cost)),
+                    e => enc(&(s.size, s.cost, e)),
+                });
                 (Namespace::Position, enc(&(a, m)), v)
             }
             Leaf::Margin(a) => (Namespace::Margin, enc(&a), self.cash.get(&a).map(enc)),
@@ -1542,6 +1581,18 @@ impl State {
                 (Namespace::Global, Vec::new(), Some(v))
             }
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
+            Leaf::Funding(m) => {
+                let f = self.markets[&m]
+                    .perp
+                    .as_ref()
+                    .and_then(|p| p.funding.as_ref())
+                    .expect("funding leaf for a funded market");
+                (
+                    Namespace::Funding,
+                    enc(&m),
+                    Some(enc(&(f.config, f.index, f.premium_sum, f.samples, f.last_interval, f.rate))),
+                )
+            }
         }
     }
 
@@ -1572,6 +1623,11 @@ impl State {
                 if s.size != 0 {
                     let e = expected.entry((a, id)).or_default();
                     (e.size, e.cost) = (s.size, s.cost);
+                }
+                // The funding entry is the slot's own record; it's checked
+                // against the market's index elsewhere.
+                if let Some(e) = expected.get_mut(&(a, id)) {
+                    e.funding_entry = s.funding_entry;
                 }
                 assert!(s.size != 0 || s.cost == 0, "a flat position with cost left over");
             }

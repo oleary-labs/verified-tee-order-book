@@ -197,6 +197,43 @@ impl OracleConfig {
     }
 }
 
+/// Funding for a perp market (perps plan, P4). Each block samples the
+/// premium of the book over the index; at every boundary of block time
+/// that is a multiple of `interval_ns` since the epoch, the market's
+/// cumulative funding index advances by the interval's rate times the mark.
+/// Rates are in parts per 10^9 ([`FUNDING_SCALE`]); a positive rate means
+/// longs pay shorts.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FundingConfig {
+    pub market: MarketId,
+    pub interval_ns: u64,
+    /// Added to the interval's average premium (within ±5 bps of it).
+    pub interest_ppb: i64,
+    /// The rate's bound per interval, either way.
+    pub cap_ppb: u64,
+    /// The premium is measured on a fill of this many quote units on each
+    /// side of the book (the impact bid and ask).
+    pub impact_notional: u128,
+}
+
+/// Parts per 10^9: the unit of funding rates and of the funding index.
+pub const FUNDING_SCALE: i128 = 1_000_000_000;
+
+impl FundingConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.interval_ns < 1_000_000_000 {
+            return Err("funding interval under a second");
+        }
+        if self.cap_ppb == 0 || self.cap_ppb > FUNDING_SCALE as u64 || self.interest_ppb.unsigned_abs() > self.cap_ppb {
+            return Err("funding cap or interest out of range");
+        }
+        if self.impact_notional == 0 || self.impact_notional > 1 << 100 {
+            return Err("impact notional out of range");
+        }
+        Ok(())
+    }
+}
+
 /// Order channel collection policy (see the design doc).
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ChannelPolicy {
@@ -223,6 +260,8 @@ pub enum AdminAction {
     /// Sets the most liquidation orders one block may place; the rest wait
     /// for the next block, in order.
     LiquidationCap(u32),
+    /// Sets or replaces a perp market's funding.
+    FundingConfig(FundingConfig),
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`

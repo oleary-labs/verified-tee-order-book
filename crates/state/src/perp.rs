@@ -30,6 +30,8 @@ pub(crate) struct Perp {
     pub risk: PerpRisk,
     /// Total long lots, which always equals total short lots.
     pub open_interest: u64,
+    /// Funding, once configured (P4).
+    pub funding: Option<crate::funding::Funding>,
 }
 
 /// One account's state in one perp market.
@@ -43,6 +45,9 @@ pub(crate) struct Slot {
     /// Lots resting on each side.
     pub bids: u64,
     pub asks: u64,
+    /// The market's funding index when this position's funding was last
+    /// settled (see [`crate::funding`]).
+    pub funding_entry: i128,
 }
 
 impl Slot {
@@ -322,6 +327,7 @@ mod tests {
             cost: 0,
             bids: 3,
             asks: 20,
+            funding_entry: 0,
         };
         assert_eq!(s.worse_side(), 15);
     }

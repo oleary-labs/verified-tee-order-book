@@ -29,6 +29,8 @@ pub enum Namespace {
     Collateral = 10,
     /// `market`: oracle config, latest quote per source, index, basis EMA, mark.
     Oracle = 11,
+    /// `market`: funding config, cumulative index, premium samples, last tick.
+    Funding = 12,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

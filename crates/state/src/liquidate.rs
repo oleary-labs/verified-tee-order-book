@@ -154,13 +154,15 @@ impl State {
         mut visit: impl FnMut(AccountId, &Margin, bool, &[(MarketId, &Slot)]),
     ) {
         let (lo, hi) = (*accounts.start(), *accounts.end());
-        // Per perp market: value per lot at the mark, and its risk tiers.
-        let perps: BTreeMap<MarketId, (u128, &PerpRisk)> = self
+        // Per perp market: value per lot at the mark, its risk tiers, and its
+        // funding index (if it has funding).
+        let perps: BTreeMap<MarketId, (u128, &PerpRisk, Option<i128>)> = self
             .markets
             .iter()
             .filter_map(|(&id, mk)| {
                 let per_lot = mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128;
-                Some((id, (per_lot, &mk.perp.as_ref()?.risk)))
+                let p = mk.perp.as_ref()?;
+                Some((id, (per_lot, &p.risk, p.funding.as_ref().map(|f| f.index))))
             })
             .collect();
         let mut slots = self.slots.range((lo, 0)..=(hi, MarketId::MAX)).peekable();
@@ -188,8 +190,11 @@ impl State {
             }
             held.clear();
             while let Some((&(_, market), s)) = slots.next_if(|(k, _)| k.0 == account) {
-                let (per_lot, risk) = perps[&market];
+                let (per_lot, risk, funding) = perps[&market];
                 m.equity = m.equity.saturating_add(s.unrealized(per_lot));
+                if let Some(index) = funding {
+                    m.equity = m.equity.saturating_add(crate::funding::pending(s, index));
+                }
                 m.initial = m
                     .initial
                     .saturating_add(requirement(risk, s.worse_side() * per_lot, Rate::Initial));
@@ -583,6 +588,7 @@ impl State {
             }
             left -= qty;
             for (who, buy) in [(account, !long), (other, long)] {
+                self.settle_funding(who, market, fx);
                 let realized = self.perp_fill(who, market, buy, qty, price);
                 self.cash_delta(who, realized);
                 let slot = self.slots[&(who, market)];

@@ -10,8 +10,8 @@ use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
-    OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
+    OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -1084,5 +1084,79 @@ fn a_deficit_the_fund_cannot_cover_is_recorded_as_bad_debt() {
         account: 2,
         reason: Deferral::Bankrupt,
     }]);
+    t.check_replay();
+}
+
+/// Funding (P4): every 2 s of block time, with an empty book, so the rate
+/// is just the interest, 0.015% of the mark: 0.15 per lot at 1,000. Account
+/// 0 is long 90 and account 1 short 90.
+/// - **First tick:** the index rises 0.15 per lot. Account 0 owes 13.5 and
+///   account 1 is owed 13.5; it counts in their equity at once (−14 and
+///   +13: payers round up, receivers down) but nothing is paid.
+/// - **A trade between them** settles both first: account 0 pays 14 and
+///   account 1 receives 13, through the protocol account, which keeps 1.
+/// - **Second tick:** 60 lots each now, 9 each way, exactly.
+#[test]
+fn funding_accrues_lazily_and_settles_when_a_position_changes() {
+    let mut t = T::new();
+    let config = t.admin(AdminAction::FundingConfig(FundingConfig {
+        market: PERP,
+        interval_ns: 2_000_000_000,
+        interest_ppb: 150_000,
+        cap_ppb: 3_000_000,
+        impact_notional: 1_000,
+    }));
+    // Block 2, at 2 s: the funding clock starts in interval 1.
+    assert_eq!(t.block(vec![config]), [OK]);
+    long_90(&mut t);
+    let equity = |t: &T, a| t.s.margin(a).equity;
+    assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000, 10_000));
+    // Block 4, at 4 s: interval 2, the first tick.
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(t.liquidation(), [Effect::FundingTick {
+        market: PERP,
+        rate_ppb: 150_000,
+        index: 150_000_000,
+    }]);
+    assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000 - 14, 10_000 + 13));
+    assert_eq!((t.usdc(0), t.usdc(1)), (10_000, 10_000), "nothing paid yet");
+
+    // Block 5: account 0 sells 30 to account 1, settling both first.
+    let bid = t.place(1, PERP, Side::Bid, OrderKind::Limit, 1_000, 30);
+    let sell = t.place(0, PERP, Side::Ask, OrderKind::Ioc, 1_000, 30);
+    assert_eq!(t.block(vec![bid, sell]), [OK, OK]);
+    let (_, out, _) = t.log.last().unwrap();
+    let settled: Vec<Effect> = out
+        .outcomes
+        .iter()
+        .flat_map(|o| o.effects.iter().copied())
+        .filter(|e| matches!(e, Effect::FundingSettled { .. }))
+        .collect();
+    assert_eq!(settled, [
+        Effect::FundingSettled {
+            market: PERP,
+            account: 0,
+            amount: -14,
+        },
+        Effect::FundingSettled {
+            market: PERP,
+            account: 1,
+            amount: 13,
+        },
+    ]);
+    assert_eq!((t.usdc(0), t.usdc(1)), (10_000 - 14, 10_000 + 13));
+    assert_eq!(t.usdc(PROTOCOL_ACCOUNT), 1, "the pool keeps the rounding");
+    assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (60, -60));
+
+    // Block 6, at 6 s: the second tick, on 60 lots each.
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(t.liquidation(), [Effect::FundingTick {
+        market: PERP,
+        rate_ppb: 150_000,
+        index: 300_000_000,
+    }]);
+    assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000 - 14 - 9, 10_000 + 13 + 9));
+    // A restored replica carries the index, the samples and every
+    // position's entry: the same outputs and roots from any height.
     t.check_replay();
 }
