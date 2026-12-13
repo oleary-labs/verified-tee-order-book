@@ -35,7 +35,7 @@ fn fixture() -> &'static Fixture {
 fuzz_target!(|data: &[u8]| {
     let Ok(txs) = borsh::from_slice::<Vec<Tx>>(data) else { return };
     let f = fixture();
-    let ctx = KeyContext { chain: [1; 32], height: 2, epochs: &f.epochs, pinned: &f.pinned, keys: &f.state };
+    let ctx = KeyContext { chain: [1; 32], height: 2, time_ns: 0, epochs: &f.epochs, custody: None, pinned: &f.pinned, keys: &f.state };
     let one = prevalidate(&ctx, &txs, 1);
     assert_eq!(one.len(), txs.len());
     assert_eq!(prevalidate(&ctx, &txs, 3), one);
