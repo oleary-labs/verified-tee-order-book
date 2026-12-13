@@ -376,6 +376,13 @@ impl State {
         self.cash(INSURANCE_ACCOUNT).unsigned_abs()
     }
 
+    /// The liquidation scan alone over a range of accounts: how many are
+    /// below maintenance. For measuring a parallel pre-pass.
+    #[cfg(feature = "test-hooks")]
+    pub fn scan_below_maintenance(&self, accounts: std::ops::RangeInclusive<AccountId>) -> usize {
+        self.below_maintenance(accounts).len()
+    }
+
     pub fn liquidation_cap(&self) -> u32 {
         self.liquidation_cap
     }
@@ -966,16 +973,7 @@ impl State {
             if free == 0 {
                 continue;
             }
-            let value = match c.price {
-                CollateralPrice::Settlement => collateral_value(free, 1, 1, 1, 0),
-                CollateralPrice::Market(id) => {
-                    let mk = &self.markets[&id];
-                    mk.index().map_or(0, |p| {
-                        collateral_value(free, p, mk.config.tick_size, mk.config.lot_size, c.haircut_bps)
-                    })
-                }
-            };
-            m.equity = m.equity.saturating_add(value as i128);
+            m.equity = m.equity.saturating_add(self.collateral_worth(c, free) as i128);
         }
         let mut add = |market: MarketId, s: &Slot| {
             let mk = &self.markets[&market];
@@ -1007,6 +1005,19 @@ impl State {
             add(om, &os);
         }
         m
+    }
+
+    /// What `amount` of a collateral asset counts for in equity.
+    fn collateral_worth(&self, c: &CollateralConfig, amount: u128) -> u128 {
+        match c.price {
+            CollateralPrice::Settlement => collateral_value(amount, 1, 1, 1, 0),
+            CollateralPrice::Market(id) => {
+                let mk = &self.markets[&id];
+                mk.index().map_or(0, |p| {
+                    collateral_value(amount, p, mk.config.tick_size, mk.config.lot_size, c.haircut_bps)
+                })
+            }
+        }
     }
 
     /// Applies one side of a perp fill to the account's slot and the

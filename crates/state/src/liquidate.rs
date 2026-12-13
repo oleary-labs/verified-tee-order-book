@@ -34,15 +34,16 @@
 //! Every account's outcome is recorded: its closing orders, or why it waits.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 
 use book::{Event, NewOrder, OrderRef};
 use types::order::{OrderId, OrderKind, Side, Stp};
-use types::system::{CollateralPrice, MarketStatus};
+use types::system::{CollateralPrice, MarketStatus, PerpRisk};
 use types::{AccountId, AssetId, Height, MarketId};
 
 use crate::outcome::{Deferral, Effect, OrderKey};
-use crate::perp::{MAX_PERP_PRICE_TICKS, Margin, Rate, collateral_value, liquidation_remainder, requirement};
+use crate::perp::{MAX_PERP_PRICE_TICKS, Margin, Rate, Slot, collateral_value, liquidation_remainder, requirement};
 use crate::{Leaf, State, side_byte};
 
 /// Holds the insurance fund: liquidation fees in, bankruptcy losses out.
@@ -57,6 +58,18 @@ struct Budget {
     left: u32,
     /// The next closing order's sequence number.
     seq: u32,
+    adl: AdlQueues,
+}
+
+/// The pass's ADL queues, per market and side held (long = `true`). The
+/// first time the pass needs one, every position in every market is scored
+/// in one walk; each queue is sorted the first time it's used. A queue
+/// that runs out is rebuilt from the positions as they are then.
+#[derive(Default)]
+struct AdlQueues {
+    /// Scores not yet sorted into a queue: `None` until the first walk.
+    scored: Option<BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>>>,
+    queues: BTreeMap<(MarketId, bool), VecDeque<AccountId>>,
 }
 
 /// A closing order to place.
@@ -84,9 +97,10 @@ impl State {
         let mut budget = Budget {
             left: self.liquidation_cap,
             seq: 0,
+            adl: AdlQueues::default(),
         };
         let mut seen: BTreeSet<AccountId> = BTreeSet::new();
-        let mut queue = self.rank(self.scan());
+        let mut queue = ranked(self.below_maintenance(0..=AccountId::MAX));
         while !queue.is_empty() {
             let mut touched = BTreeSet::new();
             for (i, &account) in queue.iter().enumerate() {
@@ -108,43 +122,98 @@ impl State {
         }
     }
 
-    /// Every account with a position or a debt: the ones that can be below
-    /// maintenance. (Without either, equity is collateral and nothing is
-    /// required.)
-    fn scan(&self) -> Vec<AccountId> {
+    /// Every account below maintenance, with its margin. The accounts that
+    /// can be are those with a position or a debt (without either, equity
+    /// is collateral and nothing is required). Only reads, so disjoint
+    /// ranges of accounts could be scanned in parallel.
+    pub(crate) fn below_maintenance(&self, accounts: RangeInclusive<AccountId>) -> Vec<(Margin, AccountId)> {
         let mut out = Vec::new();
-        let mut last = None;
-        for (&(account, _), s) in &self.slots {
-            if last == Some(account) || (s.size == 0 && !self.cash.contains_key(&account)) {
-                continue;
+        self.walk_margins(accounts, |account, m, in_debt, slots| {
+            let exposed = in_debt || slots.iter().any(|(_, s)| s.size != 0);
+            if exposed
+                && !m.meets_maintenance()
+                && account != INSURANCE_ACCOUNT
+                && account != crate::PROTOCOL_ACCOUNT
+            {
+                out.push((*m, account));
             }
-            last = Some(account);
-            out.push(account);
-        }
-        for &account in self.cash.keys() {
-            let has_slot = self
-                .slots
-                .range((account, 0)..=(account, MarketId::MAX))
-                .next()
-                .is_some();
-            if !has_slot {
-                out.push(account);
-            }
-        }
+        });
         out
+    }
+
+    /// Calls `visit` with the margin, whether it's in debt, and the slots of
+    /// every account in range that has a slot or a debt, in account order. The same margins as
+    /// [`State::margin`], computed in one ordered walk of the slots, debts
+    /// and balances, which are all keyed by account first, rather than with
+    /// a lookup per account in each.
+    fn walk_margins(
+        &self,
+        accounts: RangeInclusive<AccountId>,
+        mut visit: impl FnMut(AccountId, &Margin, bool, &[(MarketId, &Slot)]),
+    ) {
+        let (lo, hi) = (*accounts.start(), *accounts.end());
+        // Per perp market: value per lot at the mark, and its risk tiers.
+        let perps: BTreeMap<MarketId, (u128, &PerpRisk)> = self
+            .markets
+            .iter()
+            .filter_map(|(&id, mk)| {
+                let per_lot = mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128;
+                Some((id, (per_lot, &mk.perp.as_ref()?.risk)))
+            })
+            .collect();
+        let mut slots = self.slots.range((lo, 0)..=(hi, MarketId::MAX)).peekable();
+        let mut cash = self.cash.range(lo..=hi).peekable();
+        let mut balances = self.balances.range((lo, 0)..=(hi, AssetId::MAX)).peekable();
+        let mut held: Vec<(MarketId, &Slot)> = Vec::new();
+        loop {
+            let next_slot = slots.peek().map(|(k, _)| k.0);
+            let next_debt = cash.peek().map(|(a, _)| **a);
+            let Some(account) = next_slot.into_iter().chain(next_debt).min() else {
+                break;
+            };
+            let debt = cash.next_if(|(a, _)| **a == account).map(|(_, &c)| c);
+            let mut m = Margin {
+                equity: debt.unwrap_or(0),
+                ..Margin::default()
+            };
+            while balances.next_if(|(k, _)| k.0 < account).is_some() {}
+            while let Some((&(_, asset), b)) = balances.next_if(|(k, _)| k.0 == account) {
+                if let Some(c) = self.collateral.get(&asset)
+                    && b.free > 0
+                {
+                    m.equity = m.equity.saturating_add(self.collateral_worth(c, b.free) as i128);
+                }
+            }
+            held.clear();
+            while let Some((&(_, market), s)) = slots.next_if(|(k, _)| k.0 == account) {
+                let (per_lot, risk) = perps[&market];
+                m.equity = m.equity.saturating_add(s.unrealized(per_lot));
+                m.initial = m
+                    .initial
+                    .saturating_add(requirement(risk, s.worse_side() * per_lot, Rate::Initial));
+                m.maintenance = m.maintenance.saturating_add(requirement(
+                    risk,
+                    s.size.unsigned_abs() as u128 * per_lot,
+                    Rate::Maintenance,
+                ));
+                held.push((market, s));
+            }
+            debug_assert_eq!(m, self.margin(account), "account {account}");
+            visit(account, &m, debt.is_some(), &held);
+        }
     }
 
     /// The accounts below maintenance, worst shortfall ratio first, then
     /// account ID.
     fn rank(&self, accounts: Vec<AccountId>) -> Vec<AccountId> {
-        let mut below: Vec<(Margin, AccountId)> = accounts
-            .into_iter()
-            .filter(|&a| a != INSURANCE_ACCOUNT && a != crate::PROTOCOL_ACCOUNT)
-            .map(|a| (self.margin(a), a))
-            .filter(|(m, _)| !m.meets_maintenance())
-            .collect();
-        below.sort_by(|(ma, a), (mb, b)| urgency(ma, mb).then(a.cmp(b)));
-        below.into_iter().map(|(_, a)| a).collect()
+        ranked(
+            accounts
+                .into_iter()
+                .filter(|&a| a != INSURANCE_ACCOUNT && a != crate::PROTOCOL_ACCOUNT)
+                .map(|a| (self.margin(a), a))
+                .filter(|(m, _)| !m.meets_maintenance())
+                .collect(),
+        )
     }
 
     /// Why an account can't be liquidated this block, if it can't.
@@ -418,7 +487,7 @@ impl State {
                 return Done::Capped;
             }
             budget.left -= 1;
-            self.deleverage(account, close.market, &m, touched, fx);
+            self.deleverage(account, close.market, &m, &mut budget.adl, touched, fx);
         }
         self.seize_collateral(account, fx);
         let deficit = self.margin(account).equity;
@@ -441,16 +510,22 @@ impl State {
     }
 
     /// Closes a bankrupt account's whole position in `market` against
-    /// opposing positions, highest profit ratio × effective leverage first,
-    /// then account ID. The price is the mark if the fund can cover the
-    /// account's deficit, and otherwise the price at which the account's
-    /// equity plus the whole fund reaches zero: the opposing holders bear the
-    /// rest. Rounded in the fund's favour.
+    /// opposing positions, in the order of the market's ADL queue for that
+    /// side (see [`State::adl_scores`]). The price is the mark if the fund
+    /// can cover the account's deficit, and otherwise the price at which the
+    /// account's equity plus the whole fund reaches zero: the opposing
+    /// holders bear the rest. Rounded in the fund's favour.
+    ///
+    /// The queue is shared by every bankrupt account in the pass (see
+    /// [`AdlQueues`]): each holder is taken at its current size, dropped
+    /// once taken entirely, and dropped unconsidered if its position is now
+    /// flat or no longer opposes.
     fn deleverage(
         &mut self,
         account: AccountId,
         market: MarketId,
         m: &Margin,
+        queues: &mut AdlQueues,
         touched: &mut BTreeSet<AccountId>,
         fx: &mut Vec<Effect>,
     ) {
@@ -473,12 +548,20 @@ impl State {
             let p = if room <= 0 { 0 } else { room as u128 / q as u128 };
             p.min(mark)
         };
+        let key = (market, !long);
         let mut left = s.size.unsigned_abs();
-        for (other, size) in self.adl_ranking(market, account, long) {
-            if left == 0 {
-                break;
+        while left > 0 {
+            let queue = self.adl_queue(queues, key);
+            let other = *queue.front().expect("open interest balances, so the other side covers it");
+            let size = self.slots.get(&(other, market)).map_or(0, |s| s.size);
+            if size == 0 || (size > 0) == long {
+                queue.pop_front();
+                continue;
             }
-            let qty = left.min(size);
+            let qty = left.min(size.unsigned_abs());
+            if qty == size.unsigned_abs() {
+                queue.pop_front();
+            }
             left -= qty;
             for (who, buy) in [(account, !long), (other, long)] {
                 let realized = self.perp_fill(who, market, buy, qty, price);
@@ -505,23 +588,44 @@ impl State {
             }
             touched.insert(other);
         }
-        assert_eq!(left, 0, "open interest balances, so the other side covers it");
     }
 
-    /// The positions opposing a bankrupt long (if `long`) or short in
-    /// `market`, with their sizes, in ADL order: profit ratio (unrealized
-    /// P&L over entry cost) × effective leverage (notional over account
-    /// equity), highest first, then account ID. Both factors are in bps and
-    /// saturate; an account at or below zero equity counts as infinitely
-    /// leveraged. A scan of every position, run only when ADL triggers.
-    fn adl_ranking(&self, market: MarketId, bankrupt: AccountId, long: bool) -> Vec<(AccountId, u64)> {
-        let mk = &self.markets[&market];
-        let per_lot = mk.mark().expect("checked not stale") as u128 * mk.config.tick_size as u128;
-        let mut ranked: Vec<(u128, AccountId, u64)> = self
-            .slots
+    /// The ADL queue for `key`, sorted from the scores the first time it's
+    /// used, or rebuilt if it has run out.
+    fn adl_queue<'q>(&self, q: &'q mut AdlQueues, key: (MarketId, bool)) -> &'q mut VecDeque<AccountId> {
+        if q.queues.get(&key).is_none_or(|v| v.is_empty()) {
+            let scored = q.scored.get_or_insert_with(|| self.adl_scores(None));
+            let mut v = match scored.remove(&key) {
+                Some(v) => v,
+                None => self.adl_scores(Some(key)).remove(&key).unwrap_or_default(),
+            };
+            v.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+            q.queues.insert(key, v.into_iter().map(|(_, a)| a).collect());
+        }
+        q.queues.get_mut(&key).expect("just built")
+    }
+
+    /// Every open position's ADL score, per market and side held (only
+    /// `only`'s, if given): profit ratio (unrealized P&L over entry cost)
+    /// × effective leverage (notional over account equity). A queue takes
+    /// the highest first, then the lowest account ID. Both factors are in
+    /// bps and saturate; an account at or below zero equity counts as
+    /// infinitely leveraged. One walk of every account, run only when ADL
+    /// triggers.
+    fn adl_scores(&self, only: Option<(MarketId, bool)>) -> BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>> {
+        let per_lot: BTreeMap<MarketId, u128> = self
+            .markets
             .iter()
-            .filter(|&(&(a, id), s)| id == market && a != bankrupt && s.size != 0 && (s.size > 0) != long)
-            .map(|(&(a, _), s)| {
+            .map(|(&id, mk)| (id, mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128))
+            .collect();
+        let mut out: BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>> = BTreeMap::new();
+        self.walk_margins(0..=AccountId::MAX, |a, m, _, slots| {
+            for &(market, s) in slots {
+                let key = (market, s.size > 0);
+                if s.size == 0 || only.is_some_and(|k| k != key) {
+                    continue;
+                }
+                let per_lot = per_lot[&market];
                 let unrealized = s.unrealized(per_lot);
                 let cost = s.cost.unsigned_abs();
                 let profit = if unrealized > 0 && cost > 0 {
@@ -530,17 +634,15 @@ impl State {
                     0
                 };
                 let notional = s.size.unsigned_abs() as u128 * per_lot;
-                let equity = self.margin(a).equity;
-                let leverage = if equity <= 0 {
+                let leverage = if m.equity <= 0 {
                     u128::MAX
                 } else {
-                    notional.saturating_mul(BPS) / equity as u128
+                    notional.saturating_mul(BPS) / m.equity as u128
                 };
-                (profit.saturating_mul(leverage), a, s.size.unsigned_abs())
-            })
-            .collect();
-        ranked.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
-        ranked.into_iter().map(|(_, a, size)| (a, size)).collect()
+                out.entry(key).or_default().push((profit.saturating_mul(leverage), a));
+            }
+        });
+        out
     }
 
     /// A flat bankrupt account's collateral other than the settlement asset
@@ -594,6 +696,12 @@ impl State {
             });
         }
     }
+}
+
+/// Accounts below maintenance, worst shortfall ratio first, then account ID.
+fn ranked(mut below: Vec<(Margin, AccountId)>) -> Vec<AccountId> {
+    below.sort_by(|(ma, a), (mb, b)| urgency(ma, mb).then(a.cmp(b)));
+    below.into_iter().map(|(_, a)| a).collect()
 }
 
 /// Orders two accounts below maintenance: `Less` if `a` is the more urgent,

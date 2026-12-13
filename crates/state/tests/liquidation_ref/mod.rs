@@ -7,7 +7,7 @@
 //! It shares two things with `state`: the book crate, whose matching it
 //! drives on copies of the books, and the rules' definitions themselves.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use book::{Book, CancelReason as BookCancel, Event, NewOrder, OrderRef};
 use state::{CancelReason, Deferral, Effect, INSURANCE_ACCOUNT, OrderKey, PROTOCOL_ACCOUNT, State};
@@ -57,6 +57,10 @@ pub struct Ledger<'a> {
     fx: Vec<Effect>,
     left: u32,
     seq: u32,
+    /// ADL queues per (market, holders long), sorted when first needed
+    /// from scores taken, for every market, at the pass's first ADL.
+    queues: BTreeMap<(u16, bool), VecDeque<u32>>,
+    scored: Option<BTreeMap<(u16, bool), Vec<(u128, u32)>>>,
 }
 
 impl<'a> Ledger<'a> {
@@ -78,6 +82,8 @@ impl<'a> Ledger<'a> {
             fx: Vec::new(),
             left: p.cap,
             seq: 0,
+            queues: BTreeMap::new(),
+            scored: None,
         };
         for &m in p.perps.keys().chain(p.spots.keys()) {
             l.books.insert(m, s.book(m).expect("market").clone());
@@ -613,34 +619,33 @@ impl<'a> Ledger<'a> {
             p.min(mark)
         };
         // Opposing holders by profit ratio × leverage (bps, saturating),
-        // highest first, then ID.
-        let mut ranked: Vec<(u128, u32, i128)> = self
-            .pos
-            .iter()
-            .filter(|&(&(o, om), &(s, _))| om == m && o != a && s != 0 && (s > 0) != long)
-            .map(|(&(o, _), &(s, c))| {
-                let unrealized = s * mark - c;
-                let profit = if unrealized > 0 && c != 0 {
-                    (unrealized as u128).saturating_mul(10_000) / c.unsigned_abs()
-                } else {
-                    0
-                };
-                let e = self.margin(o).equity;
-                let leverage = if e <= 0 {
-                    u128::MAX
-                } else {
-                    ((s.abs() * mark) as u128).saturating_mul(10_000) / e as u128
-                };
-                (profit.saturating_mul(leverage), o, s.abs())
-            })
-            .collect();
-        ranked.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+        // highest first, then ID: every market scored at the pass's first
+        // ADL, each queue sorted when first used, holders taken at their
+        // current sizes; rescored if it runs out.
         let mut left = q;
-        for (_, o, s) in ranked {
-            if left == 0 {
-                break;
+        while left > 0 {
+            let Some(&o) = self.queues.get(&(m, !long)).and_then(|q| q.front()) else {
+                if self.scored.is_none() {
+                    self.scored = Some(self.scores(None));
+                }
+                let mut v = match self.scored.as_mut().unwrap().remove(&(m, !long)) {
+                    Some(v) => v,
+                    None => self.scores(Some((m, !long))).remove(&(m, !long)).unwrap_or_default(),
+                };
+                assert!(!v.is_empty(), "the opposing side covers the position");
+                v.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+                self.queues.insert((m, !long), v.into_iter().map(|(_, o)| o).collect());
+                continue;
+            };
+            let s = self.size(o, m);
+            if s == 0 || (s > 0) == long {
+                self.queues.get_mut(&(m, !long)).unwrap().pop_front();
+                continue;
             }
-            let qty = left.min(s);
+            let qty = left.min(s.abs());
+            if qty == s.abs() {
+                self.queues.get_mut(&(m, !long)).unwrap().pop_front();
+            }
             left -= qty;
             let r = self.fill(a, m, !long, qty as u64, price);
             self.cash_delta(a, r);
@@ -657,7 +662,33 @@ impl<'a> Ledger<'a> {
             self.position_effect(m, o, r);
             touched.insert(o);
         }
-        assert_eq!(left, 0, "the opposing side covers the position");
+    }
+
+    /// ADL scores of every open position per (market, holders long), or
+    /// only `only`'s.
+    fn scores(&self, only: Option<(u16, bool)>) -> BTreeMap<(u16, bool), Vec<(u128, u32)>> {
+        let mut out: BTreeMap<(u16, bool), Vec<(u128, u32)>> = BTreeMap::new();
+        for (&(o, m), &(s, c)) in &self.pos {
+            let key = (m, s > 0);
+            if s == 0 || only.is_some_and(|k| k != key) {
+                continue;
+            }
+            let mark = self.marks[&m].unwrap_or(0) as i128 * self.p.perps[&m].0.tick_size as i128;
+            let unrealized = s * mark - c;
+            let profit = if unrealized > 0 && c != 0 {
+                (unrealized as u128).saturating_mul(10_000) / c.unsigned_abs()
+            } else {
+                0
+            };
+            let e = self.margin(o).equity;
+            let leverage = if e <= 0 {
+                u128::MAX
+            } else {
+                ((s.abs() * mark) as u128).saturating_mul(10_000) / e as u128
+            };
+            out.entry(key).or_default().push((profit.saturating_mul(leverage), o));
+        }
+        out
     }
 
     fn seize(&mut self, a: u32) {
