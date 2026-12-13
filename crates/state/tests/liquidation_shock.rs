@@ -41,7 +41,7 @@ const HAIRCUT: u16 = 2_000;
 const SEC: u64 = 1_000_000_000;
 /// Every block's outcomes root and state root, folded over all scenarios.
 /// Update only when the rules change on purpose.
-const GOLDEN: &str = "d911546c7acf695c81ae0c0d805adc9fa70b97039af770325d7081e73fbe45f0";
+const GOLDEN: &str = "236e13225e3adf6cf49875c67bf001089d7b2816db6fdcc9455c778dfc3947f0";
 
 fn spot_config() -> MarketConfig {
     MarketConfig {
@@ -266,7 +266,8 @@ impl Sim {
                         self.count("closing orders", 1);
                         self.count("lots closed into the book", filled_lots);
                     }
-                    Effect::Adl { qty_lots, .. } => {
+                    Effect::Adl { bankrupt, qty_lots, .. } => {
+                        self.liquidated.insert(bankrupt);
                         self.count("deleveragings", 1);
                         self.count("lots deleveraged", qty_lots);
                     }

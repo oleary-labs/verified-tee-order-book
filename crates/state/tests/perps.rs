@@ -838,25 +838,9 @@ fn liquidation_runs_to_a_fixed_point() {
 fn liquidation_waits_for_liquidity_and_a_fresh_mark() {
     let mut t = T::new();
     long_90(&mut t);
-    // No bids: the closing order finds nothing.
+    // No bids: nothing could fill a closing order, so none is placed.
     assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
     assert_eq!(t.liquidation(), vec![
-        Effect::Cancelled {
-            market: PERP,
-            order: LIQ0,
-            qty_lots: 85,
-            reason: CancelReason::Unfilled,
-        },
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 85,
-            limit_ticks: 889,
-            filled_lots: 0,
-            fee: 0,
-        },
         Effect::LiquidationDeferred {
             account: 0,
             reason: Deferral::NoLiquidity,
@@ -903,11 +887,17 @@ fn liquidations_go_worst_first_up_to_the_cap() {
     assert_eq!(t.block(vec![ask, b0, b3]), [OK, OK, OK]);
     // At 900, account 0 has 1,000 against 4,050 (a 75% shortfall) and
     // account 3 has 500 against 4,275 (88%): account 3 goes first, takes
-    // the block's one order, and account 0 waits.
-    assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
+    // the block's one order (into account 2's one-lot bid), and account 0
+    // waits.
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 999, 1);
+    assert_eq!(t.block(vec![bid, oracle(PERP, 900)]), [OK, OK]);
     let fx = t.liquidation();
-    assert!(matches!(fx[1], Effect::Liquidation { account: 3, filled_lots: 0, .. }), "{fx:?}");
-    assert_eq!(&fx[2..], [
+    let n = fx.len();
+    assert!(
+        matches!(fx[n - 3], Effect::Liquidation { account: 3, filled_lots: 1, .. }),
+        "{fx:?}"
+    );
+    assert_eq!(&fx[n - 2..], [
         Effect::LiquidationDeferred {
             account: 3,
             reason: Deferral::NoLiquidity,
@@ -967,31 +957,12 @@ fn adl_closes_what_the_book_and_fund_cannot() {
     assert_eq!(t.block(vec![seed]), [OK]);
     long_90(&mut t);
     assert_eq!(t.block(vec![oracle(PERP, 880)]), [OK]);
-    // Equity −800, fund 500: the closing order may go no lower than
-    // (90 × 880 + 300) / 90 = 883.3, so 884, and finds no bids. Account 1's
-    // short is then bought back at 884, not the mark: it bears 360 of the
-    // 800 deficit (plus 60 of rounding), and the fund pays 440.
-    let liq = OrderKey {
-        account: 0,
-        id: OrderId::Liquidation { seq: 0 },
-    };
+    // Equity −800, fund 500: a closing order could go no lower than
+    // (90 × 880 + 300) / 90 = 883.3, so 884, but there are no bids, so none
+    // is placed. Account 1's short is bought back at 884, not the mark: it
+    // bears 360 of the 800 deficit (plus 60 of rounding), and the fund pays
+    // 440.
     assert_eq!(t.liquidation(), vec![
-        Effect::Cancelled {
-            market: PERP,
-            order: liq,
-            qty_lots: 90,
-            reason: CancelReason::Unfilled,
-        },
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 90,
-            limit_ticks: 884,
-            filled_lots: 0,
-            fee: 0,
-        },
         Effect::Adl {
             market: PERP,
             bankrupt: 0,
@@ -1035,8 +1006,7 @@ fn a_bankrupt_accounts_collateral_passes_to_the_fund_with_its_debt() {
     assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
     // At 1,150, account 2 has 9,000 − 13,500 = −4,500, and the fund nothing.
     assert_eq!(t.block(vec![oracle(PERP, 1_150)]), [OK]);
-    let fx = t.liquidation();
-    assert_eq!(&fx[2..], [
+    assert_eq!(t.liquidation(), [
         Effect::Adl {
             market: PERP,
             bankrupt: 2,
@@ -1064,7 +1034,6 @@ fn a_bankrupt_accounts_collateral_passes_to_the_fund_with_its_debt() {
             value: 9_000,
         },
     ]);
-    assert!(matches!(fx[1], Effect::Liquidation { account: 2, limit_ticks: 1_100, filled_lots: 0, .. }));
     // Account 2 is clear; the fund holds the BTC and owes the 9,000.
     assert_eq!((t.s.cash(2), t.s.balance(2, BTC).free), (0, 0));
     assert_eq!(t.s.balance(INSURANCE_ACCOUNT, BTC).free, 100);

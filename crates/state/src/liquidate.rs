@@ -16,6 +16,8 @@
 //!   maintenance requirement, and close the least that brings the account
 //!   back above maintenance at the mark, with an IOC order no worse than
 //!   the bankruptcy price (where the account's equity would reach zero).
+//!   It's placed only if the book holds something within that limit, so a
+//!   market with nothing to fill costs no order and none of the cap.
 //!   A fee on what fills goes to the insurance fund, capped so it never
 //!   takes the account back below maintenance.
 //! - **Bankruptcy:** an account at or below zero equity may fill past its
@@ -281,6 +283,12 @@ impl State {
                 dry.insert(close.market);
                 continue;
             }
+            if !self.fillable(&close) {
+                // Nothing rests within the limit: an order would fill
+                // nothing, so none is placed, and the cap isn't spent.
+                dry.insert(close.market);
+                continue;
+            }
             if budget.left == 0 {
                 defer(fx, Deferral::Cap);
                 return Done::Capped;
@@ -389,6 +397,17 @@ impl State {
             qty,
             limit,
         })
+    }
+
+    /// Whether the book holds an order a closing order could fill against:
+    /// a best price on the other side at or within its limit. (An expired
+    /// order there still counts; the closing order clears it.)
+    fn fillable(&self, close: &Close) -> bool {
+        let book = &self.markets[&close.market].book;
+        match close.side {
+            Side::Ask => book.best_bid().is_some_and(|b| b >= close.limit),
+            Side::Bid => book.best_ask().is_some_and(|a| a <= close.limit),
+        }
     }
 
     /// Places one closing order and charges the liquidation fee on what

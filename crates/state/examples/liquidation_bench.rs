@@ -16,6 +16,8 @@
 //!    to clear them.
 //! 4. `adl`: the worst block in which ADL triggers, at 1M accounts (3M
 //!    positions).
+//! 5. `stuck`: as 3, but with bids only in the shocked market, so accounts
+//!    left below maintenance by their other positions can't close them.
 //!
 //! The example builds with the state crate's dev-dependencies, so it can
 //! apply blocks without the liquidation pass (`skip_liquidation`).
@@ -358,7 +360,7 @@ enum Victim {
 /// markets that don't move. With `bids`, the makers rest enough bids to
 /// close every victim: at the shocked price and just below, and just below
 /// the mark in the other markets. The fund holds 2^40.
-fn population(accounts: u32, victims: u32, kind: Victim, bids: bool, extra: u16) -> Bench {
+fn population(accounts: u32, victims: u32, kind: Victim, bids: bool, extra: u16, extra_bids: bool) -> Bench {
     let mut t = Bench::genesis(accounts, 1 + extra);
     let mut r = Rng::new(7);
     let pairs = (accounts - MAKERS) / 2;
@@ -399,7 +401,7 @@ fn population(accounts: u32, victims: u32, kind: Victim, bids: bool, extra: u16)
         for mm in 0..MAKERS {
             for k in 0..levels {
                 g.push(t.place(mm, PERP, Side::Bid, OrderKind::Limit, SHOCKED - k, per));
-                for m in 1..=extra {
+                for m in (1..=extra).filter(|_| extra_bids) {
                     g.push(t.place(mm, m, Side::Bid, OrderKind::Limit, MID - 1 - k, extra_per));
                 }
             }
@@ -441,7 +443,7 @@ fn paths() {
         ("bankrupt, close + collateral", 4_000, Victim::BankruptBtc, true),
         ("bankrupt, ADL", 100, Victim::Bankrupt, false),
     ] {
-        let mut t = population(accounts, victims, kind, bids, 0);
+        let mut t = population(accounts, victims, kind, bids, 0, true);
         let (base, blocks) = shock_run(&mut t);
         let (secs, c) = blocks[0];
         assert_eq!(blocks.len(), 2, "{name}: cleared in one block");
@@ -470,7 +472,7 @@ fn shock() {
     );
     for pct in [1u32, 5, 20] {
         let victims = accounts / 100 * pct;
-        let mut t = population(accounts, victims, Victim::Solvent, true, 2);
+        let mut t = population(accounts, victims, Victim::Solvent, true, 2, true);
         let (base, blocks) = shock_run(&mut t);
         let work = &blocks[..blocks.len() - 1];
         let worst = work.iter().map(|b| b.0).fold(0.0, f64::max);
@@ -492,6 +494,38 @@ fn shock() {
     }
 }
 
+/// Step 5's stuck accounts: bids only in the shocked market, so victims
+/// left below maintenance by their positions in the other two can't close
+/// them. They must wait without placing orders or spending the cap.
+fn stuck() {
+    let accounts = 1_000_000u32;
+    println!("\n5. Stuck accounts: {accounts} accounts with 3 positions each, bids only in the shocked market, cap 4,096");
+    println!(
+        "   {:<14} {:>8} {:>10} {:>12} {:>14} {:>16}",
+        "liquidatable", "victims", "base ms", "worst ms", "blocks", "waiting after"
+    );
+    for pct in [1u32, 5] {
+        let victims = accounts / 100 * pct;
+        let mut t = population(accounts, victims, Victim::Solvent, true, 2, false);
+        let (base, blocks) = shock_run(&mut t);
+        assert!(blocks.len() < 1_000, "cleared");
+        let work = &blocks[..blocks.len() - 1];
+        let worst = work.iter().map(|b| b.0).fold(0.0, f64::max);
+        // Waiting is all that's left: no orders, the cap unspent.
+        let (_, after) = blocks[blocks.len() - 1];
+        assert!(after.closes == 0);
+        println!(
+            "   {:<14} {:>8} {:>10.1} {:>12.1} {:>14} {:>16}",
+            format!("{pct}%"),
+            victims,
+            base * 1e3,
+            worst * 1e3,
+            work.len(),
+            after.deferred
+        );
+    }
+}
+
 fn adl() {
     let accounts = 1_000_000u32;
     println!("\n4. Worst ADL block: {accounts} accounts with 3 positions each, bankrupt longs and no bids, so every one is deleveraged");
@@ -500,7 +534,7 @@ fn adl() {
         "victims", "base ms", "block ms", "ms per victim"
     );
     for victims in [1u32, 8, 64] {
-        let mut t = population(accounts, victims, Victim::Bankrupt, false, 2);
+        let mut t = population(accounts, victims, Victim::Bankrupt, false, 2, true);
         let (base, blocks) = shock_run(&mut t);
         let (secs, c) = blocks[0];
         println!(
@@ -529,5 +563,8 @@ fn main() {
     }
     if run("adl") {
         adl();
+    }
+    if run("stuck") {
+        stuck();
     }
 }

@@ -1,7 +1,7 @@
 //! Liquidation outcomes reach their owners: a scripted perps chain through
 //! a real replica, its account events indexed by the node, and real
 //! sessions. The liquidated account sees its cancelled order, its closing
-//! orders, one wait while the book is empty, being deleveraged and the
+//! order, one wait while the book is empty, being deleveraged and the
 //! insurance payout; the ADL counterparty sees being deleveraged; and both
 //! see their positions afterwards.
 //!
@@ -10,9 +10,9 @@
 //! insurance fund holds 1,000.
 //! - **Mark 950:** equity 1,000 against 2,375 of maintenance. The bid is
 //!   cancelled; a close of 97 lots, no worse than 940 (the bankruptcy
-//!   price), fills 30 into account 2's bid; rechecked, a close of 68 finds
-//!   nothing. Still solvent with the book empty, account 0 waits for
-//!   liquidity, block after block.
+//!   price), fills 30 into account 2's bid. Still solvent with the book
+//!   empty, account 0 waits for liquidity, block after block, placing no
+//!   orders.
 //! - **Mark 900:** equity −2,800, so bankrupt. The book is still empty, so
 //!   its 70 lots are deleveraged against account 1's short at 926, where its
 //!   equity plus the fund reaches zero, and the fund pays the 980 deficit.
@@ -255,37 +255,13 @@ fn liquidation_and_adl_reach_their_owners() {
             fee: 0,
         }
     );
-    // Rechecked, it's still below maintenance: the least that restores it
-    // now is 68 lots, and nothing is left to fill them.
-    assert_eq!(
-        rows[2],
-        Event::Liquidation {
-            market: PERP,
-            seq: 1,
-            side: 1,
-            qty_lots: 68,
-            limit_ticks: 940,
-            filled_lots: 0,
-            fee: 0,
-        }
-    );
-    assert_eq!(
-        rows[3],
+    // Rechecked, it's still below maintenance, and nothing is left on the
+    // book to close into: no order is placed, and it waits. It goes on
+    // waiting while blocks pass, recorded once.
+    assert_eq!(&rows[2..], [
         Event::Waiting {
             reason: Deferral::NoLiquidity
-        }
-    );
-    // While it waits, it retries a closing order every block, but the wait
-    // itself is recorded once.
-    let waits = rows.iter().filter(|e| matches!(e, Event::Waiting { .. })).count();
-    let retries = rows
-        .iter()
-        .filter(|e| matches!(e, Event::Liquidation { filled_lots: 0, .. }))
-        .count();
-    assert_eq!(waits, 1, "{rows:#?}");
-    assert!(retries >= 3, "{rows:#?}");
-    let tail = &rows[rows.len() - 2..];
-    assert_eq!(tail, [
+        },
         Event::Adl {
             market: PERP,
             bankrupt: true,

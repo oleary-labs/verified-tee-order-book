@@ -970,10 +970,13 @@ fn margin_matches_the_reference_model() {
     ] {
         assert!(stats.get(k).copied().unwrap_or(0) > 100, "too few: {k}");
     }
+    // A closing order is placed only if something rests within its limit,
+    // so it fills nothing only when what rests there has expired.
+    let (orders, unfilled) = (stats["liquidation order"], stats.get("liquidation order unfilled").copied().unwrap_or(0));
+    assert!(unfilled * 100 <= orders, "{unfilled} of {orders} closing orders unfilled");
     // Every liquidation path too.
     for k in [
         "liquidation order",
-        "liquidation order unfilled",
         "liquidation fee charged",
         "order cancelled by liquidation",
         "liquidation deferred: stale",

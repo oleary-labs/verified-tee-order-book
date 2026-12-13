@@ -301,6 +301,17 @@ impl<'a> Ledger<'a> {
                 dry.insert(market);
                 continue;
             }
+            // Placed only if something rests within the limit; otherwise
+            // the market is dry, with no order and no cap spent.
+            let book = &self.books[&market];
+            let fillable = match side {
+                Side::Ask => book.best_bid().is_some_and(|p| p >= limit),
+                Side::Bid => book.best_ask().is_some_and(|p| p <= limit),
+            };
+            if !fillable {
+                dry.insert(market);
+                continue;
+            }
             if self.left == 0 {
                 self.defer(a, Deferral::Cap);
                 return false;
