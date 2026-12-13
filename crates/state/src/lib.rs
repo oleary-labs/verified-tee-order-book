@@ -13,10 +13,12 @@
 //! [`PROTOCOL_ACCOUNT`], so every movement is a transfer and balances are
 //! conserved exactly.
 //!
-//! Perp markets take no locks: positions and cross margin live in [`perp`].
+//! Perp markets take no locks: positions and cross margin live in [`perp`],
+//! and the end-of-block liquidation pass in [`liquidate`].
 
 mod commit;
 pub mod input;
+mod liquidate;
 mod oracle;
 pub mod outcome;
 mod perp;
@@ -42,8 +44,9 @@ use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 pub use commit::{Committer, StateChanges, StateRoots};
 pub use input::{Input, InputBlock};
 pub use outcome::{
-    BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Effect, OrderKey, OutcomeRecord, Status, outcomes_root,
+    BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Deferral, Effect, OrderKey, OutcomeRecord, Status, outcomes_root,
 };
+pub use liquidate::{DEFAULT_LIQUIDATION_CAP, INSURANCE_ACCOUNT};
 pub use perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Margin};
 pub use window::Window;
 
@@ -193,6 +196,8 @@ pub struct State {
     /// settlement asset against other collateral. Derived: it equals each
     /// token's balances, plus cash less entry cost for the settlement asset.
     net_deposits: BTreeMap<AssetId, u128>,
+    /// Most liquidation orders a block may place.
+    liquidation_cap: u32,
 }
 
 impl Default for State {
@@ -239,6 +244,7 @@ impl State {
             cash: BTreeMap::new(),
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
+            liquidation_cap: DEFAULT_LIQUIDATION_CAP,
         }
     }
 
@@ -330,6 +336,16 @@ impl State {
         self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
     }
 
+    /// The insurance fund's balance, in the settlement asset.
+    pub fn insurance_fund(&self) -> u128 {
+        self.settlement
+            .map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
+    }
+
+    pub fn liquidation_cap(&self) -> u32 {
+        self.liquidation_cap
+    }
+
     pub fn settlement_asset(&self) -> Option<AssetId> {
         self.settlement
     }
@@ -388,6 +404,16 @@ impl State {
             });
         }
         self.aggregate_oracles(block.time_ns);
+        // Liquidation runs against the marks just set.
+        let mut liquidations = Vec::new();
+        self.liquidate(h, &mut liquidations);
+        if !liquidations.is_empty() {
+            outcomes.push(OutcomeRecord {
+                index: BLOCK_LEVEL,
+                status: Status::Accepted,
+                effects: liquidations,
+            });
+        }
         Ok(BlockOutput {
             height: h,
             outcomes,
@@ -469,7 +495,7 @@ impl State {
             }
             Input::RegisterAccount(RegisterAccount { pubkey, .. }) => {
                 let id = self.accounts.len() as AccountId;
-                if id == PROTOCOL_ACCOUNT {
+                if id >= INSURANCE_ACCOUNT {
                     return Err(Code::Invalid);
                 }
                 self.accounts.push(Account {
@@ -763,6 +789,7 @@ impl State {
                         book::CancelReason::Unfilled => CancelReason::Unfilled,
                         book::CancelReason::SelfTrade => CancelReason::SelfTrade,
                         book::CancelReason::Expired => CancelReason::Expired,
+                        book::CancelReason::Liquidation => CancelReason::Liquidation,
                     };
                     fx.push(Effect::Cancelled {
                         market,
@@ -1278,6 +1305,13 @@ impl State {
                 self.dirty.insert(Leaf::Oracle(c.market));
                 fx.push(Effect::OracleConfigured { market: c.market });
             }
+            AdminAction::LiquidationCap(cap) => {
+                if *cap == 0 {
+                    return Err(Code::Invalid);
+                }
+                self.liquidation_cap = *cap;
+                fx.push(Effect::LiquidationCapSet { cap: *cap });
+            }
         }
         Ok(())
     }
@@ -1428,10 +1462,17 @@ impl State {
             Leaf::Global => {
                 let notary_hash = self.notary_set.as_ref().map(|n| n.set_hash());
                 // The schedule's hash joins the leaf only once there is one,
-                // so chains without a custody set encode as before.
-                let v = match &self.key_schedule {
-                    None => enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash)),
-                    Some(k) => enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash, k.hash())),
+                // and the liquidation cap only once it differs from the
+                // default, so earlier chains encode as before.
+                let schedule = self.key_schedule.as_ref().map(|k| k.hash());
+                let v = match (schedule, self.liquidation_cap) {
+                    (None, DEFAULT_LIQUIDATION_CAP) => {
+                        enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash))
+                    }
+                    (Some(k), DEFAULT_LIQUIDATION_CAP) => {
+                        enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash, k))
+                    }
+                    (k, cap) => enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash, k, cap)),
                 };
                 (Namespace::Global, Vec::new(), Some(v))
             }

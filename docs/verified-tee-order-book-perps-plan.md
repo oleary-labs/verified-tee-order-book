@@ -151,6 +151,17 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P3: Liquidation, insurance fund and ADL
 
+**Status: steps 1–2 done (Dec 12, 2026).** The scan and liquidation into the book are built. Step 3 (bankruptcy: insurance coverage, collateral passing to the fund, ADL), step 4 (gates) and step 5 (measurements) remain. [Progress](../bench/results/perps-p3/results.md).
+
+**Decisions (Dec 12, 2026).**
+
+1. **Mark timing:** the scan runs at the end of the block, after the oracle step, against the marks that step just set. Liquidation fills don't move the mark until the next block, so every check and recheck in a block uses the same marks.
+2. **Stale marks:** an account isn't liquidated in a block where any market it holds a position in is stale, or any market pricing its collateral is. It waits, and the deferral is recorded. The same applies to a position in a market that isn't active. The cost: an account can wait out a stale period.
+3. **Execution:** cancel all the account's orders, spot included (spot locks hold collateral). Then close one market at a time, largest maintenance requirement first, with IOC orders (`OrderId::Liquidation`) limited to the bankruptcy price. Close the least that restores maintenance at the mark, computed directly from the tier table, then recheck. A per-market `liquidation_fee_bps` on the notional filled goes to the insurance fund.
+4. **What the book can't fill:** a solvent account waits for the next block (`NoLiquidity`). A bankrupt one (equity ≤ 0) goes to the insurance fund, then ADL at the bankruptcy price, ranked on demand (step 3).
+5. **Insurance fund and cross-collateral debt:** the fund is a reserved account, `INSURANCE_ACCOUNT`, holding the settlement asset. When a bankrupt account is flat but still in debt, its non-settlement collateral passes to the fund at the haircut index price and the fund pays down the debt (step 3). Converting debt on healthy accounts stays open.
+6. **Per-block cap:** a fixed count of liquidation orders per block, 4,096 unless the admin sets another (`AdminAction::LiquidationCap`). Accounts past it wait in ranking order, and each deferral is recorded.
+
 **Goal.** Find every account below maintenance margin after any mark move and liquidate it within the same block. Start with a full scan; replace it with an index only if the scan misses its budget.
 
 **Build**
@@ -172,20 +183,24 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - **Funding** (P4) folds in by keying edges on mark minus the cumulative funding index, since the equity part of `c_k` depends only on that difference. A funding tick is then a move of the key like any other. Maintenance margin still depends on the mark alone; a small slack covers that.
   - **Collateral assets** are pseudo-markets with their own index, keyed on the haircut price, with lower edges only.
   - **Gate:** across every P6 profile, the index finds exactly the same accounts as the scan, block by block.
-- **Liquidation.**
-  - **Trigger:** `equity < maintenance requirement`.
-  - **Orders cancelled first:** the account's open orders are cancelled, which frees order margin.
-  - **Closing orders:** positions are then closed by IOC orders into the book, priced no worse than the bankruptcy price (the price at which equity reaches zero).
-  - **Partial liquidation:** close down tiers until the account is back above maintenance, rather than closing everything at once.
-  - **Fee:** a liquidation fee goes to the insurance fund.
-  - **Ordering:** accounts are processed in a deterministic order within a block, by shortfall ratio then account ID.
+- **Liquidation** (built: `state/src/liquidate.rs`).
+  - **Trigger:** `equity < maintenance requirement`, or negative equity.
+  - **Who's scanned:** every account with a nonzero position or a debt. Without either, equity is collateral and nothing is required.
+  - **Orders cancelled first:** all the account's resting orders, perp and spot, are cancelled (`CancelReason::Liquidation`). That frees spot locks of collateral; perp orders carry no maintenance.
+  - **Which market:** the position with the largest maintenance requirement, then the lowest market ID, among markets the book hasn't run dry in this block.
+  - **How much:** the least that brings the account back above maintenance at the mark. Closing at the mark leaves equity unchanged, so with `B` = equity less the other markets' maintenance, keep the largest notional `n` with `maintenance(n) + f·(notional − n) ≤ B`, where `f` is the liquidation fee plus the taker fee. Both sides are piecewise linear, so it's a walk over the brackets (`perp::liquidation_remainder`). The fee is below the first maintenance rate (validated), so closing more always helps.
+  - **Price limit:** IOC no worse than the bankruptcy price for that quantity, net of the taker fee: for a long, `q·p·(1 − t) = q·mark − equity`; for a short, `q·p·(1 + t) = q·mark + equity`. Fills at or better than it can't take equity below zero. Where no price works (a short whose limit rounds to zero), no order is placed.
+  - **Recheck:** after each order the account is re-evaluated. Slippage can leave it short, and then another order closes more. A market where an order filled nothing is skipped for the rest of the block. With no market left, the account waits (`NoLiquidity`), or, if it's flat with negative equity, `Bankrupt` (step 3 handles it).
+  - **Fee:** `liquidation_fee_bps` of the notional filled, to the insurance fund. *Refined in implementation:* it's capped at the account's equity above maintenance after the close, not at all remaining equity. With the cruder cap, a close that filled slightly below the mark let the fee take equity to zero; the bankruptcy price then equalled the mark and the rest couldn't close. Once the account is flat, the cap is its whole equity.
+  - **Ordering:** by shortfall ratio `(maintenance − equity) / maintenance`, worst first, then account ID. Ratios are compared by cross-multiplying in 256 bits. Accounts in debt with nothing required rank first.
+  - **Outcomes:** an end-of-block `BLOCK_LEVEL` outcome record, after the inputs' records: each closing order's fills, positions and unfilled remainder, then an `Effect::Liquidation` (quantity, limit, lots filled, fee), and `Effect::LiquidationDeferred { account, reason }` for each account that waits (`Stale`, `Halted`, `Cap`, `NoLiquidity`, `Bankrupt`).
   - This follows the published liquidation-price and bankruptcy-price conventions (see Binance USD-M liquidation in References).
-- **Insurance fund.** A protocol-owned account. It absorbs losses when a liquidation fills past the bankruptcy price, and collects the surplus when a liquidation fills better.
+- **Insurance fund.** A protocol-owned account, `INSURANCE_ACCOUNT` (`AccountId::MAX − 1`), holding the settlement asset. It collects liquidation fees (built). In step 3 it covers a bankrupt account's deficit, and takes the collateral of a bankrupt account that's flat but still in debt, at the haircut index price, paying down the debt.
 - **ADL.** If the insurance fund can't cover a loss, profitable opposing positions are reduced at the bankruptcy price. They are ranked by profit ratio × effective leverage, highest first, with ties broken by account ID. This follows the published ADL ranking convention (see Binance ADL in References).
   - **Candidates on demand:** the ranking moves with every mark, so it isn't kept in an index. When ADL triggers, the market's opposing holders are scanned and ranked. ADL is rare; the scan counts toward the worst-block budget.
 - **Cascades.** Liquidation fills move the book, which can move the mark (via the book-mid components), which can trigger more liquidations.
-  - **Bound:** the mark is recomputed at most once per block, after the block's inputs, and liquidations run to a fixed point against that mark.
-  - **Limit:** a per-block cap on liquidation work defers the remainder to the next block in deterministic order. Record the cap and any deferrals in the block's outcomes.
+  - **Bound:** the mark is recomputed at most once per block, after the block's inputs, and liquidations run to a fixed point against that mark (built). The makers that closing orders filled against are rechecked, ranked and liquidated in turn, until none is found.
+  - **Limit:** at most `liquidation_cap` closing orders per block (default 4,096, `AdminAction::LiquidationCap`, committed in the global leaf only when it differs from the default). Accounts past it wait, in ranking order, each with a `Cap` deferral (built).
 
 **Gates**
 
@@ -315,16 +330,19 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - Change the self-trade prevention default to cancel-maker.
 - Add `Position` leaves and the new market-leaf fields to the state merkleization table.
 - Add the speed-bump queue to the TD runtime's apply order.
+- Add the end-of-block oracle step and liquidation pass to `apply`'s order: channel collection, inputs, oracle aggregation, liquidation.
 - Add the oracle aggregation and mark price rules.
 - Add the perps outputs to the privacy rules.
 
 ## Open questions
 
 - [ ] Liquidation execution: into the book only, or a backstop liquidity provider after the book? This plan uses the book first, then the insurance fund, then ADL.
-- [ ] Cross-collateral debt: P1 lets an account owe the settlement asset while holding other collateral, so the vault can owe more of that token than it holds. The settlement doc recommends a per-token outflow cap now, and automatic conversion of debt past a threshold in P3 ([settlement: cross-collateral debt](verified-tee-order-book-settlement.md#cross-collateral-debt-and-per-token-solvency)).
+- [ ] Cross-collateral debt: P1 lets an account owe the settlement asset while holding other collateral, so the vault can owe more of that token than it holds. The per-token outflow cap is built. P3 converts debt only for bankrupt accounts, whose collateral passes to the insurance fund (decision 5). Automatic conversion past a threshold for healthy accounts is still open ([settlement: cross-collateral debt](verified-tee-order-book-settlement.md#cross-collateral-debt-and-per-token-solvency)).
 - [x] Mark price for spot-collateral valuation: the index alone (decided in P2).
 - [ ] Publish marks, indexes and stale flags in the per-block market-data feed, as the privacy section intends. Not done in P2: it changes the feed format and its verification.
-- [ ] Per-block liquidation cap: a fixed count, or a time or work budget measured in deterministic units?
+- [x] Per-block liquidation cap: a fixed count of closing orders, admin-set (decided in P3). Step 5 measures whether the default of 4,096 fits the worst-block budget.
+- [ ] Delivering liquidation outcomes to the owning accounts. They're in an end-of-block `BLOCK_LEVEL` record, and the TD node's per-account outcome path skips block-level records today (as it does channel collection's).
+- [ ] An account the book can't close waits and retries one closing order per market every block, each counting against the cap. Whether to back off, or hand the remainder to a backstop sooner, depends on step 5's measurements.
 - [ ] Speed bump default *N* per market, and whether it varies with block interval.
 - [ ] Whether fired stop and take-profit triggers and TWAP children should bypass the speed bump. Their timing is already fixed by the mark or the parent, but they are taker flow.
 - [ ] Whether the feed flags liquidation fills, as many venues do, or shows them as ordinary trades.

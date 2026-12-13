@@ -1,0 +1,456 @@
+//! Liquidation (perps plan, chunk P3).
+//!
+//! Runs once per block, after the oracle step, against the marks that step
+//! just set. Liquidation fills don't move the mark until the next block, so
+//! every check in a block uses the same marks.
+//!
+//! - **Scan:** every account with a position or a debt is checked exactly.
+//!   Those below maintenance margin are liquidated in order of shortfall
+//!   ratio, `(maintenance − equity) / maintenance`, worst first, then
+//!   account ID.
+//! - **Skipped:** an account holding a position in a stale or inactive
+//!   market, or with collateral priced by a stale market, waits for the next
+//!   block. So does everything after the block's cap on liquidation orders.
+//! - **Liquidating an account:** cancel all its orders, spot included. Then,
+//!   until it's back above maintenance: take the market with the largest
+//!   maintenance requirement, and close the least that brings the account
+//!   back above maintenance at the mark, with an IOC order no worse than
+//!   the bankruptcy price (where the account's equity would reach zero).
+//!   A fee on what fills goes to the insurance fund, capped so it never
+//!   takes the account back below maintenance.
+//! - **Fixed point:** the makers those orders filled against are rechecked,
+//!   and liquidated in turn, until no account is found.
+//!
+//! Every account's outcome is recorded: its closing orders, or why it waits.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use book::{Event, NewOrder, OrderRef};
+use types::order::{OrderId, OrderKind, Side, Stp};
+use types::system::{CollateralPrice, MarketStatus};
+use types::{AccountId, Height, MarketId};
+
+use crate::outcome::{Deferral, Effect, OrderKey};
+use crate::perp::{MAX_PERP_PRICE_TICKS, Margin, Rate, liquidation_remainder, requirement};
+use crate::{Leaf, State, side_byte};
+
+/// Holds the insurance fund: liquidation fees in, bankruptcy losses out.
+/// Like [`crate::PROTOCOL_ACCOUNT`], not a real account.
+pub const INSURANCE_ACCOUNT: AccountId = AccountId::MAX - 1;
+/// Liquidation orders a block may place unless an admin sets otherwise.
+pub const DEFAULT_LIQUIDATION_CAP: u32 = 4_096;
+const BPS: u128 = 10_000;
+
+/// The block's remaining liquidation work.
+struct Budget {
+    left: u32,
+    /// The next closing order's sequence number.
+    seq: u32,
+}
+
+/// A closing order to place.
+struct Close {
+    market: MarketId,
+    side: Side,
+    qty: u64,
+    limit: u64,
+}
+
+/// What liquidating one account came to.
+enum Done {
+    /// Back above maintenance, or waiting with its reason recorded.
+    Finished,
+    /// The block's cap ran out while liquidating it.
+    Capped,
+}
+
+impl State {
+    /// The end-of-block liquidation pass. Effects go to `fx`.
+    pub(crate) fn liquidate(&mut self, h: Height, fx: &mut Vec<Effect>) {
+        if self.settlement.is_none() {
+            return;
+        }
+        let mut budget = Budget {
+            left: self.liquidation_cap,
+            seq: 0,
+        };
+        let mut seen: BTreeSet<AccountId> = BTreeSet::new();
+        let mut queue = self.rank(self.scan());
+        while !queue.is_empty() {
+            let mut touched = BTreeSet::new();
+            for (i, &account) in queue.iter().enumerate() {
+                seen.insert(account);
+                if let Done::Capped = self.liquidate_account(h, account, &mut budget, &mut touched, fx) {
+                    for &rest in &queue[i + 1..] {
+                        fx.push(Effect::LiquidationDeferred {
+                            account: rest,
+                            reason: Deferral::Cap,
+                        });
+                    }
+                    return;
+                }
+            }
+            // Makers filled by closing orders: their positions moved at
+            // prices away from the mark.
+            let next = touched.into_iter().filter(|a| !seen.contains(a)).collect();
+            queue = self.rank(next);
+        }
+    }
+
+    /// Every account with a position or a debt: the ones that can be below
+    /// maintenance. (Without either, equity is collateral and nothing is
+    /// required.)
+    fn scan(&self) -> Vec<AccountId> {
+        let mut out = Vec::new();
+        let mut last = None;
+        for (&(account, _), s) in &self.slots {
+            if last == Some(account) || (s.size == 0 && !self.cash.contains_key(&account)) {
+                continue;
+            }
+            last = Some(account);
+            out.push(account);
+        }
+        for &account in self.cash.keys() {
+            let has_slot = self
+                .slots
+                .range((account, 0)..=(account, MarketId::MAX))
+                .next()
+                .is_some();
+            if !has_slot {
+                out.push(account);
+            }
+        }
+        out
+    }
+
+    /// The accounts below maintenance, worst shortfall ratio first, then
+    /// account ID.
+    fn rank(&self, accounts: Vec<AccountId>) -> Vec<AccountId> {
+        let mut below: Vec<(Margin, AccountId)> = accounts
+            .into_iter()
+            .filter(|&a| a != INSURANCE_ACCOUNT && a != crate::PROTOCOL_ACCOUNT)
+            .map(|a| (self.margin(a), a))
+            .filter(|(m, _)| !m.meets_maintenance())
+            .collect();
+        below.sort_by(|(ma, a), (mb, b)| urgency(ma, mb).then(a.cmp(b)));
+        below.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// Why an account can't be liquidated this block, if it can't.
+    fn blocked(&self, account: AccountId) -> Option<Deferral> {
+        let stale = |id: MarketId| self.markets[&id].oracle.as_ref().is_some_and(|o| o.stale);
+        for (&(_, id), s) in self.slots.range((account, 0)..=(account, MarketId::MAX)) {
+            if s.size == 0 {
+                continue;
+            }
+            let m = &self.markets[&id];
+            if m.oracle.as_ref().is_none_or(|o| o.stale || o.mark.is_none()) {
+                return Some(Deferral::Stale);
+            }
+            if m.config.status != MarketStatus::Active {
+                return Some(Deferral::Halted);
+            }
+        }
+        for (&asset, c) in &self.collateral {
+            if let CollateralPrice::Market(id) = c.price
+                && stale(id)
+                && self.balances.get(&(account, asset)).is_some_and(|b| b.free + b.locked > 0)
+            {
+                return Some(Deferral::Stale);
+            }
+        }
+        None
+    }
+
+    fn liquidate_account(
+        &mut self,
+        h: Height,
+        account: AccountId,
+        budget: &mut Budget,
+        touched: &mut BTreeSet<AccountId>,
+        fx: &mut Vec<Effect>,
+    ) -> Done {
+        let defer = |fx: &mut Vec<Effect>, reason| fx.push(Effect::LiquidationDeferred { account, reason });
+        if let Some(reason) = self.blocked(account) {
+            defer(fx, reason);
+            return Done::Finished;
+        }
+        self.cancel_orders(account, fx);
+        // Markets where the book couldn't fill a closing order this block.
+        let mut dry: BTreeSet<MarketId> = BTreeSet::new();
+        loop {
+            let m = self.margin(account);
+            if m.meets_maintenance() {
+                return Done::Finished;
+            }
+            let Some(close) = self.next_close(account, &m, &dry) else {
+                let flat = self
+                    .slots
+                    .range((account, 0)..=(account, MarketId::MAX))
+                    .all(|(_, s)| s.size == 0);
+                defer(fx, if flat { Deferral::Bankrupt } else { Deferral::NoLiquidity });
+                return Done::Finished;
+            };
+            if close.limit == 0 {
+                // No price can close it without passing the bankruptcy price.
+                dry.insert(close.market);
+                continue;
+            }
+            if budget.left == 0 {
+                defer(fx, Deferral::Cap);
+                return Done::Capped;
+            }
+            budget.left -= 1;
+            let filled = self.place_close(h, account, &close, budget.seq, touched, fx);
+            budget.seq += 1;
+            if filled == 0 {
+                dry.insert(close.market);
+            }
+        }
+    }
+
+    /// Cancels every order the account has resting, in any market.
+    fn cancel_orders(&mut self, account: AccountId, fx: &mut Vec<Effect>) {
+        let lo = OrderKey {
+            account,
+            id: OrderId::Nonce(0),
+        };
+        let hi = OrderKey {
+            account,
+            id: OrderId::Liquidation { seq: u32::MAX },
+        };
+        let orders: Vec<(OrderKey, MarketId)> = self.resting.range(lo..=hi).map(|(&k, &m)| (k, m)).collect();
+        for (k, market) in orders {
+            let mut events = Vec::new();
+            let r = OrderRef { account, id: k.id };
+            let m = self.markets.get_mut(&market).expect("resting order's market");
+            m.book.cancel_for(r, book::CancelReason::Liquidation, &mut events);
+            self.settle(market, &events, None, fx);
+        }
+    }
+
+    /// The next closing order: in the market with the largest maintenance
+    /// requirement (then the lowest market ID) the book hasn't run dry in,
+    /// the least that brings the account back above maintenance at the
+    /// mark, no worse than the bankruptcy price. A `limit` of 0 means no
+    /// price is good enough.
+    fn next_close(&self, account: AccountId, m: &Margin, dry: &BTreeSet<MarketId>) -> Option<Close> {
+        let mut best: Option<(u128, MarketId)> = None;
+        for (&(_, id), s) in self.slots.range((account, 0)..=(account, MarketId::MAX)) {
+            if s.size == 0 || dry.contains(&id) {
+                continue;
+            }
+            let mk = &self.markets[&id];
+            let per_lot = mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128;
+            let risk = &mk.perp.as_ref().expect("perp market").risk;
+            let mm = requirement(risk, s.size.unsigned_abs() as u128 * per_lot, Rate::Maintenance);
+            if best.is_none_or(|(b, _)| mm > b) {
+                best = Some((mm, id));
+            }
+        }
+        let (mm, market) = best?;
+        let mk = &self.markets[&market];
+        let s = self.slots[&(account, market)];
+        let tick = mk.config.tick_size as u128;
+        let mark = mk.mark().expect("checked not stale") as u128;
+        let per_lot = mark * tick;
+        let risk = &mk.perp.as_ref().expect("perp market").risk;
+        let taker = mk.config.taker_fee_bps as u32;
+        let size = s.size.unsigned_abs();
+        let others = m.maintenance - mm;
+        let budget = m.equity.saturating_sub(others as i128);
+        let keep = liquidation_remainder(
+            risk,
+            size as u128 * per_lot,
+            budget,
+            risk.liquidation_fee_bps as u32 + taker,
+        );
+        let qty = (size - (keep / per_lot) as u64).max(1);
+        // Bankruptcy price for `qty` lots, net of the taker fee: closing at
+        // it leaves equity at zero with everything else at the mark.
+        //   long:  qty × p × (1 − t) = qty × mark − equity
+        //   short: qty × p × (1 + t) = qty × mark + equity
+        let q = qty as i128;
+        let cap = MAX_PERP_PRICE_TICKS as u128 + 1;
+        let (side, limit) = if s.size > 0 {
+            let need = q * per_lot as i128 - m.equity;
+            let per_tick = (q as u128) * tick;
+            let ticks = if need <= 0 {
+                1
+            } else {
+                (need as u128).div_ceil(per_tick).min(cap)
+            };
+            // Divide by (1 − t), rounding up: a seller may not accept less.
+            let ticks = match BPS.checked_sub(taker as u128) {
+                Some(d) if d > 0 => (ticks * BPS).div_ceil(d),
+                _ => cap,
+            };
+            (Side::Ask, ticks.clamp(1, MAX_PERP_PRICE_TICKS as u128) as u64)
+        } else {
+            let room = q * per_lot as i128 + m.equity;
+            let per_tick = (q as u128) * tick;
+            let ticks = if room <= 0 { 0 } else { (room as u128 / per_tick).min(cap) };
+            // Divide by (1 + t), rounding down: a buyer may not pay more.
+            let ticks = ticks * BPS / (BPS + taker as u128);
+            (Side::Bid, ticks.min(MAX_PERP_PRICE_TICKS as u128) as u64)
+        };
+        Some(Close {
+            market,
+            side,
+            qty,
+            limit,
+        })
+    }
+
+    /// Places one closing order and charges the liquidation fee on what
+    /// filled. Returns the lots filled.
+    fn place_close(
+        &mut self,
+        h: Height,
+        account: AccountId,
+        close: &Close,
+        seq: u32,
+        touched: &mut BTreeSet<AccountId>,
+        fx: &mut Vec<Effect>,
+    ) -> u64 {
+        let id = OrderId::Liquidation { seq };
+        let order = NewOrder {
+            account,
+            id,
+            side: close.side,
+            kind: OrderKind::Ioc,
+            stp: Stp::CancelTaker,
+            price_ticks: close.limit,
+            qty_lots: close.qty,
+            expiry_height: u32::MAX,
+        };
+        let mut events = Vec::new();
+        let mk = self.markets.get_mut(&close.market).expect("perp market");
+        let tick = mk.config.tick_size as u128;
+        let fee_bps = mk.perp.as_ref().expect("perp market").risk.liquidation_fee_bps as u128;
+        mk.book.place(order, h, &mut events);
+        let (mut filled, mut notional) = (0u64, 0u128);
+        for e in &events {
+            if let Event::Fill {
+                maker,
+                price_ticks,
+                qty_lots,
+                ..
+            } = *e
+            {
+                filled += qty_lots;
+                notional += price_ticks as u128 * qty_lots as u128 * tick;
+                touched.insert(maker.account);
+            }
+        }
+        self.settle(close.market, &events, Some(OrderKey { account, id }), fx);
+        // The fee never takes the account back below maintenance (or, once
+        // flat, below zero equity), so it can't cause another round.
+        let m = self.margin(account);
+        let room = (m.equity.max(0) as u128).saturating_sub(m.maintenance);
+        let fee = (notional * fee_bps).div_ceil(BPS).min(room);
+        if fee > 0 {
+            let settlement = self.settlement.expect("perps need a settlement asset");
+            self.cash_delta(account, -(fee as i128));
+            self.credit(INSURANCE_ACCOUNT, settlement, fee);
+            self.dirty.insert(Leaf::Balance(INSURANCE_ACCOUNT, settlement));
+        }
+        fx.push(Effect::Liquidation {
+            market: close.market,
+            account,
+            seq,
+            side: side_byte(close.side),
+            qty_lots: close.qty,
+            limit_ticks: close.limit,
+            filled_lots: filled,
+            fee,
+        });
+        filled
+    }
+}
+
+/// Orders two accounts below maintenance: `Less` if `a` is the more urgent,
+/// by shortfall ratio `(maintenance − equity) / maintenance`, which is the
+/// same as equity / maintenance ascending. With no maintenance, equity is
+/// negative (it's below), so the ratio is unbounded: those come first, most
+/// negative first. Compared by cross-multiplying in 256 bits.
+fn urgency(a: &Margin, b: &Margin) -> Ordering {
+    match (a.maintenance, b.maintenance) {
+        (0, 0) => a.equity.cmp(&b.equity),
+        (0, _) => Ordering::Less,
+        (_, 0) => Ordering::Greater,
+        (ma, mb) => wide(a.equity, mb).cmp(&wide(b.equity, ma)),
+    }
+}
+
+/// `e × m` as a signed 256-bit value, ordered like the integer.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Wide {
+    Neg(std::cmp::Reverse<(u128, u128)>),
+    NonNeg((u128, u128)),
+}
+
+fn wide(e: i128, m: u128) -> Wide {
+    let p = mul(e.unsigned_abs(), m);
+    if e < 0 && p != (0, 0) {
+        Wide::Neg(std::cmp::Reverse(p))
+    } else {
+        Wide::NonNeg(p)
+    }
+}
+
+/// The full 256-bit product, as `(high, low)`.
+fn mul(a: u128, b: u128) -> (u128, u128) {
+    const LO: u128 = u64::MAX as u128;
+    let (a1, a0) = (a >> 64, a & LO);
+    let (b1, b0) = (b >> 64, b & LO);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 64) + (p01 & LO) + (p10 & LO);
+    let low = (p00 & LO) | (mid << 64);
+    let high = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (high, low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn margin(equity: i128, maintenance: u128) -> Margin {
+        Margin {
+            equity,
+            initial: 0,
+            maintenance,
+        }
+    }
+
+    #[test]
+    fn wide_products_order_like_integers() {
+        assert_eq!(mul(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+        assert_eq!(mul(1 << 64, 1 << 64), (1, 0));
+        let vals = [i128::MIN + 1, -(1 << 100), -7, 0, 3, 1 << 100, i128::MAX];
+        for &x in &vals {
+            for &y in &vals {
+                assert_eq!(wide(x, u128::MAX).cmp(&wide(y, u128::MAX)), x.cmp(&y));
+                assert_eq!(wide(x, 5).cmp(&wide(y, 5)), x.cmp(&y));
+            }
+        }
+    }
+
+    #[test]
+    fn worst_shortfall_ratio_first() {
+        // 50/100 and 10/40: the second has the larger shortfall (75% vs 50%).
+        assert_eq!(urgency(&margin(10, 40), &margin(50, 100)), Ordering::Less);
+        assert_eq!(urgency(&margin(-1, 100), &margin(10, 40)), Ordering::Less);
+        assert_eq!(urgency(&margin(1, 2), &margin(50, 100)), Ordering::Equal);
+        // Debt with nothing required comes first, most negative first.
+        assert_eq!(urgency(&margin(-5, 0), &margin(-1_000, 100)), Ordering::Less);
+        assert_eq!(urgency(&margin(-5, 0), &margin(-3, 0)), Ordering::Less);
+        // Products past 2^128 still compare correctly.
+        let big = 1u128 << 120;
+        assert_eq!(
+            urgency(&margin(1 << 110, big), &margin((1 << 110) + 1, big)),
+            Ordering::Less
+        );
+    }
+}

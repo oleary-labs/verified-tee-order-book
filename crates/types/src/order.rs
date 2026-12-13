@@ -107,6 +107,9 @@ pub enum OrderId {
     Nonce(u64),
     /// An order sent on an order channel.
     Channel { channel: ChannelId, seq: u32 },
+    /// A closing order the state machine placed to liquidate the account:
+    /// its sequence number within the block. Never rests.
+    Liquidation { seq: u32 },
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]

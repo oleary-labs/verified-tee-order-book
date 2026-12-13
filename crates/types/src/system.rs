@@ -99,6 +99,12 @@ pub struct RiskTier {
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PerpRisk {
     pub tiers: Vec<RiskTier>,
+    /// Charged on the notional a liquidation closes, paid to the insurance
+    /// fund and capped at the account's equity above maintenance after the
+    /// close (all its remaining equity once it's flat). Below the first
+    /// bracket's maintenance rate, so closing more never leaves an account
+    /// further below maintenance.
+    pub liquidation_fee_bps: u16,
 }
 
 impl PerpRisk {
@@ -122,6 +128,9 @@ impl PerpRisk {
                 return Err("tiers must rise");
             }
             prev = Some(t);
+        }
+        if self.liquidation_fee_bps >= self.tiers[0].maintenance_bps {
+            return Err("liquidation fee must be below the first maintenance rate");
         }
         Ok(())
     }
@@ -211,6 +220,9 @@ pub enum AdminAction {
     /// Sets or replaces a market's oracle aggregation. Perp markets need one
     /// before they accept orders.
     OracleConfig(OracleConfig),
+    /// Sets the most liquidation orders one block may place; the rest wait
+    /// for the next block, in order.
+    LiquidationCap(u32),
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`

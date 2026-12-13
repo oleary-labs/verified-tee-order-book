@@ -133,6 +133,54 @@ pub(crate) fn requirement(risk: &PerpRisk, notional: u128, rate: Rate) -> u128 {
     charged.div_ceil(BPS)
 }
 
+/// How much of a position's `notional` a liquidation may leave open: the
+/// largest `n ≤ notional` with
+///
+/// `maintenance(n) + fee_bps × (notional − n) ≤ budget`,
+///
+/// where `budget` is the account's equity less its other markets'
+/// maintenance, and `fee_bps` what closing costs (the liquidation fee plus
+/// the taker fee). Closing at the mark doesn't change equity, so this is the
+/// least a close must take for the account to end above maintenance. Both
+/// sides are piecewise linear in `n`, so it's a walk over the brackets, not
+/// a search. A negative budget, or one the fees alone exceed, leaves 0.
+/// Rounding can leave the account a unit short; the caller rechecks.
+pub(crate) fn liquidation_remainder(risk: &PerpRisk, notional: u128, budget: i128, fee_bps: u32) -> u128 {
+    if budget <= 0 {
+        return 0;
+    }
+    // Everything in bps-scaled units: h(n) = Σ rate × segment + fee × (notional − n).
+    let limit = (budget as u128).saturating_mul(BPS);
+    let fee = fee_bps as u128;
+    let mut h = fee.saturating_mul(notional);
+    if h > limit {
+        return 0;
+    }
+    let mut floor = 0u128;
+    for (i, t) in risk.tiers.iter().enumerate() {
+        let last = i + 1 == risk.tiers.len();
+        let ceiling = if last { notional } else { notional.min(t.notional_ceiling) };
+        if ceiling <= floor {
+            break;
+        }
+        let rate = t.maintenance_bps as u128;
+        let span = ceiling - floor;
+        if rate > fee {
+            // h rises through this bracket: stop where it reaches the limit.
+            let room = (limit - h) / (rate - fee);
+            if room < span {
+                return floor + room;
+            }
+            h += span * (rate - fee);
+        } else {
+            // Closing here costs more in fees than it frees: h doesn't rise.
+            h -= span * (fee - rate);
+        }
+        floor = ceiling;
+    }
+    notional
+}
+
 /// The largest notional an order may take a side to.
 pub(crate) fn max_notional(risk: &PerpRisk) -> u128 {
     risk.tiers.last().map_or(0, |t| t.notional_ceiling)
@@ -193,6 +241,7 @@ mod tests {
                     maintenance_bps: 1_000,
                 },
             ],
+            liquidation_fee_bps: 0,
         }
     }
 
@@ -211,6 +260,29 @@ mod tests {
         assert_eq!(max_notional(&r), 10_000);
         // Rounds up.
         assert_eq!(requirement(&r, 1, Rate::Maintenance), 1);
+    }
+
+    #[test]
+    fn liquidation_leaves_the_most_that_stays_above_maintenance() {
+        let r = risk();
+        // 5,000 notional needs 50 + 400 = 450 maintenance.
+        assert_eq!(requirement(&r, 5_000, Rate::Maintenance), 450);
+        // With 450 to spend and no fee, nothing needs closing.
+        assert_eq!(liquidation_remainder(&r, 5_000, 450, 0), 5_000);
+        // With 250: keep n where 50 + 10% × (n − 1,000) ≤ 250, so n = 3,000.
+        assert_eq!(liquidation_remainder(&r, 5_000, 250, 0), 3_000);
+        // A 1% fee on what's closed: 50 + 10%(n − 1,000) + 1%(5,000 − n) ≤ 250
+        // gives n ≤ 2,777.7.
+        assert_eq!(liquidation_remainder(&r, 5_000, 250, 100), 2_777);
+        let n = liquidation_remainder(&r, 5_000, 250, 100);
+        assert!(requirement(&r, n, Rate::Maintenance) + (5_000 - n).div_ceil(100) <= 251);
+        // Inside the first bracket: 5%(n) + 1%(5,000 − n) ≤ 60 → n ≤ 250.
+        assert_eq!(liquidation_remainder(&r, 5_000, 60, 100), 250);
+        // The fees alone exceed the budget, or there's none: close it all.
+        assert_eq!(liquidation_remainder(&r, 5_000, 40, 100), 0);
+        assert_eq!(liquidation_remainder(&r, 5_000, -1, 0), 0);
+        // Past the last bracket its rate continues.
+        assert_eq!(liquidation_remainder(&r, 20_000, 1_450, 0), 15_000);
     }
 
     #[test]

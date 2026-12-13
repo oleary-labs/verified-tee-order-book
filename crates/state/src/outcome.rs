@@ -52,6 +52,24 @@ pub enum CancelReason {
     Unfilled,
     SelfTrade,
     Expired,
+    /// Its owner is being liquidated.
+    Liquidation,
+}
+
+/// Why an account below maintenance margin wasn't brought back above it
+/// this block. It is found again by the next block's scan.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deferral {
+    /// A market it holds a position in, or one pricing its collateral, is stale.
+    Stale,
+    /// A market it holds a position in isn't active.
+    Halted,
+    /// The block's liquidation orders ran out.
+    Cap,
+    /// The book couldn't fill its closing orders within their bankruptcy prices.
+    NoLiquidity,
+    /// It has no positions left, and its equity is negative.
+    Bankrupt,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,10 +165,34 @@ pub enum Effect {
     OracleConfigured {
         market: MarketId,
     },
+    /// A closing order placed to liquidate `account`: it asked for
+    /// `qty_lots` no worse than `limit_ticks` (the bankruptcy price) and
+    /// filled `filled_lots`. Its fills, positions and unfilled remainder
+    /// precede this effect. `fee` went to the insurance fund, capped at the
+    /// account's equity above maintenance after the close.
+    Liquidation {
+        market: MarketId,
+        account: AccountId,
+        seq: u32,
+        /// 0 for a bid (closing a short), 1 for an ask (closing a long).
+        side: u8,
+        qty_lots: u64,
+        limit_ticks: u64,
+        filled_lots: u64,
+        fee: u128,
+    },
+    LiquidationDeferred {
+        account: AccountId,
+        reason: Deferral,
+    },
+    LiquidationCapSet {
+        cap: u32,
+    },
 }
 
-/// The outcome of one input, or (with `index == u32::MAX`) of the block-level
-/// work done before any input, such as channel collection.
+/// The outcome of one input, or (with `index == u32::MAX`) of block-level
+/// work: channel collection before the inputs, and liquidation after them.
+/// Each has its own record, in that order.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeRecord {
     pub index: u32,

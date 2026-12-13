@@ -207,14 +207,14 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
             "id": a.account, "height": a.height, "replica": a.replica, "error": a.error,
             "balances": a.balances.iter().map(|(asset, f, l)| json!([asset, f.to_string(), l.to_string()])).collect::<Vec<_>>(),
             "orders": a.orders.iter().map(|o| json!({
-                "market": o.market, "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } => seq as u64 },
+                "market": o.market, "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                 "side": o.side, "price": o.price_ticks, "qty": o.qty_lots,
             })).collect::<Vec<_>>(),
             "activity": a.activity.iter().take(30).map(|r| {
                 let o = &r.outcome;
                 json!({
                     "height": r.height,
-                    "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } => seq as u64 },
+                    "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                     "kind": format!("{:?}", o.kind),
                     "status": match o.status {
                         state::Status::Accepted => "accepted".to_string(),

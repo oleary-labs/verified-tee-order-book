@@ -188,7 +188,7 @@ Nothing is missing: A's BTC in the vault covers A's debt. But it's the wrong tok
 **Recommendation.**
 
 - **Adopt (1) as a hard invariant now:** no token's net outflow ever exceeds its deposits. This is the per-token form of the vault's solvency check, enforced inside `apply` as well as at the vault, with the vault checking positive claims only. **Built in `apply` (Dec 2026):** a withdrawal that would take a token's deposits-less-withdrawals below zero is rejected with `VAULT`. The amount isn't a new leaf: it equals the token's balances, plus cash less entry cost for the settlement asset, so restore recomputes it.
-- **Add (2) in P3**, so the cap rarely binds. Size its threshold so that conversion normally clears debt before winners' withdrawals reach the cap.
+- **Add (2) in P3**, so the cap rarely binds. Size its threshold so that conversion normally clears debt before winners' withdrawals reach the cap. **P3 decision (Dec 2026):** P3 converts debt only for bankrupt accounts: once one is flat and still in debt, its non-settlement collateral passes to the insurance fund at the haircut index price, and the fund pays down the debt. Conversion past a threshold for healthy accounts stays open.
 - **Use (3) for exit mode only**, since no market is running there to convert debt.
 
 ## Privacy

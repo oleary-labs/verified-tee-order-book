@@ -108,6 +108,9 @@ struct Model {
     /// Resting lots per account and perp market, `(bids, asks)`: rebuilt
     /// from the books once per input.
     open: BTreeMap<u32, BTreeMap<u16, (u128, u128)>>,
+    /// Side and price of every resting perp order, so the top of book the
+    /// oracle step saw can be rebuilt after liquidation has changed it.
+    prices: BTreeMap<(u16, OrderKey), (Side, u64)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,9 +152,54 @@ impl Model {
     }
 
     fn refresh_open(&mut self, s: &State) {
+        self.prices.clear();
         for a in 0..ACCOUNTS {
             self.open.insert(a, Self::open_lots(s, a));
+            for (m, r, _) in s.orders_of(a) {
+                if PERPS.contains(&m) {
+                    let k = OrderKey {
+                        account: r.order.account,
+                        id: r.order.id,
+                    };
+                    self.prices.insert((m, k), (r.side, r.price_ticks));
+                }
+            }
         }
+    }
+
+    /// The best bid and ask before the liquidation pass: the book now, plus
+    /// the maker liquidity closing orders took and the orders liquidation
+    /// cancelled. (Liquidation only removes liquidity.)
+    fn best_before_liquidation(&self, s: &State, market: u16, records: &[&OutcomeRecord]) -> (Option<u64>, Option<u64>) {
+        let book = s.book(market).expect("perp market");
+        let (mut bid, mut ask) = (book.best_bid(), book.best_ask());
+        let mut add = |side: Side, p: u64| match side {
+            Side::Bid => bid = Some(bid.map_or(p, |b| b.max(p))),
+            Side::Ask => ask = Some(ask.map_or(p, |a| a.min(p))),
+        };
+        for rec in records {
+            for e in &rec.effects {
+                match *e {
+                    Effect::Fill {
+                        market: m,
+                        taker_side,
+                        price_ticks,
+                        ..
+                    } if m == market => add(if taker_side == 0 { Side::Ask } else { Side::Bid }, price_ticks),
+                    Effect::Cancelled {
+                        market: m,
+                        order,
+                        reason: CancelReason::Liquidation,
+                        ..
+                    } if m == market => {
+                        let (side, p) = self.prices[&(m, order)];
+                        add(side, p);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (bid, ask)
     }
 
     fn open_of(&self, account: u32) -> BTreeMap<u16, (u128, u128)> {
@@ -422,7 +470,7 @@ impl Run {
         for m in PERPS {
             g.push(r.admin(AdminAction::PerpMarket {
                 config: perp_config(m),
-                risk: PerpRisk { tiers: tiers() },
+                risk: PerpRisk { tiers: tiers(), liquidation_fee_bps: 100 },
             }));
             g.push(r.admin(AdminAction::OracleConfig(oracle_config(m))));
             r.m.oracles.insert(m, RefOracle::new(oracle_config(m)));
@@ -465,6 +513,13 @@ impl Run {
                 }
             }
             for e in &rec.effects {
+                if let (Effect::Rested { market, order, price_ticks, .. }, Input::Order(o)) =
+                    (*e, &inputs[rec.index as usize])
+                    && let OrderBody::Place { side_kind, .. } = o.body
+                    && PERPS.contains(&market)
+                {
+                    self.m.prices.insert((market, order), (side_kind.side(), price_ticks));
+                }
                 match *e {
                     Effect::Deposited { asset, amount, .. } => *self.supply.entry(asset).or_default() += amount as i128,
                     Effect::Withdrawn { asset, amount, .. } => *self.supply.entry(asset).or_default() -= amount as i128,
@@ -473,11 +528,13 @@ impl Run {
             }
             self.m.observe(&rec.effects);
         }
-        // The end-of-block oracle step, from quotes, block time and the book.
+        // The end-of-block oracle step, from quotes, block time and the book
+        // as the block's inputs left it.
+        let liquidation: Vec<&OutcomeRecord> = out.outcomes.iter().filter(|o| o.index == BLOCK_LEVEL).collect();
         for m in PERPS {
-            let book = self.s.book(m).expect("perp market");
+            let (bid, ask) = self.m.best_before_liquidation(&self.s, m, &liquidation);
             let r = self.m.oracles.get_mut(&m).expect("perp market's oracle");
-            r.end_block(now, book.best_bid(), book.best_ask());
+            r.end_block(now, bid, ask);
             let want = (r.index, r.mark, r.stale);
             assert_eq!(
                 (self.s.index(m), self.s.mark(m), self.s.is_stale(m)),
@@ -487,6 +544,40 @@ impl Run {
             );
             if want.2 {
                 self.count("perp market stale at a block's end");
+            }
+        }
+        // The liquidation pass, after the oracle step: follow its fills, and
+        // note which accounts it left waiting.
+        let mut deferred: BTreeMap<u32, Deferral> = BTreeMap::new();
+        for rec in out.outcomes.iter().filter(|o| o.index == BLOCK_LEVEL) {
+            self.m.observe(&rec.effects);
+            for e in &rec.effects {
+                match *e {
+                    Effect::Liquidation { filled_lots, fee, .. } => {
+                        self.count("liquidation order");
+                        if filled_lots == 0 {
+                            self.count("liquidation order unfilled");
+                        }
+                        if fee > 0 {
+                            self.count("liquidation fee charged");
+                        }
+                    }
+                    Effect::LiquidationDeferred { account, reason } => {
+                        deferred.insert(account, reason);
+                        self.count(match reason {
+                            Deferral::Stale => "liquidation deferred: stale",
+                            Deferral::Halted => "liquidation deferred: halted",
+                            Deferral::Cap => "liquidation deferred: cap",
+                            Deferral::NoLiquidity => "liquidation deferred: no liquidity",
+                            Deferral::Bankrupt => "liquidation deferred: bankrupt",
+                        });
+                    }
+                    Effect::Cancelled {
+                        reason: CancelReason::Liquidation,
+                        ..
+                    } => self.count("order cancelled by liquidation"),
+                    _ => {}
+                }
             }
         }
         self.m.refresh_open(&self.s);
@@ -511,6 +602,14 @@ impl Run {
             if got.equity < 0 {
                 self.count("account with negative equity");
             }
+            // No missed liquidations: after the pass, an account below
+            // maintenance must have been told why it waits.
+            let below = want.equity < 0 || (want.equity as u128) < want.maintenance;
+            assert!(
+                !below || deferred.contains_key(&a),
+                "account {a} left below maintenance without a deferral, height {}: {want:?}",
+                self.h
+            );
             if self.s.cash(a) < 0 {
                 self.count("account in debt");
             }
@@ -716,8 +815,20 @@ impl Run {
             });
         }
         // A spot lock of collateral never takes a perps account below its
-        // initial margin, at the marks in force when it was placed.
-        if spot_place && had_perps && status == Status::Accepted {
+        // initial margin, at the marks in force when it was placed. Not
+        // checkable if the block's liquidation pass then changed the account.
+        let liquidation_touched = outcomes.iter().filter(|o| o.index == BLOCK_LEVEL).any(|o| {
+            o.effects.iter().any(|e| match *e {
+                Effect::Position { account, .. } | Effect::Liquidation { account, .. } => account == a,
+                Effect::LiquidationDeferred { account, .. } => account == a,
+                Effect::Cancelled { order, .. } => order.account == a,
+                _ => false,
+            })
+        });
+        if spot_place && had_perps && status == Status::Accepted && liquidation_touched {
+            self.count("spot lock not checked: liquidation followed");
+        }
+        if spot_place && had_perps && status == Status::Accepted && !liquidation_touched {
             let after_block = std::mem::replace(&mut self.m.oracles, marks_during);
             let m = self.m.margin(&self.s, a, None, None);
             self.m.oracles = after_block;

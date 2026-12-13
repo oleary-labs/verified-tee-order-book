@@ -20,6 +20,10 @@ fn put_ref(b: &mut Vec<u8>, r: &OrderRef) {
             b.extend(channel.to_le_bytes());
             b.extend(seq.to_le_bytes());
         }
+        OrderId::Liquidation { seq } => {
+            b.push(2);
+            b.extend(seq.to_le_bytes());
+        }
     }
 }
 
@@ -73,6 +77,7 @@ fn encode(events: &[Event]) -> Vec<u8> {
                     CancelReason::Unfilled => 2,
                     CancelReason::SelfTrade => 3,
                     CancelReason::Expired => 4,
+                    CancelReason::Liquidation => 5,
                 });
             }
             Event::Rejected { order, reason } => {

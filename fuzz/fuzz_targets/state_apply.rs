@@ -57,8 +57,8 @@ fn genesis() -> (State, BTreeMap<u16, i128>) {
         AdminAction::MarketConfig(config(0)),
         AdminAction::MarketConfig(config(1)),
         AdminAction::Collateral(CollateralConfig { asset: 1, haircut_bps: 1_000, price: CollateralPrice::Market(0) }),
-        AdminAction::PerpMarket { config: config(2), risk: PerpRisk { tiers: tiers.clone() } },
-        AdminAction::PerpMarket { config: config(3), risk: PerpRisk { tiers } },
+        AdminAction::PerpMarket { config: config(2), risk: PerpRisk { tiers: tiers.clone(), liquidation_fee_bps: 100 } },
+        AdminAction::PerpMarket { config: config(3), risk: PerpRisk { tiers, liquidation_fee_bps: 100 } },
         AdminAction::OracleConfig(oracle(2)),
         AdminAction::OracleConfig(oracle(3)),
     ];

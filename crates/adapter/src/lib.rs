@@ -268,6 +268,7 @@ pub fn perp_risk() -> PerpRisk {
                 maintenance_bps: 500,
             },
         ],
+        liquidation_fee_bps: 100,
     }
 }
 

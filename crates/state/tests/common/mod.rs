@@ -213,7 +213,10 @@ fn risk(r: &mut Rng) -> PerpRisk {
             }
         })
         .collect();
-    PerpRisk { tiers }
+    PerpRisk {
+        tiers,
+        liquidation_fee_bps: 100,
+    }
 }
 
 fn config(r: &mut Rng, market: u16) -> MarketConfig {

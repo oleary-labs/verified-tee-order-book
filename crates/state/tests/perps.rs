@@ -69,6 +69,7 @@ fn risk() -> PerpRisk {
                 maintenance_bps: 1_000,
             },
         ],
+        liquidation_fee_bps: 100,
     }
 }
 
@@ -241,6 +242,37 @@ impl T {
 
     fn usdc(&self, a: u32) -> u128 {
         self.s.balance(a, USDC).free
+    }
+
+    /// The last block's block-level effects: its liquidation pass.
+    fn liquidation(&self) -> Vec<Effect> {
+        let (_, out, _) = self.log.last().unwrap();
+        out.outcomes
+            .iter()
+            .filter(|o| o.index == BLOCK_LEVEL)
+            .flat_map(|o| o.effects.clone())
+            .collect()
+    }
+
+    /// Replays the whole log, restoring from a snapshot image at every
+    /// height and replaying the rest from there: the same outputs and roots.
+    fn check_replay(&self) {
+        let mut original = State::new();
+        let mut committer: Committer = Committer::new(blinding());
+        let mut image = Image::new();
+        for (i, (block, out, root)) in self.log.iter().enumerate() {
+            assert_eq!(&original.apply(block).unwrap(), out);
+            assert_eq!(committer.commit(block.height, &out.changes).state_root, *root);
+            image.apply(block.height, &out.changes);
+            let r = restore(blinding(), &image.to_state_image(), root, 2).unwrap();
+            let (mut state, mut c) = (r.state, r.committer);
+            for (block, out, root) in &self.log[i + 1..] {
+                let got = state.apply(block).unwrap();
+                assert_eq!(&got, out, "height {}", block.height);
+                assert_eq!(c.commit(block.height, &got.changes).state_root, *root);
+            }
+            state.audit(&self.supply);
+        }
     }
 }
 
@@ -527,6 +559,7 @@ fn perps_admin_rules() {
             config: perp(9, 0, 0),
             risk: PerpRisk {
                 tiers: vec![risk().tiers[1], risk().tiers[0]],
+                liquidation_fee_bps: 100,
             },
         },
     ];
@@ -572,24 +605,7 @@ fn restored_perps_state_replays_identically() {
     let w = t.withdraw(2, BTC, 10);
     let c = t.order(0, OrderBody::CancelAll { market: PERP });
     assert_eq!(t.block(vec![w, c, oracle(PERP, 1_050)]), [OK; 3]);
-
-    // Replay the whole log once, keeping an image, and restore at each height.
-    let mut original = State::new();
-    let mut committer: Committer = Committer::new(blinding());
-    let mut image = Image::new();
-    for (i, (block, out, root)) in t.log.iter().enumerate() {
-        assert_eq!(&original.apply(block).unwrap(), out);
-        assert_eq!(committer.commit(block.height, &out.changes).state_root, *root);
-        image.apply(block.height, &out.changes);
-        let r = restore(blinding(), &image.to_state_image(), root, 2).unwrap();
-        let (mut state, mut c) = (r.state, r.committer);
-        for (block, out, root) in &t.log[i + 1..] {
-            let got = state.apply(block).unwrap();
-            assert_eq!(&got, out, "height {}", block.height);
-            assert_eq!(c.commit(block.height, &got.changes).state_root, *root);
-        }
-        state.audit(&t.supply);
-    }
+    t.check_replay();
 }
 
 /// Cross-checks the root can't make: a restored image must describe a
@@ -667,4 +683,240 @@ fn a_stale_market_only_allows_reducing() {
     let more = t.place(0, PERP, Side::Bid, OrderKind::Limit, 990, 1);
     let less = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_010, 4);
     assert_eq!(t.block(vec![more, less]), [R(Code::Context), OK]);
+}
+
+// Liquidation (perps plan, chunk P3).
+
+const LIQ0: OrderKey = OrderKey {
+    account: 0,
+    id: OrderId::Liquidation { seq: 0 },
+};
+
+/// Account 0 goes long 90 lots at 1,000 against account 1, with 10,000 of
+/// USDC: 9,000 of initial margin. At a mark of 900 its equity is 1,000
+/// against 4,050 of maintenance.
+fn long_90(t: &mut T) {
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 90);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+}
+
+/// The basic case: orders cancelled, then the least that restores
+/// maintenance closed into the book, no worse than the bankruptcy price,
+/// and the fee to the insurance fund.
+#[test]
+fn a_liquidation_closes_just_enough_at_no_worse_than_bankruptcy() {
+    let mut t = T::new();
+    let resting = t.place(0, PERP, Side::Bid, OrderKind::Limit, 500, 1);
+    assert_eq!(t.block(vec![resting]), [OK]);
+    long_90(&mut t);
+    // Account 2 bids at 900 for 85 lots, then the mark drops to 900.
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 900, 85);
+    assert_eq!(t.block(vec![bid, oracle(PERP, 900)]), [OK, OK]);
+    // Budget: 1,000 of equity. Keeping n of notional needs 5% of n, and
+    // closing the rest costs the 1% fee: 5%·n + 1%·(81,000 − n) ≤ 1,000
+    // gives n ≤ 4,750, so 5 lots stay and 85 close. The bankruptcy price
+    // for 85 lots is 900 − 1,000 / 85 = 888.2, so no lower than 889.
+    let maker = OrderKey {
+        account: 2,
+        id: OrderId::Nonce(1),
+    };
+    assert_eq!(t.liquidation(), vec![
+        Effect::Cancelled {
+            market: PERP,
+            order: OrderKey {
+                account: 0,
+                id: OrderId::Nonce(1)
+            },
+            qty_lots: 1,
+            reason: CancelReason::Liquidation,
+        },
+        Effect::Fill {
+            market: PERP,
+            maker,
+            taker: LIQ0,
+            taker_side: 1,
+            price_ticks: 900,
+            qty_lots: 85,
+            quote_amount: 76_500,
+            maker_fee: 0,
+            taker_fee: 0,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 0,
+            size: 5,
+            realized: -8_500,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 2,
+            size: 85,
+            realized: 0,
+        },
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 85,
+            limit_ticks: 889,
+            filled_lots: 85,
+            fee: 765,
+        },
+    ]);
+    // 10,000 − 8,500 realized − 765 fee. Equity 235 against 225 of maintenance.
+    assert_eq!(t.s.position(0, PERP), (5, 5_000));
+    assert_eq!(t.usdc(0), 735);
+    assert_eq!(t.s.insurance_fund(), 765);
+    assert_eq!(t.s.margin(0), Margin {
+        equity: 235,
+        initial: 450,
+        maintenance: 225
+    });
+    // Healthy now: the next block leaves it alone.
+    assert_eq!(t.block(vec![]), []);
+    assert_eq!(t.liquidation(), vec![]);
+    t.check_replay();
+}
+
+/// The makers a liquidation fills against are rechecked in the same block.
+/// One that bought far above the mark is now below maintenance, and is
+/// liquidated in turn.
+#[test]
+fn liquidation_runs_to_a_fixed_point() {
+    let mut t = T::new();
+    long_90(&mut t);
+    // Account 2 (9,000 of BTC collateral) bids 990 for 85; account 1 bids 900.
+    let high = t.place(2, PERP, Side::Bid, OrderKind::Limit, 990, 85);
+    let low = t.place(1, PERP, Side::Bid, OrderKind::Limit, 900, 100);
+    assert_eq!(t.block(vec![high, low, oracle(PERP, 900)]), [OK, OK, OK]);
+    let fx = t.liquidation();
+    let closes: Vec<_> = fx
+        .iter()
+        .filter(|e| matches!(e, Effect::Liquidation { .. }))
+        .copied()
+        .collect();
+    // Account 0 sells 85 to account 2 at 990. Account 2 is then long 85 at
+    // 990: equity 9,000 − 85 × 90 = 1,350 against 3,825. It keeps 16 lots
+    // (5%·n + 1%·(76,500 − n) ≤ 1,350 gives n ≤ 14,625) and sells 69 to
+    // account 1 at 900, its bankruptcy price 900 − 1,350 / 69 = 880.4.
+    assert_eq!(closes, vec![
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 85,
+            limit_ticks: 889,
+            filled_lots: 85,
+            fee: 842,
+        },
+        Effect::Liquidation {
+            market: PERP,
+            account: 2,
+            seq: 1,
+            side: 1,
+            qty_lots: 69,
+            limit_ticks: 881,
+            filled_lots: 69,
+            fee: 621,
+        },
+    ]);
+    assert_eq!(t.s.position(2, PERP), (16, 15_840));
+    // Account 2 has no USDC: its loss and fee are a debt against its BTC.
+    assert_eq!(t.s.cash(2), -6_210 - 621);
+    assert_eq!(t.s.margin(2).equity, 729);
+    assert!(t.s.margin(2).meets_maintenance());
+    assert_eq!(t.s.insurance_fund(), 842 + 621);
+    t.check_replay();
+}
+
+/// An account waits while the book can't fill within its bankruptcy price,
+/// and while its market is stale; then it's liquidated.
+#[test]
+fn liquidation_waits_for_liquidity_and_a_fresh_mark() {
+    let mut t = T::new();
+    long_90(&mut t);
+    // No bids: the closing order finds nothing.
+    assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
+    assert_eq!(t.liquidation(), vec![
+        Effect::Cancelled {
+            market: PERP,
+            order: LIQ0,
+            qty_lots: 85,
+            reason: CancelReason::Unfilled,
+        },
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 85,
+            limit_ticks: 889,
+            filled_lots: 0,
+            fee: 0,
+        },
+        Effect::LiquidationDeferred {
+            account: 0,
+            reason: Deferral::NoLiquidity,
+        },
+    ]);
+    // A bid arrives in the same block as the market goes stale.
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 900, 85);
+    let quiet = t.admin(AdminAction::OracleConfig(OracleConfig {
+        max_age_ns: 1,
+        ..one_source(PERP)
+    }));
+    assert_eq!(t.block(vec![bid, quiet]), [OK, OK]);
+    assert!(t.s.is_stale(PERP));
+    assert_eq!(t.liquidation(), vec![Effect::LiquidationDeferred {
+        account: 0,
+        reason: Deferral::Stale,
+    }]);
+    assert_eq!(t.s.position(0, PERP), (90, 90_000));
+    // Fresh again: liquidated as in the basic case.
+    let fresh = t.admin(AdminAction::OracleConfig(one_source(PERP)));
+    assert_eq!(t.block(vec![fresh, oracle(PERP, 900)]), [OK, OK]);
+    assert_eq!(t.s.position(0, PERP), (5, 5_000));
+    assert_eq!(t.s.insurance_fund(), 765);
+    t.check_replay();
+}
+
+/// Worst shortfall ratio first, and the block's cap defers the rest.
+#[test]
+fn liquidations_go_worst_first_up_to_the_cap() {
+    let mut t = T::new();
+    let reg = Input::RegisterAccount(RegisterAccount {
+        pubkey: [3; 32],
+        possession: [0; 64],
+    });
+    let d3 = t.deposit(3, USDC, 10_000);
+    let d1 = t.deposit(1, USDC, 20_000);
+    let cap = t.admin(AdminAction::LiquidationCap(1));
+    assert_eq!(t.block(vec![reg, d3, d1, cap]), [OK; 4]);
+    assert_eq!(t.s.liquidation_cap(), 1);
+    // Accounts 0 and 3 go long 90 and 95 against account 1.
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 185);
+    let b0 = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    let b3 = t.place(3, PERP, Side::Bid, OrderKind::Ioc, 1_000, 95);
+    assert_eq!(t.block(vec![ask, b0, b3]), [OK, OK, OK]);
+    // At 900, account 0 has 1,000 against 4,050 (a 75% shortfall) and
+    // account 3 has 500 against 4,275 (88%): account 3 goes first, takes
+    // the block's one order, and account 0 waits.
+    assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
+    let fx = t.liquidation();
+    assert!(matches!(fx[1], Effect::Liquidation { account: 3, filled_lots: 0, .. }), "{fx:?}");
+    assert_eq!(&fx[2..], [
+        Effect::LiquidationDeferred {
+            account: 3,
+            reason: Deferral::NoLiquidity,
+        },
+        Effect::LiquidationDeferred {
+            account: 0,
+            reason: Deferral::Cap,
+        },
+    ]);
+    // The cap is committed state: a restored replica defers the same way.
+    t.check_replay();
 }

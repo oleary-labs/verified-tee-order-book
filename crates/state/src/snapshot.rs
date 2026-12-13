@@ -30,7 +30,7 @@ use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 use crate::commit::{Committer, StateChanges, namespace, subtree};
 use crate::oracle::Oracle;
 use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Perp, Slot};
-use crate::{Account, Balance, Channel, Leaf, Lock, Market, OrderKey, State, Window, open_lots};
+use crate::{Account, Balance, Channel, DEFAULT_LIQUIDATION_CAP, Leaf, Lock, Market, OrderKey, State, Window, open_lots};
 
 /// One committed leaf.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -337,11 +337,21 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         if !l.id.is_empty() {
             return Err(malformed("global leaf with an ID"));
         }
+        // Three encodings, told apart by length: without a key schedule, with
+        // one, and with a liquidation cap other than the default.
         type Global = (u64, ChannelId, ChannelPolicy, Option<Hash32>);
-        let ((admin_seq, next_channel, policy, notary_hash), schedule_hash): (Global, Option<Hash32>) =
-            match borsh::from_slice::<(u64, ChannelId, ChannelPolicy, Option<Hash32>, Hash32)>(&l.value) {
-                Ok((a, b, c, d, k)) => ((a, b, c, d), Some(k)),
-                Err(_) => (de(&l.value, "global leaf")?, None),
+        type WithCap = (u64, ChannelId, ChannelPolicy, Option<Hash32>, Option<Hash32>, u32);
+        let ((admin_seq, next_channel, policy, notary_hash), schedule_hash, cap): (Global, Option<Hash32>, u32) =
+            if let Ok((a, b, c, d, k, cap)) = borsh::from_slice::<WithCap>(&l.value) {
+                if cap == DEFAULT_LIQUIDATION_CAP || cap == 0 {
+                    return Err(malformed("liquidation cap encoded without need"));
+                }
+                ((a, b, c, d), k, cap)
+            } else {
+                match borsh::from_slice::<(u64, ChannelId, ChannelPolicy, Option<Hash32>, Hash32)>(&l.value) {
+                    Ok((a, b, c, d, k)) => ((a, b, c, d), Some(k), DEFAULT_LIQUIDATION_CAP),
+                    Err(_) => (de(&l.value, "global leaf")?, None, DEFAULT_LIQUIDATION_CAP),
+                }
             };
         if notary_hash != img.notary_set.as_ref().map(|n| n.set_hash()) {
             return Err(malformed("notary set doesn't match its committed hash"));
@@ -354,6 +364,7 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         s.next_channel = next_channel;
         s.policy = policy;
         s.notary_set = img.notary_set.clone();
+        s.liquidation_cap = cap;
     }
 
     // IDs are little-endian, so leaves aren't in numeric order.

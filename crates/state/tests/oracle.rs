@@ -65,6 +65,7 @@ fn genesis() -> State {
                         initial_bps: 1_000,
                         maintenance_bps: 500,
                     }],
+                    liquidation_fee_bps: 100,
                 },
             },
         ),

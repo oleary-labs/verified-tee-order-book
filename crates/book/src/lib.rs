@@ -118,6 +118,8 @@ pub enum CancelReason {
     SelfTrade,
     /// Reached during matching after its expiry height.
     Expired,
+    /// Cancelled because its owner is being liquidated.
+    Liquidation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,6 +521,11 @@ impl Book {
     }
 
     pub fn cancel(&mut self, order: OrderRef, out: &mut Vec<Event>) {
+        self.cancel_for(order, CancelReason::User, out)
+    }
+
+    /// Cancels a resting order, recording `reason`.
+    pub fn cancel_for(&mut self, order: OrderRef, reason: CancelReason, out: &mut Vec<Event>) {
         match self.index.get(&order).copied() {
             Some(h) => {
                 let qty = self.nodes[h as usize].qty;
@@ -526,7 +533,7 @@ impl Book {
                 out.push(Event::Cancelled {
                     order,
                     qty_lots: qty,
-                    reason: CancelReason::User,
+                    reason,
                 });
             }
             None => out.push(Event::Rejected {
