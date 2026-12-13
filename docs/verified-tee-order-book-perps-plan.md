@@ -233,7 +233,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P4: Funding
 
-**Status: steps 1–4 of 5 done (Dec 13, 2026).** Funding is built and its gates pass: lazy funding matches a model that settles every position at every interval, to the unit; conservation holds; and liquidation matches its reference with funding on. Measurements remain. [Progress](../bench/results/perps-p4/results.md).
+**Status: done (Dec 13, 2026).** Funding is built and its gates pass: lazy funding matches a model that settles every position at every interval, to the unit; conservation holds; and liquidation matches its reference with funding on. A tick costs nothing measurable; pending funding adds about 7% to the liquidation scan; the worst block with a tick, at 3M positions with 5,000 orders, is 71.7 ms. [Results](../bench/results/perps-p4/results.md). [Progress](../bench/results/perps-p4/results.md).
 
 **Decisions (Dec 13, 2026).**
 

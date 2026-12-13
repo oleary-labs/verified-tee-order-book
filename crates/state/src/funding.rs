@@ -91,7 +91,14 @@ impl Funding {
 /// What a position owes (negative) or is owed since its funding index was
 /// last recorded, in quote units: payers round up, receivers down.
 pub(crate) fn pending(slot: &Slot, index: i128) -> i128 {
-    (-(slot.size as i128) * (index - slot.funding_entry)).div_euclid(FUNDING_SCALE)
+    let owed = -(slot.size as i128) * (index - slot.funding_entry);
+    // The liquidation scan computes this for every position, and 64-bit
+    // division by a constant is a multiply; 128-bit is a library call. Same
+    // result either way.
+    match i64::try_from(owed) {
+        Ok(v) => v.div_euclid(FUNDING_SCALE as i64) as i128,
+        Err(_) => owed.div_euclid(FUNDING_SCALE),
+    }
 }
 
 /// The premium of the book over `index_per_lot` (quote units), ppb, if
@@ -230,6 +237,10 @@ mod tests {
         assert_eq!(pending(&slot(0, 0), index), 0);
         // Recorded at the current index: nothing pending.
         assert_eq!(pending(&slot(7, index), index), 0);
+        // Past 64 bits, the same rounding.
+        let big = 1i128 << 70;
+        assert_eq!(pending(&slot(3, 0), big), (-3 * big).div_euclid(1_000_000_000));
+        assert_eq!(pending(&slot(-3, 0), big), (3 * big).div_euclid(1_000_000_000));
     }
 
     fn config() -> FundingConfig {

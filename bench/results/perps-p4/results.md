@@ -1,6 +1,14 @@
-# Perps P4 progress: funding
+# Perps P4 results: funding
 
-Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
+Dec 2026. Done: all five steps. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
+
+**Machine for the measurements:** Apple M4 (Mac16,10), macOS 26.5.2, Rust 1.97.1, release profile with overflow checks, one thread. Not on TDX. The machine carried some background load (load average about 2); runs were repeated, and the steadier ones are reported.
+
+**In short:**
+- **Funding works as specified, and costs little.** Lazy funding matches a model that settles every position at every interval, to the unit; conservation holds after every block; liquidation matches its reference with funding on.
+- **A tick costs nothing measurable:** a block with one takes the same time as a block without. Settling funding on fills is lost in the noise.
+- **The real cost is in the liquidation scan,** which now computes every position's pending funding: about 7% more at 3M positions (49.6 → 53.1 ms), after a 64-bit fast path for the division; 25% before it.
+- **The worst block with a tick,** at 1M accounts and 3M positions with 5,000 orders, is 71.7 ms, against the 100 ms budget.
 
 | Step | What | Status |
 | --- | --- | --- |
@@ -8,7 +16,7 @@ Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P4](.
 | 2 | Settlement and equity: each position's recorded index, settling before every change to a position, pending funding in every margin path | **Done** |
 | 3 | Outputs: account events, pending funding in `Positions`, the devnet config | **Done** |
 | 4 | Gates: a reference model that settles every position at every interval, conservation, the liquidation reference and model with funding, scenarios | **Done** |
-| 5 | Measurements: a tick's cost against positions, the worst block with a tick | Next |
+| 5 | Measurements: a tick's cost against positions, the worst block with a tick | **Done** |
 
 ## What steps 1–2 built
 
@@ -44,6 +52,21 @@ The code is in `crates/state/src/funding.rs`; its module comment describes the r
 - **Funding in the liquidation reference** (`state/tests/liquidation_ref`): pending funding in its margin, copied from the starting state, and its own settlement before both sides of every fill and both sides of ADL, in the engine's effect order. It now tracks and checks the protocol account too, which needed the trading fees credited to it.
 - **The shock test with funding:** its two perps fund every 2 s, capped at 0.5%, enough to matter against traders' equity. The reference must still match every block's pass.
 - **A hand-checked scenario,** `a_funding_tick_can_trigger_a_liquidation_in_the_same_block`.
+
+## Measurements (`cargo run --release -p state --example liquidation_bench funding`)
+
+Every account holds a position in each of 3 perps, all funded every 2 s, against a 300-level book each side with an impact notional that walks about 200 levels: the worst case for premium sampling. Funding has ticked twice first, so every position has funding pending.
+
+| Positions | Empty block, no funding | Funded, no tick | Funded, tick | Scan alone, funded | 5,000 orders: no tick / tick |
+| --- | --- | --- | --- | --- | --- |
+| 100,000 | 1.6 ms | 1.7 ms | 1.7 ms | 1.7 ms | 14.8 / 13.9 ms |
+| 1,000,000 | 16.0 ms | 17.3 ms | 17.1 ms | 17.1 ms | 32.7 / 33.0 ms |
+| 3,000,000 | 49.6 ms | 53.1 ms | 53.2 ms | 53.4 ms | 71.5 / 71.7 ms |
+
+- **The funding step itself is free:** premium sampling of a 200-level walk per side and the tick don't show; a block with a tick and one without take the same time, and the empty block is the scan.
+- **Pending funding in the scan** costs about 1.2 ns per position: 7% at every size. *Changed in step 5:* the first version took 25% (47.7 → 59.7 ms at 3M), from an i128 division per position. The product usually fits in 64 bits, where division by a constant is a multiply; `funding::pending` now takes that path when it can, and falls back to i128 with the same rounding (unit-tested past 64 bits; every gate unchanged).
+- **The worst block with a tick:** 71.7 ms at 3M positions with 5,000 one-lot crossing orders, within the 100 ms budget. (A noisier repeat, with the machine loaded, gave 88.8 ms, and its funding-free baseline rose by as much.)
+- **Settlement on fills:** 100,000 one-lot orders at 10,000 accounts, 4,520 of them settling funding: 0.74 µs per order without funding and 0.75 with. Settlement happens at most once per position per interval, and costs a multiply and a transfer.
 
 ## Checks so far
 

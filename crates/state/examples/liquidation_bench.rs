@@ -18,6 +18,9 @@
 //!    positions).
 //! 5. `stuck`: as 3, but with bids only in the shocked market, so accounts
 //!    left below maintenance by their other positions can't close them.
+//! 6. `funding` (P4): the funding step per block, with and without a tick,
+//!    as positions grow, against a deep book (the worst case for premium
+//!    sampling); and the cost of settling funding on fills.
 //!
 //! The example builds with the state crate's dev-dependencies, so it can
 //! apply blocks without the liquidation pass (`skip_liquidation`).
@@ -29,8 +32,8 @@ use state::{Effect, INSURANCE_ACCOUNT, Input, InputBlock, State};
 use types::account::RegisterAccount;
 use types::order::{Order, OrderBody, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
-    OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
+    OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -134,7 +137,8 @@ impl Bench {
         self.h += 1;
         let block = InputBlock {
             height: self.h,
-            time_ns: self.h,
+            // One second of block time per block, so funding can tick.
+            time_ns: self.h * 1_000_000_000,
             inputs,
         };
         let t = Instant::now();
@@ -549,6 +553,157 @@ fn adl() {
     }
 }
 
+/// Funding every 2 s on every perp, with an impact notional deep enough to
+/// walk about 200 levels of each side.
+fn funding_configs(t: &mut Bench, perps: u16) -> Vec<Input> {
+    (0..perps)
+        .map(|m| {
+            t.admin(AdminAction::FundingConfig(FundingConfig {
+                market: m,
+                interval_ns: 2_000_000_000,
+                interest_ppb: 100_000,
+                cap_ppb: 3_000_000,
+                impact_notional: 200 * 10 * MID as u128,
+            }))
+        })
+        .collect()
+}
+
+/// A 300-level ladder each side of every perp, 10 lots a level, from
+/// account 0.
+fn deep_book(t: &mut Bench, perps: u16) -> Vec<Input> {
+    let mut g = Vec::new();
+    for m in 0..perps {
+        for k in 1..=300u64 {
+            g.push(t.place(0, m, Side::Bid, OrderKind::Limit, MID - k, 10));
+            g.push(t.place(0, m, Side::Ask, OrderKind::Limit, MID + k, 10));
+        }
+    }
+    g
+}
+
+fn funding() {
+    let perps = 3u16;
+    println!("\n6. Funding: {perps} positions per account, every perp funded every 2 s, a 300-level book each side; ms per empty block");
+    println!(
+        "   {:<12} {:>12} {:>16} {:>14} {:>18} {:>22}",
+        "positions", "no funding", "funded, no tick", "funded, tick", "scan alone, funded", "5k orders: quiet / tick"
+    );
+    for positions in [100_000u32, 1_000_000, 3_000_000] {
+        let accounts = positions / perps as u32;
+        let mut t = with_positions(accounts, perps);
+        let book = deep_book(&mut t, perps);
+        t.feed(book);
+        let off = t.empty(10, false);
+        let configs = funding_configs(&mut t, perps);
+        t.feed(configs);
+        // Two ticks first, so every position has funding pending.
+        t.empty(4, false);
+        let (mut tick, mut quiet, mut nt, mut nq) = (0.0, 0.0, 0, 0);
+        for _ in 0..10 {
+            let (secs, _) = t.block(Vec::new());
+            // Blocks at even seconds cross a boundary.
+            if t.h % 2 == 0 {
+                tick += secs;
+                nt += 1;
+            } else {
+                quiet += secs;
+                nq += 1;
+            }
+        }
+        let scan = (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                std::hint::black_box(t.s.scan_below_maintenance(0..=u32::MAX));
+                start.elapsed().as_secs_f64()
+            })
+            .fold(f64::MAX, f64::min);
+        assert!(t.s.pending_funding(accounts - 1, 0) != 0, "funding pending");
+        // Ordinary flow: 5,000 one-lot crossing orders in a block without a
+        // tick, then in one with.
+        let mut rng = Rng::new(9);
+        let mut flow = |t: &mut Bench| {
+            let inputs: Vec<Input> = (0..5_000)
+                .map(|i| {
+                    let a = rng.range(1, accounts as u64 - 1) as u32;
+                    let m = rng.below(perps as u64) as u16;
+                    let (side, price) = if i % 2 == 0 { (Side::Bid, MID + 300) } else { (Side::Ask, MID - 300) };
+                    t.place(a, m, side, OrderKind::Ioc, price, 1)
+                })
+                .collect();
+            t.block(inputs).0
+        };
+        // The next block must be odd (no boundary), the one after even.
+        if t.h % 2 == 1 {
+            t.block(Vec::new());
+        }
+        let quiet_flow = flow(&mut t);
+        let tick_flow = flow(&mut t);
+        assert_eq!(t.h % 2, 0, "the second block crossed a boundary");
+        println!(
+            "   {:<12} {:>12.1} {:>16.1} {:>14.1} {:>18.1} {:>22}",
+            positions,
+            off * 1e3,
+            quiet / nq as f64 * 1e3,
+            tick / nt as f64 * 1e3,
+            scan * 1e3,
+            format!("{:.1} / {:.1}", quiet_flow * 1e3, tick_flow * 1e3)
+        );
+    }
+
+    // Settling on fills: takers crossing the deep book, every fill settling
+    // both sides, against the same flow without funding.
+    let (accounts, fills) = (10_000u32, 100_000usize);
+    println!("\n   Settlement on fills: {accounts} accounts, {fills} crossing orders of 1 lot");
+    println!("   {:<26} {:>14}", "", "µs per order");
+    for funded in [false, true] {
+        let mut t = with_positions(accounts, 1);
+        let book = deep_book(&mut t, 1);
+        t.feed(book);
+        if funded {
+            let configs = funding_configs(&mut t, 1);
+            t.feed(configs);
+            t.empty(4, false);
+        }
+        let mut rng = Rng::new(5);
+        let mut inputs = Vec::with_capacity(fills);
+        for i in 0..fills {
+            let a = rng.range(1, accounts as u64 - 1) as u32;
+            // Alternate sides so positions churn rather than run off.
+            let (side, price) = if i % 2 == 0 { (Side::Bid, MID + 300) } else { (Side::Ask, MID - 300) };
+            inputs.push(t.place(a, 0, side, OrderKind::Ioc, price, 1));
+        }
+        let mut secs = 0.0;
+        let mut settled = 0usize;
+        let mut it = inputs.into_iter().peekable();
+        while it.peek().is_some() {
+            let chunk: Vec<Input> = it.by_ref().take(5_000).collect();
+            t.h += 1;
+            let block = InputBlock {
+                height: t.h,
+                time_ns: t.h * 1_000_000_000,
+                inputs: chunk,
+            };
+            t.s.skip_liquidation(true);
+            let start = Instant::now();
+            let out = t.s.apply(&block).expect("next height");
+            secs += start.elapsed().as_secs_f64();
+            t.s.skip_liquidation(false);
+            settled += out
+                .outcomes
+                .iter()
+                .flat_map(|o| &o.effects)
+                .filter(|e| matches!(e, Effect::FundingSettled { .. }))
+                .count();
+        }
+        println!(
+            "   {:<26} {:>14.2}   ({settled} settlements)",
+            if funded { "funded, index nonzero" } else { "no funding" },
+            secs * 1e6 / fills as f64
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let run = |s: &str| args.is_empty() || args.iter().any(|a| a == s);
@@ -566,5 +721,8 @@ fn main() {
     }
     if run("stuck") {
         stuck();
+    }
+    if run("funding") {
+        funding();
     }
 }
