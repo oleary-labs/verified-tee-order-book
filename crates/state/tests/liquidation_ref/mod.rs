@@ -653,6 +653,7 @@ impl<'a> Ledger<'a> {
                 market: m,
                 bankrupt: a,
                 account: o,
+                side: u8::from(long),
                 qty_lots: qty as u64,
                 price: price as u128,
             });

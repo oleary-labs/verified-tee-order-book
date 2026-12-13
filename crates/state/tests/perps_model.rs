@@ -392,10 +392,12 @@ impl Model {
                     market,
                     bankrupt,
                     account,
+                    side,
                     qty_lots,
                     price,
                 } => {
                     let long = self.positions[&(bankrupt, market)].0 > 0;
+                    assert_eq!(side, u8::from(long), "the bankrupt account's side");
                     let (buyer, seller) = if long { (account, bankrupt) } else { (bankrupt, account) };
                     self.fill(market, buyer, seller, qty_lots, price as i128, &mut realized);
                 }

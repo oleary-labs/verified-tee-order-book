@@ -41,7 +41,7 @@ const HAIRCUT: u16 = 2_000;
 const SEC: u64 = 1_000_000_000;
 /// Every block's outcomes root and state root, folded over all scenarios.
 /// Update only when the rules change on purpose.
-const GOLDEN: &str = "2f94090e7ebbe28e57181359c63e85b5ca5dcaba19ed58611a266213f3dea947";
+const GOLDEN: &str = "d911546c7acf695c81ae0c0d805adc9fa70b97039af770325d7081e73fbe45f0";
 
 fn spot_config() -> MarketConfig {
     MarketConfig {

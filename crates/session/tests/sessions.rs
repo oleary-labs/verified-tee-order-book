@@ -68,8 +68,12 @@ struct Setup {
 
 /// A replica that has applied all but the last few blocks of a workload.
 fn setup() -> Setup {
+    setup_with(Profile::Mixed)
+}
+
+fn setup_with(profile: Profile) -> Setup {
     let w = generate(&WorkloadConfig {
-        profile: Profile::Mixed,
+        profile,
         seed: 4,
         duration_ns: 4_000_000_000,
         rate_per_sec: 1_500,
@@ -191,13 +195,56 @@ fn an_account_sees_exactly_its_own_data() {
         match c.request(&Request::Activity { after: 0 }).unwrap() {
             Response::Activity { rows, .. } => {
                 assert!(!rows.is_empty(), "account {account} has activity");
-                assert!(rows.iter().all(|r| r.outcome.account == account));
+                assert!(rows.iter().all(|r| match r.event {
+                    td_node::Event::Order(o) => o.account == account,
+                    _ => true,
+                }));
                 activity += rows.len();
             }
             other => panic!("{other:?}"),
         }
     }
     assert!(checked_orders > 20 && s.fills.values().sum::<usize>() > 100 && activity > 100);
+}
+
+/// On a perps workload, an account's positions and margin are the
+/// replica's.
+#[test]
+fn an_account_sees_its_positions_and_margin() {
+    let s = setup_with(Profile::PerpsMixed);
+    let (server, policy) = start(&s);
+    let height = s.view.height();
+    let mut with_positions = 0;
+    for account in 0..30u32 {
+        let mut c = connect(&server, &policy, account);
+        let (positions, margin, marks) = s.view.with_replica(|r| {
+            let st = r.state();
+            let positions = st.positions_of(account);
+            let marks: Vec<_> = positions.iter().map(|p| st.mark(p.0)).collect();
+            ((positions, st.margin(account), marks), None)
+        });
+        match c.request(&Request::Positions).unwrap() {
+            Response::Positions {
+                height: h,
+                rows,
+                equity,
+                initial,
+                maintenance,
+            } => {
+                assert_eq!(h, height);
+                let got: Vec<_> = rows
+                    .iter()
+                    .map(|r| ((r.market, r.size_lots, r.entry_cost), r.mark_ticks))
+                    .collect();
+                let want: Vec<_> = positions.iter().copied().zip(marks).collect();
+                assert_eq!(got, want, "account {account} positions");
+                assert_eq!((equity, initial, maintenance), (margin.equity, margin.initial, margin.maintenance));
+                with_positions += usize::from(!rows.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(with_positions > 10, "{with_positions} accounts hold positions");
 }
 
 #[test]

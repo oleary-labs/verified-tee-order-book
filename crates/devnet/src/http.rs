@@ -210,10 +210,13 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
                 "market": o.market, "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                 "side": o.side, "price": o.price_ticks, "qty": o.qty_lots,
             })).collect::<Vec<_>>(),
-            "activity": a.activity.iter().take(30).map(|r| {
-                let o = &r.outcome;
+            // Order outcomes only, for now.
+            "activity": a.activity.iter().filter_map(|r| match r.event {
+                td_node::Event::Order(o) => Some((r.height, o)),
+                _ => None,
+            }).take(30).map(|(height, o)| {
                 json!({
-                    "height": r.height,
+                    "height": height,
                     "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                     "kind": format!("{:?}", o.kind),
                     "status": match o.status {

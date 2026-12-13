@@ -46,11 +46,15 @@ pub enum Request {
     Fills {
         after: u64,
     },
-    /// What happened to the account's orders and operations, with sequence
-    /// numbers above `after`: filled, rested, cancelled or rejected.
+    /// What happened to the account, with sequence numbers above `after`:
+    /// its orders and operations (filled, rested, cancelled or rejected),
+    /// and block-level work on it (liquidation, ADL, collateral passing to
+    /// the insurance fund, payouts, waiting, channels closed).
     Activity {
         after: u64,
     },
+    /// Open perp positions and the account's margin at current marks.
+    Positions,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +62,18 @@ pub struct ActivityRow {
     /// Per-account sequence number, from 1.
     pub seq: u64,
     pub height: Height,
-    pub outcome: td_node::OrderOutcome,
+    pub event: td_node::Event,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionRow {
+    pub market: MarketId,
+    /// Signed lots: positive is long.
+    pub size_lots: i64,
+    /// Signed entry cost in quote units.
+    pub entry_cost: i128,
+    /// The market's mark, if it has one.
+    pub mark_ticks: Option<u64>,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +135,15 @@ pub enum Response {
         height: Height,
         rows: Vec<ActivityRow>,
         next: u64,
+    },
+    /// `equity` is collateral plus cash plus unrealized P&L; below
+    /// `maintenance`, the account is liquidated.
+    Positions {
+        height: Height,
+        rows: Vec<PositionRow>,
+        equity: i128,
+        initial: u128,
+        maintenance: u128,
     },
     /// The replica hasn't caught up to the latest certified height.
     NotCaughtUp {

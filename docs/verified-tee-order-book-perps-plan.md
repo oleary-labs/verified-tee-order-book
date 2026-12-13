@@ -335,6 +335,40 @@ The design's rule carries over: public outputs are commitments, the market-data 
 - **Position leaves are blinded** like every other leaf, since sizes and entry prices fall in guessable ranges.
 - **Accepted leak:** a large liquidation is visible as a run of trades after a mark move, and the aggregate volumes confirm one happened. They don't say whose.
 
+## Liquidation outcomes to owners
+
+**Status: steps 1–2 of 4 done (Dec 13, 2026).** The private half of the rules above, for what P3 built. Before this, the end-of-block records reached no one but the fill index: an account saw its closing fills, but not the liquidation itself, the orders cancelled for it, ADL against it, collateral passing to the fund, payouts, or why it was waiting. Nor could it query its positions or margin.
+
+**How results reach owners.** An owner authenticates over a TLS session to a TD node and pulls `Balances`, `OpenOrders`, `Fills { after }`, `Activity { after }` and now `Positions`. The node keeps recent rows per account in an index built from each block's output. The index isn't committed state, and starts empty after a restart.
+
+**Decisions (Dec 13, 2026).**
+
+1. **One activity stream.** `ActivityRow` carries a `td_node::Event`: today's order outcome is one variant, beside `Liquidation`, `OrderCancelled`, `Adl`, `CollateralSeized`, `InsurancePayout`, `Waiting` and `ChannelClosed`. A client keeps one cursor and gets one timeline in block order.
+2. **Every account an end-of-block effect names gets its own rows:** the liquidated account its closing orders, cancelled orders, takeovers, payouts and waits; each ADL counterparty an `Adl` row with the lots and price. Events never name the other account: an ADL row says the account was deleveraged, not against whom. A closing order's unfilled remainder isn't its own row, since the `Liquidation` row says what filled. Makers filled by closing orders see those fills, as before.
+3. **Waits are recorded when they start or change reason,** not every block. The index keeps each account's last reason. A wait that stops for a block and starts again is recorded again; so is one in progress across a node restart.
+4. **`Positions`:** each open position's market, size, entry cost and mark, and the account's equity and initial and maintenance requirements, at the replica's height.
+5. **Out of scope:** a resting order removed during someone else's input (expiry while matching, self-trade cancel-maker) still reaches its owner only through `OpenOrders`. See Open questions.
+
+**Steps**
+
+| Step | What | Status |
+| --- | --- | --- |
+| 1 | `td-node`: account events from every outcome record, end-of-block ones included (`td_node::events`) | **Done** |
+| 2 | `session`: the event in `ActivityRow`, wait deduplication, the `Positions` request | **Done** |
+| 3 | Devnet: gateway, HTTP JSON and UI; an end-to-end check on a local devnet that a liquidation reaches the owner's activity and an ADL the counterparty's | Next |
+| 4 | Docs: the design doc's privacy rules and outcome delivery | |
+
+**Built so far**
+
+- **Two effect fields in `state`:** `ChannelClosed` names its channel's account, which the node couldn't otherwise attribute (the channel is gone from state by then). `Adl` carries the bankrupt account's side, which can't be recovered when its position ends flat. Both change the outcome encoding, so the shock test's golden digest moved to `d911546c…`.
+- **`State::positions_of(account)`,** for the `Positions` request.
+- **`td_node::events::account_events`** replaces `order_outcomes`. `Applied.orders` is now `Applied.events`. `OrderOutcome` and `OutcomeKind` keep their paths.
+- **Tests:**
+  - A unit test feeds one block of every end-of-block effect through the mapping: each reaches the accounts it names, an ADL reaches both sides with opposite sides, and a closing order's remainder produces no row.
+  - A unit test of the session index checks waits recorded at start and on a change of reason, skipped while unchanged, and recorded again after a block without one.
+  - An integration test answers `Positions` over real sessions on a perps workload, against the replica's positions and margin.
+- **Devnet, so far:** it compiles against the new rows and shows only order events, as before. Step 3 does the rest.
+
 ## Design doc updates
 
 When these chunks land, update the [design](verified-tee-order-book-design.md):
@@ -356,7 +390,8 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [x] Per-block liquidation cap: a fixed count of closing orders, admin-set (decided in P3). The default of 4,096 fits the worst-block budget at 1M accounts (measured in step 5).
 - [ ] Converting the insurance fund's seized collateral: selling it into the spot market to repay the debt the fund took on with it. Until then, the debt is carried and the vault cap keeps the vault solvent per token.
 - [ ] Bad debt the fund can't cover stays as the account's debt, recorded every block. Whether to socialize it (across opposing holders, or all holders) or leave it to the operator is open.
-- [ ] Delivering liquidation outcomes to the owning accounts. They're in an end-of-block `BLOCK_LEVEL` record, and the TD node's per-account outcome path skips block-level records today (as it does channel collection's).
+- [ ] Delivering liquidation outcomes to the owning accounts. In progress: see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
+- [ ] A resting order removed during another account's input (expiry while matching, self-trade cancel-maker) reaches its owner only through `OpenOrders`, not as an activity row. The same fix as for end-of-block cancellations would apply: a row for every `Cancelled` effect naming the account.
 - [ ] An account the book can't close waits and retries one closing order per market every block, each counting against the cap. Step 5 showed this can stall the pass: in a bench run with no bids at all in two of three markets, accounts left below maintenance only by those positions retried with unfilled orders every block. At least 2,048 of them, two orders each, used the whole cap for 1,000 blocks until the run stopped, and any account ranked behind them waited. Options: retry an empty market only after a backoff, or once its book changes; count unfilled orders against a separate smaller budget; or hand the remainder to a backstop.
 - [ ] The worst ADL block (120 ms at 1M accounts) and the scan at 10M positions (171 ms) miss the budget on one thread. The next remedy in P6's order is the parallel read-only pre-pass: the scan on 4 threads takes 13 ms at 3M positions and 46 ms at 10M. Scoring for ADL could run in the same pre-pass, keyed to the block's marks.
 - [ ] A block past the cap records a `Cap` deferral for every account still waiting: about 196,000 effects per block at 20% liquidatable. Whether to record only the first deferral, or a count, is open.

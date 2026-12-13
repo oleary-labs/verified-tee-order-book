@@ -130,6 +130,8 @@ pub enum Effect {
     },
     ChannelClosed {
         channel: ChannelId,
+        /// The channel's account.
+        account: AccountId,
         end: ChannelEnd,
     },
     MarketConfigured {
@@ -197,6 +199,9 @@ pub enum Effect {
         market: MarketId,
         bankrupt: AccountId,
         account: AccountId,
+        /// The bankrupt account's side: 0 bought (closing a short), 1 sold
+        /// (closing a long). `account` took the other.
+        side: u8,
         qty_lots: u64,
         price: u128,
     },

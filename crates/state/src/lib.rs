@@ -312,6 +312,16 @@ impl State {
             .map_or((0, 0), |s| (s.size, s.cost))
     }
 
+    /// An account's open positions, by market: signed lots and signed
+    /// entry cost.
+    pub fn positions_of(&self, account: AccountId) -> Vec<(MarketId, i64, i128)> {
+        self.slots
+            .range((account, 0)..=(account, MarketId::MAX))
+            .filter(|(_, s)| s.size != 0)
+            .map(|(&(_, market), s)| (market, s.size, s.cost))
+            .collect()
+    }
+
     /// An account's perps cash: zero or a debt.
     pub fn cash(&self, account: AccountId) -> i128 {
         self.cash.get(&account).copied().unwrap_or(0)
@@ -1408,7 +1418,11 @@ impl State {
         self.channel_expiry.remove(&(c.expires_at, id));
         self.accounts[c.account as usize].channels -= 1;
         self.dirty.extend([Leaf::Channel(id), Leaf::Account(c.account)]);
-        fx.push(Effect::ChannelClosed { channel: id, end });
+        fx.push(Effect::ChannelClosed {
+            channel: id,
+            account: c.account,
+            end,
+        });
     }
 
     /// The current encoding of every leaf touched this block (`None` for a

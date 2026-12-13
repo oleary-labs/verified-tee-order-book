@@ -563,6 +563,7 @@ impl Gateway {
                                 v.balances = rows.iter().map(|b| (b.asset, b.free, b.locked)).collect();
                             }
                             Response::OpenOrders { orders, .. } => v.orders = orders,
+                            Response::Positions { .. } => {}
                             Response::Fills { fills, next, .. } => {
                                 for f in fills {
                                     v.fills.push_front(f);

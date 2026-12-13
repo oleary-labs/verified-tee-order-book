@@ -575,6 +575,7 @@ impl State {
                         market,
                         bankrupt: account,
                         account: other,
+                        side: u8::from(long),
                         qty_lots: qty,
                         price,
                     });

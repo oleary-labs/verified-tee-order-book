@@ -4,19 +4,23 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::RwLock;
 
-use state::{Effect, OrderKey, State};
-use td_node::{Applied, Prevalidate, Replica};
+use state::{Deferral, Effect, OrderKey, State};
+use td_node::{AccountEvent, Applied, Event, Prevalidate, Replica};
 use types::{AccountId, Height, PublicKey};
 
-use crate::proto::{ActivityRow, BalanceRow, FillRow, OpenOrder, Request, Response};
+use crate::proto::{ActivityRow, BalanceRow, FillRow, OpenOrder, PositionRow, Request, Response};
 
-/// Recent fills and order outcomes per account. Not part of the committed
+/// Recent fills and account events per account. Not part of the committed
 /// state: a node rebuilds it from block outputs, and it starts empty after
 /// a restart.
 #[derive(Default)]
 pub struct FillIndex {
     per_account: BTreeMap<AccountId, (u64, VecDeque<FillRow>)>,
     activity: BTreeMap<AccountId, (u64, VecDeque<ActivityRow>)>,
+    /// Accounts waiting for liquidation as of the last block, and why. A
+    /// wait is recorded when it starts or its reason changes, not every
+    /// block; after a restart, one in progress is recorded again.
+    waiting: BTreeMap<AccountId, Deferral>,
     keep: usize,
 }
 
@@ -25,24 +29,33 @@ impl FillIndex {
         FillIndex {
             per_account: BTreeMap::new(),
             activity: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             keep: keep.max(1),
         }
     }
 
-    /// Indexes a block's order outcomes under chain height `height`.
-    pub fn record_outcomes(&mut self, height: Height, outcomes: &[td_node::OrderOutcome]) {
-        for o in outcomes {
-            let (seq, rows) = self.activity.entry(o.account).or_default();
+    /// Indexes a block's account events under chain height `height`.
+    pub fn record_events(&mut self, height: Height, events: &[AccountEvent]) {
+        let mut waiting = BTreeMap::new();
+        for e in events {
+            if let Event::Waiting { reason } = e.event {
+                waiting.insert(e.account, reason);
+                if self.waiting.get(&e.account) == Some(&reason) {
+                    continue;
+                }
+            }
+            let (seq, rows) = self.activity.entry(e.account).or_default();
             *seq += 1;
             rows.push_back(ActivityRow {
                 seq: *seq,
                 height,
-                outcome: *o,
+                event: e.event,
             });
             while rows.len() > self.keep {
                 rows.pop_front();
             }
         }
+        self.waiting = waiting;
     }
 
     /// Outcomes after cursor `after`, at most `limit`, and the next cursor.
@@ -160,7 +173,7 @@ impl<P: Prevalidate> NodeView<P> {
         if let Some(a) = applied {
             let h = a.commitment.commitment.height;
             g.fills.record(h, &a.output);
-            g.fills.record_outcomes(h, &a.orders);
+            g.fills.record_events(h, &a.events);
             g.latest_seen = g.latest_seen.max(h);
             g.synced = true;
         }
@@ -240,7 +253,81 @@ impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
                 let (rows, next) = g.fills.activity_after(account, *after, FILL_PAGE);
                 Response::Activity { height, rows, next }
             }
+            Request::Positions => {
+                let m = s.margin(account);
+                Response::Positions {
+                    height,
+                    rows: s
+                        .positions_of(account)
+                        .into_iter()
+                        .map(|(market, size_lots, entry_cost)| PositionRow {
+                            market,
+                            size_lots,
+                            entry_cost,
+                            mark_ticks: s.mark(market),
+                        })
+                        .collect(),
+                    equity: m.equity,
+                    initial: m.initial,
+                    maintenance: m.maintenance,
+                }
+            }
             Request::Auth { .. } => Response::Denied("already authenticated".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use td_node::{AccountEvent, Event};
+
+    use super::*;
+
+    fn waiting(account: AccountId, reason: Deferral) -> AccountEvent {
+        AccountEvent {
+            account,
+            event: Event::Waiting { reason },
+        }
+    }
+
+    fn rows(index: &FillIndex, account: AccountId) -> Vec<(Height, Event)> {
+        index
+            .activity_after(account, 0, 100)
+            .0
+            .iter()
+            .map(|r| (r.height, r.event))
+            .collect()
+    }
+
+    /// A wait is recorded when it starts or its reason changes, and again
+    /// if it starts after a block without one.
+    #[test]
+    fn waits_are_recorded_when_they_start_or_change() {
+        let mut ix = FillIndex::new(100);
+        let payout = AccountEvent {
+            account: 1,
+            event: Event::InsurancePayout { amount: 5 },
+        };
+        ix.record_events(10, &[waiting(1, Deferral::Stale), waiting(2, Deferral::Cap)]);
+        ix.record_events(11, &[waiting(1, Deferral::Stale), waiting(2, Deferral::Cap)]);
+        ix.record_events(12, &[waiting(1, Deferral::NoLiquidity), waiting(2, Deferral::Cap)]);
+        ix.record_events(13, &[payout]);
+        ix.record_events(14, &[waiting(1, Deferral::NoLiquidity)]);
+        ix.record_events(15, &[waiting(1, Deferral::NoLiquidity)]);
+        assert_eq!(rows(&ix, 1), [
+            (10, Event::Waiting {
+                reason: Deferral::Stale
+            }),
+            (12, Event::Waiting {
+                reason: Deferral::NoLiquidity
+            }),
+            (13, Event::InsurancePayout { amount: 5 }),
+            (14, Event::Waiting {
+                reason: Deferral::NoLiquidity
+            }),
+        ]);
+        assert_eq!(rows(&ix, 2), [(10, Event::Waiting { reason: Deferral::Cap })]);
+        // Each account's rows are numbered from 1.
+        assert_eq!(ix.activity_after(1, 2, 100).0[0].seq, 3);
     }
 }
