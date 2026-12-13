@@ -205,6 +205,7 @@ pub struct Resting {
     pub seq: u64,
 }
 
+#[derive(Clone)]
 pub struct Book {
     market: MarketId,
     fees: Fees,

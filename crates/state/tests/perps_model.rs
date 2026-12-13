@@ -16,6 +16,8 @@ mod oracle_ref;
 
 use std::collections::BTreeMap;
 
+mod liquidation_ref;
+
 use detrand::Rng;
 use oracle_ref::RefOracle;
 use state::*;
@@ -71,6 +73,38 @@ fn perp_config(market: u16) -> MarketConfig {
 }
 
 const SEC: u64 = 1_000_000_000;
+
+fn spot_config() -> MarketConfig {
+    MarketConfig {
+        market: SPOT,
+        base_asset: BTC,
+        quote_asset: USDC,
+        tick_size: 1,
+        lot_size: SPOT_LOT,
+        maker_fee_bps: 0,
+        taker_fee_bps: 0,
+        status: MarketStatus::Active,
+    }
+}
+
+/// What the reference liquidation pass needs to know.
+fn liquidation_params() -> liquidation_ref::Params {
+    liquidation_ref::Params {
+        settlement: USDC,
+        perps: PERPS
+            .iter()
+            .map(|&m| {
+                (m, (perp_config(m), PerpRisk {
+                    tiers: tiers(),
+                    liquidation_fee_bps: 100,
+                }))
+            })
+            .collect(),
+        spots: BTreeMap::from([(SPOT, spot_config())]),
+        collateral: BTreeMap::from([(BTC, (SPOT, HAIRCUT))]),
+        cap: DEFAULT_LIQUIDATION_CAP,
+    }
+}
 
 /// Three sources, two of which must be fresh; a source may lie or go quiet.
 fn oracle_config(market: u16) -> OracleConfig {
@@ -471,16 +505,7 @@ impl Run {
             haircut_bps: 0,
             price: CollateralPrice::Settlement,
         })));
-        g.push(r.admin(AdminAction::MarketConfig(MarketConfig {
-            market: SPOT,
-            base_asset: BTC,
-            quote_asset: USDC,
-            tick_size: 1,
-            lot_size: SPOT_LOT,
-            maker_fee_bps: 0,
-            taker_fee_bps: 0,
-            status: MarketStatus::Active,
-        })));
+        g.push(r.admin(AdminAction::MarketConfig(spot_config())));
         g.push(r.admin(AdminAction::Collateral(CollateralConfig {
             asset: BTC,
             haircut_bps: HAIRCUT,
@@ -517,14 +542,34 @@ impl Run {
         }
         // One second of BFT time per block.
         let now = self.h * SEC;
-        let out = self
-            .s
-            .apply(&InputBlock {
-                height: self.h,
-                time_ns: now,
-                inputs: inputs.clone(),
-            })
-            .unwrap();
+        let block = InputBlock {
+            height: self.h,
+            time_ns: now,
+            inputs: inputs.clone(),
+        };
+        let before = self.s.clone();
+        let out = self.s.apply(&block).unwrap();
+        let got: Vec<Effect> = out
+            .outcomes
+            .iter()
+            .filter(|o| o.index == BLOCK_LEVEL)
+            .flat_map(|o| o.effects.clone())
+            .collect();
+        // When the pass did anything, the reference pass, from the state the
+        // pass started from (the same block with the pass left out), must
+        // record exactly the same effects and leave exactly the same
+        // balances. When it did nothing, the check below that no account is
+        // left below maintenance without a deferral covers it.
+        if !got.is_empty() {
+            let mut before_pass = before;
+            before_pass.skip_liquidation(true);
+            before_pass.apply(&block).unwrap();
+            let params = liquidation_params();
+            let (want, ledger) = liquidation_ref::Ledger::new(&params, &before_pass, self.h).run();
+            assert_eq!(got, want, "liquidation pass, height {}", self.h);
+            ledger.check(&self.s);
+            self.count("liquidation pass checked against the reference");
+        }
         for rec in out.outcomes.iter().filter(|o| o.index != BLOCK_LEVEL) {
             if let Input::Oracle(o) = &inputs[rec.index as usize] {
                 if o.market == SPOT {

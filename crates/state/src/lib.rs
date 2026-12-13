@@ -72,6 +72,7 @@ struct Account {
     channels: u16,
 }
 
+#[derive(Clone)]
 struct Market {
     config: MarketConfig,
     book: Book,
@@ -158,6 +159,9 @@ const DEFAULT_POLICY: ChannelPolicy = ChannelPolicy {
     max_per_account: 16,
 };
 
+/// Cloneable for tests that compare against a reference; a replica never
+/// needs to.
+#[derive(Clone)]
 pub struct State {
     height: Height,
     accounts: Vec<Account>,
@@ -198,6 +202,9 @@ pub struct State {
     net_deposits: BTreeMap<AssetId, u128>,
     /// Most liquidation orders a block may place.
     liquidation_cap: u32,
+    /// Tests only: leave out the liquidation pass, to see the state it starts from.
+    #[cfg(feature = "test-hooks")]
+    skip_liquidation: bool,
 }
 
 impl Default for State {
@@ -245,6 +252,8 @@ impl State {
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
+            #[cfg(feature = "test-hooks")]
+            skip_liquidation: false,
         }
     }
 
@@ -336,6 +345,23 @@ impl State {
         self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
     }
 
+    /// Tests only: whether `apply` leaves out the liquidation pass, so a test
+    /// can see the state the pass starts from (and run a reference on it).
+    #[cfg(feature = "test-hooks")]
+    pub fn skip_liquidation(&mut self, skip: bool) {
+        self.skip_liquidation = skip;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn liquidation_skipped(&self) -> bool {
+        self.skip_liquidation
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn liquidation_skipped(&self) -> bool {
+        false
+    }
+
     /// The insurance fund's free settlement-asset balance: what it can pay
     /// out to cover deficits.
     pub fn insurance_fund(&self) -> u128 {
@@ -414,7 +440,9 @@ impl State {
         self.aggregate_oracles(block.time_ns);
         // Liquidation runs against the marks just set.
         let mut liquidations = Vec::new();
-        self.liquidate(h, &mut liquidations);
+        if !self.liquidation_skipped() {
+            self.liquidate(h, &mut liquidations);
+        }
         if !liquidations.is_empty() {
             outcomes.push(OutcomeRecord {
                 index: BLOCK_LEVEL,

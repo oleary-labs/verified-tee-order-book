@@ -186,6 +186,11 @@ impl State {
             defer(fx, reason);
             return Done::Finished;
         }
+        // An account the cap stops is left untouched, orders and all.
+        if budget.left == 0 {
+            defer(fx, Deferral::Cap);
+            return Done::Capped;
+        }
         self.cancel_orders(account, fx);
         // Markets where the book couldn't fill a closing order this block.
         let mut dry: BTreeSet<MarketId> = BTreeSet::new();
@@ -288,29 +293,26 @@ impl State {
         } else {
             m.equity
         };
-        let q = qty as i128;
-        let cap = MAX_PERP_PRICE_TICKS as u128 + 1;
+        // Solved exactly, in ticks, with one rounding: up for a seller (it
+        // may not accept less), down for a buyer (it may not pay more).
+        let q = qty as u128;
+        let max = MAX_PERP_PRICE_TICKS as u128;
         let (side, limit) = if s.size > 0 {
-            let need = q * per_lot as i128 - equity;
-            let per_tick = (q as u128) * tick;
-            let ticks = if need <= 0 {
-                1
-            } else {
-                (need as u128).div_ceil(per_tick).min(cap)
-            };
-            // Divide by (1 − t), rounding up: a seller may not accept less.
+            let need = q as i128 * per_lot as i128 - equity;
             let ticks = match BPS.checked_sub(taker as u128) {
-                Some(d) if d > 0 => (ticks * BPS).div_ceil(d),
-                _ => cap,
+                _ if need <= 0 => 1,
+                Some(d) if d > 0 => ratio(need as u128, q * tick * d, max + 1, true),
+                _ => max,
             };
-            (Side::Ask, ticks.clamp(1, MAX_PERP_PRICE_TICKS as u128) as u64)
+            (Side::Ask, ticks.clamp(1, max) as u64)
         } else {
-            let room = q * per_lot as i128 + equity;
-            let per_tick = (q as u128) * tick;
-            let ticks = if room <= 0 { 0 } else { (room as u128 / per_tick).min(cap) };
-            // Divide by (1 + t), rounding down: a buyer may not pay more.
-            let ticks = ticks * BPS / (BPS + taker as u128);
-            (Side::Bid, ticks.min(MAX_PERP_PRICE_TICKS as u128) as u64)
+            let room = q as i128 * per_lot as i128 + equity;
+            let ticks = if room <= 0 {
+                0
+            } else {
+                ratio(room as u128, q * tick * (BPS + taker as u128), max + 1, false)
+            };
+            (Side::Bid, ticks.min(max) as u64)
         };
         Some(Close {
             market,
@@ -624,6 +626,17 @@ fn wide(e: i128, m: u128) -> Wide {
     }
 }
 
+/// `amount × BPS / den`, rounded up or down, or `cap` if that's larger.
+/// The product can pass 2^128; the result can't, once capped.
+fn ratio(amount: u128, den: u128, cap: u128, up: bool) -> u128 {
+    let (hi, lo) = mul(amount, BPS);
+    let limit = cap.saturating_mul(den);
+    if hi > 0 || lo >= limit {
+        return cap;
+    }
+    if up { lo.div_ceil(den) } else { lo / den }
+}
+
 /// The full 256-bit product, as `(high, low)`.
 fn mul(a: u128, b: u128) -> (u128, u128) {
     const LO: u128 = u64::MAX as u128;
@@ -659,6 +672,15 @@ mod tests {
                 assert_eq!(wide(x, 5).cmp(&wide(y, 5)), x.cmp(&y));
             }
         }
+    }
+
+    #[test]
+    fn ratios_round_once_and_cap() {
+        // 1,000 × 10,000 / 9,993 = 1,000.70...
+        assert_eq!(ratio(1_000, 9_993, 1 << 41, true), 1_001);
+        assert_eq!(ratio(1_000, 9_993, 1 << 41, false), 1_000);
+        assert_eq!(ratio(u128::MAX, 3, 1 << 41, true), 1 << 41);
+        assert_eq!(ratio(1 << 120, 1, 1 << 41, false), 1 << 41);
     }
 
     #[test]

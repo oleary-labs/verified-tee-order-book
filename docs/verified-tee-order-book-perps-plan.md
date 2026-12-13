@@ -151,7 +151,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P3: Liquidation, insurance fund and ADL
 
-**Status: steps 1–3 done (Dec 12, 2026).** The scan, liquidation into the book, and bankruptcy (insurance coverage, collateral passing to the fund, ADL) are built. Step 4 (gates) and step 5 (measurements) remain. [Progress](../bench/results/perps-p3/results.md).
+**Status: steps 1–4 done (Dec 12, 2026).** The scan, liquidation into the book, and bankruptcy (insurance coverage, collateral passing to the fund, ADL) are built. The correctness gates pass: an independent reference pass, price shocks, replay and restore, and a golden digest across builds. Step 5 (measurements, including the worst-block gate) remains. [Progress](../bench/results/perps-p3/results.md).
 
 **Decisions (Dec 12, 2026).**
 
@@ -160,7 +160,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 3. **Execution:** cancel all the account's orders, spot included (spot locks hold collateral). Then close one market at a time, largest maintenance requirement first, with IOC orders (`OrderId::Liquidation`) limited to the bankruptcy price. Close the least that restores maintenance at the mark, computed directly from the tier table, then recheck. A per-market `liquidation_fee_bps` on the notional filled goes to the insurance fund.
 4. **What the book can't fill:** a solvent account waits for the next block (`NoLiquidity`). A bankrupt one (equity ≤ 0) goes to the insurance fund, then ADL at the bankruptcy price, ranked on demand.
 5. **Insurance fund and cross-collateral debt:** the fund is a reserved account, `INSURANCE_ACCOUNT`, holding the settlement asset. When a bankrupt account is flat but still in debt, its non-settlement collateral passes to the fund at the haircut index price, and the fund takes on that much of the debt. *Refined in implementation:* the fund doesn't pay for the collateral out of its free balance, and fees and top-ups don't repay that debt. Otherwise the fund's free balance goes to collateral it can't sell, and it stops covering deficits (see Bankruptcy below). Converting debt on healthy accounts, and the fund's own seized collateral, stays open.
-6. **Per-block cap:** a fixed count of liquidation orders per block, 4,096 unless the admin sets another (`AdminAction::LiquidationCap`). Accounts past it wait in ranking order, and each deferral is recorded.
+6. **Per-block cap:** a fixed count of liquidation orders per block, 4,096 unless the admin sets another (`AdminAction::LiquidationCap`). Accounts past it wait in ranking order, and each deferral is recorded. *Refined in step 4:* an account the cap stops is left untouched; its orders aren't cancelled.
 
 **Goal.** Find every account below maintenance margin after any mark move and liquidate it within the same block. Start with a full scan; replace it with an index only if the scan misses its budget.
 
@@ -189,7 +189,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
   - **Orders cancelled first:** all the account's resting orders, perp and spot, are cancelled (`CancelReason::Liquidation`). That frees spot locks of collateral; perp orders carry no maintenance.
   - **Which market:** the position with the largest maintenance requirement, then the lowest market ID, among markets the book hasn't run dry in this block.
   - **How much:** the least that brings the account back above maintenance at the mark. Closing at the mark leaves equity unchanged, so with `B` = equity less the other markets' maintenance, keep the largest notional `n` with `maintenance(n) + f·(notional − n) ≤ B`, where `f` is the liquidation fee plus the taker fee. Both sides are piecewise linear, so it's a walk over the brackets (`perp::liquidation_remainder`). The fee is below the first maintenance rate (validated), so closing more always helps.
-  - **Price limit:** IOC no worse than the bankruptcy price for that quantity, net of the taker fee: for a long, `q·p·(1 − t) = q·mark − equity`; for a short, `q·p·(1 + t) = q·mark + equity`. Fills at or better than it can't take equity below zero. Where no price works (a short whose limit rounds to zero), no order is placed.
+  - **Price limit:** IOC no worse than the bankruptcy price for that quantity, net of the taker fee: for a long, `q·p·(1 − t) = q·mark − equity`; for a short, `q·p·(1 + t) = q·mark + equity`. It's solved exactly in ticks, rounded once: up for a seller, down for a buyer. (Step 4 found the first version rounded twice, which with a taker fee could cost a tick.) Fills at or better than it can't take equity below zero. Where no price works (a short whose limit rounds to zero), no order is placed.
   - **Recheck:** after each order the account is re-evaluated. Slippage can leave it short, and then another order closes more. A market where an order filled nothing is skipped for the rest of the block. With no market left, the account waits (`NoLiquidity`), or, if it's flat with negative equity, `Bankrupt` (step 3 handles it).
   - **Fee:** `liquidation_fee_bps` of the notional filled, to the insurance fund. *Refined in implementation:* it's capped at the account's equity above maintenance after the close, not at all remaining equity. With the cruder cap, a close that filled slightly below the mark let the fee take equity to zero; the bankruptcy price then equalled the mark and the rest couldn't close. Once the account is flat, the cap is its whole equity.
   - **Ordering:** by shortfall ratio `(maintenance − equity) / maintenance`, worst first, then account ID. Ratios are compared by cross-multiplying in 256 bits. Accounts in debt with nothing required rank first.
@@ -214,10 +214,11 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 **Gates**
 
-- **No missed liquidations.** Across generated workloads with large price moves, after every block no account is below maintenance margin unless a deferral was recorded. The P1 reference model checks this.
-- **Conservation.** It holds through liquidation, insurance payouts and ADL, including bankruptcy fills.
-- **Bounded worst block.** Under the price-shock profile (P6), the time to apply the worst block stays under the budget below.
-- **Determinism.** Identical liquidation and ADL outcomes across replays, processes and builds.
+- **No missed liquidations.** Across generated workloads with large price moves, after every block no account is below maintenance margin unless a deferral was recorded. The P1 reference model checks this. **Pass** (step 4).
+- **Exact decisions** (added in step 4). A reference pass written from these rules (`state/tests/liquidation_ref`) reruns every block's pass from the state it started from, and must record exactly the same effects and leave exactly the same balances. It searches where `state` solves in closed form, and drives its own copies of the books. **Pass.**
+- **Conservation.** It holds through liquidation, insurance payouts and ADL, including bankruptcy fills. **Pass.**
+- **Bounded worst block.** Under the price-shock profile (P6), the time to apply the worst block stays under the budget below. Step 5.
+- **Determinism.** Identical liquidation and ADL outcomes across replays, processes and builds. **Pass:** replay from scratch and from a snapshot restored before the shock, and a golden digest over four shock scenarios, equal in debug and release builds.
 
 **Measurements**
 

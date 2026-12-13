@@ -12,7 +12,12 @@ book.workspace = true
 merkle.workspace = true
 borsh.workspace = true
 
+[features]
+# Hooks for tests only: never enabled in a build that runs a chain.
+test-hooks = []
+
 [dev-dependencies]
+state = { path = ".", features = ["test-hooks"] }
 detrand.workspace = true
 workload.workspace = true
 adapter.workspace = true

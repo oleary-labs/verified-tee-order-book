@@ -19,6 +19,7 @@ fn random_blocks_never_panic_and_conserve() {
     let mut accepted = 0usize;
     let mut total = 0usize;
     let mut perp_fills = 0usize;
+    let mut liquidation = BTreeMap::<&str, usize>::new();
     for h in 1..=1_500u64 {
         let n = r.below(60) as usize;
         let inputs: Vec<Input> = (0..n)
@@ -32,6 +33,19 @@ fn random_blocks_never_panic_and_conserve() {
             })
             .unwrap();
         accounts = s.account_count() as u32;
+        for rec in out.outcomes.iter().filter(|o| o.index == state::BLOCK_LEVEL) {
+            for e in &rec.effects {
+                let k = match e {
+                    state::Effect::Liquidation { .. } => "closing orders",
+                    state::Effect::LiquidationDeferred { .. } => "deferrals",
+                    state::Effect::Adl { .. } => "deleveragings",
+                    state::Effect::CollateralSeized { .. } => "collateral takeovers",
+                    state::Effect::InsurancePayout { .. } => "payouts",
+                    _ => continue,
+                };
+                *liquidation.entry(k).or_default() += 1;
+            }
+        }
         // Track supply and admin sequence from what was actually accepted.
         for rec in out.outcomes.iter().filter(|o| o.index != state::BLOCK_LEVEL) {
             total += 1;
@@ -58,10 +72,15 @@ fn random_blocks_never_panic_and_conserve() {
         s.audit(&supply);
     }
     println!(
-        "{total} random inputs, {accepted} accepted, {} resting orders, {} channels, {perp_fills} perp fill sides",
+        "{total} random inputs, {accepted} accepted, {} resting orders, {} channels, {perp_fills} perp fill sides, \
+         liquidation {liquidation:?}",
         s.resting_orders(),
         s.open_channels()
     );
     assert!(accepted > total / 10, "too few accepted inputs to be meaningful");
     assert!(perp_fills > 100, "too few perp fills to be meaningful");
+    // The liquidation pass meets these random states too (mostly deferring:
+    // garbage prices leave markets stale or books empty). The model and
+    // shock tests check its decisions.
+    assert!(!liquidation.is_empty(), "the liquidation pass never ran into an account");
 }

@@ -3393,6 +3393,7 @@ dependencies = [
  "detrand",
  "merkle",
  "replay",
+ "state",
  "types",
  "workload",
 ]
