@@ -233,7 +233,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P4: Funding
 
-**Status: steps 1–2 of 5 done (Dec 13, 2026).** The funding config, premium sampling, the tick, lazy settlement and pending funding in every margin path are built. Outputs, gates and measurements remain. [Progress](../bench/results/perps-p4/results.md).
+**Status: steps 1–3 of 5 done (Dec 13, 2026).** The funding config, premium sampling, the tick, lazy settlement, pending funding in every margin path, and the outputs (account events, `Positions`, the devnet) are built. Gates and measurements remain. [Progress](../bench/results/perps-p4/results.md).
 
 **Decisions (Dec 13, 2026).**
 

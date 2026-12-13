@@ -74,6 +74,9 @@ pub struct PositionRow {
     pub entry_cost: i128,
     /// The market's mark, if it has one.
     pub mark_ticks: Option<u64>,
+    /// Funding owed (negative) or due since the position last changed;
+    /// it counts in equity, and is paid when the position next changes.
+    pub pending_funding: i128,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]

@@ -324,6 +324,14 @@ impl State {
             .collect()
     }
 
+    /// What an account's position in a perp market owes (negative) or is
+    /// owed in funding since it was last settled.
+    pub fn pending_funding(&self, account: AccountId, market: MarketId) -> i128 {
+        self.slots
+            .get(&(account, market))
+            .map_or(0, |s| funding::pending(s, self.funding_index(market)))
+    }
+
     /// An account's perps cash: zero or a debt.
     pub fn cash(&self, account: AccountId) -> i128 {
         self.cash.get(&account).copied().unwrap_or(0)

@@ -220,7 +220,10 @@ fn an_account_sees_its_positions_and_margin() {
         let (positions, margin, marks) = s.view.with_replica(|r| {
             let st = r.state();
             let positions = st.positions_of(account);
-            let marks: Vec<_> = positions.iter().map(|p| st.mark(p.0)).collect();
+            let marks: Vec<_> = positions
+                .iter()
+                .map(|p| (st.mark(p.0), st.pending_funding(account, p.0)))
+                .collect();
             ((positions, st.margin(account), marks), None)
         });
         match c.request(&Request::Positions).unwrap() {
@@ -234,7 +237,7 @@ fn an_account_sees_its_positions_and_margin() {
                 assert_eq!(h, height);
                 let got: Vec<_> = rows
                     .iter()
-                    .map(|r| ((r.market, r.size_lots, r.entry_cost), r.mark_ticks))
+                    .map(|r| ((r.market, r.size_lots, r.entry_cost), (r.mark_ticks, r.pending_funding)))
                     .collect();
                 let want: Vec<_> = positions.iter().copied().zip(marks).collect();
                 assert_eq!(got, want, "account {account} positions");

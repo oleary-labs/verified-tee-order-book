@@ -1,13 +1,13 @@
 # Perps P4 progress: funding
 
-Dec 2026. In progress: steps 1–2 of 5 are done. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
+Dec 2026. In progress: steps 1–3 of 5 are done. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
 
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Types and the tick: `FundingConfig` and its admin action, per-market funding state, premium sampling, the tick in `apply`'s order, the `Funding` leaf and snapshots | **Done** |
 | 2 | Settlement and equity: each position's recorded index, settling before every change to a position, pending funding in every margin path | **Done** |
-| 3 | Outputs: account events, pending funding in `Positions`, the devnet config | Next |
-| 4 | Gates: a reference model that settles every position at every interval, conservation, the liquidation reference and model with funding, scenarios | |
+| 3 | Outputs: account events, pending funding in `Positions`, the devnet config | **Done** |
+| 4 | Gates: a reference model that settles every position at every interval, conservation, the liquidation reference and model with funding, scenarios | Next |
 | 5 | Measurements: a tick's cost against positions, the worst block with a tick | |
 
 ## What steps 1–2 built
@@ -21,6 +21,13 @@ The code is in `crates/state/src/funding.rs`; its module comment describes the r
 - **Settlement:** `State::settle_funding` runs before every change to a position: both sides of every perp fill (closing orders included) and both sides of ADL. It pays the pending amount as a transfer with the protocol account and records `FundingSettled`. A position opening from flat records the current index, so it owes nothing for earlier intervals; a debug assertion checks every fill finds its position settled.
 - **Equity:** pending funding counts in `State::margin` (order checks, withdrawals) and in the liquidation scan's ordered walk, so it reaches the bankruptcy price and ADL scores too. It's computed from the position as it stands, which is what settles.
 - **Encoding:** the `Funding` leaf (config, index, premium sum and count, last interval, last rate); the `Position` leaf adds the recorded index once nonzero, so positions in markets without funding encode as before; the protocol account may hold a cash debt (the pool can pay out before collecting). Restore decodes and cross-checks all three.
+
+## What step 3 built
+
+- **Account events:** `td_node::Event::FundingSettled { market, amount }`, for every `FundingSettled` effect: during an input's fills (maker and taker alike, so a maker learns of funding settled when its resting order fills) and during end-of-block work (liquidation closes, ADL). Unit-tested.
+- **`Positions`:** each row adds `pending_funding`, from the new `State::pending_funding(account, market)`; the session test checks it against the replica's.
+- **The devnet:** both perps fund every 60 s (0.01% interest a minute, the rate capped at 0.3%, the premium measured on a 20-lot fill). The UI's positions table shows the funding due, and activity shows funding paid or received.
+- **Checked on a local devnet:** a UI account bought 5 BTC-PERP lots (about 300,000 of notional). Its funding due went to −31 after the first minute and −61 after the second: 0.01% is 30 a minute, rounded up for a payer, plus the premium. Selling 1 lot settled it: "funding in market 4: paid 61" in its activity, the position at 4 lots with nothing due, and the three TDs on one digest. All four devnet process tests pass with the new genesis.
 
 ### Changed from the plan
 

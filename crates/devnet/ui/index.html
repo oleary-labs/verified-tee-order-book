@@ -75,7 +75,7 @@
     <div class="scroll" style="max-height:170px"><table><thead><tr><th>height</th><th>order</th><th>result</th></tr></thead><tbody id="activity"></tbody></table></div>
     <div id="posbox" style="display:none">
       <h2 style="margin-top:12px">Positions <span class="dim" id="margin"></span></h2>
-      <table><thead><tr><th>market</th><th>size</th><th>entry cost</th><th>mark</th></tr></thead><tbody id="positions"></tbody></table>
+      <table><thead><tr><th>market</th><th>size</th><th>entry cost</th><th>mark</th><th>funding due</th></tr></thead><tbody id="positions"></tbody></table>
     </div>
     <h2 style="margin-top:12px">Balances</h2>
     <table><thead><tr><th>asset</th><th>free</th><th>locked</th></tr></thead><tbody id="bal"></tbody></table>
@@ -188,7 +188,7 @@ function render(s) {
   const pos = a.positions || [];
   $("posbox").style.display = pos.length ? "" : "none";
   $("margin").textContent = pos.length ? `equity ${fmt(a.equity)} · maintenance ${fmt(a.maintenance)}` : "";
-  $("positions").innerHTML = pos.map(p => `<tr><td>${s.markets[p.market]?.name ?? p.market}</td><td class="${p.size > 0 ? "bid" : "ask"}">${p.size}</td><td>${fmt(p.entry)}</td><td>${p.mark ?? "–"}</td></tr>`).join("");
+  $("positions").innerHTML = pos.map(p => `<tr><td>${s.markets[p.market]?.name ?? p.market}</td><td class="${p.size > 0 ? "bid" : "ask"}">${p.size}</td><td>${fmt(p.entry)}</td><td>${p.mark ?? "–"}</td><td class="${Number(p.funding) < 0 ? "ask" : "bid"}">${fmt(p.funding)}</td></tr>`).join("");
   const latest = (a.activity || []).find(x => x.text === undefined && sent[x.id]);
   if (latest && $("msg").textContent.includes("waiting") && $("msg").textContent.includes(sent[latest.id])) {
     $("msg").innerHTML = `${sent[latest.id]}: ${describe(latest)}`;

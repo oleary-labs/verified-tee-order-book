@@ -265,6 +265,7 @@ impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
                             size_lots,
                             entry_cost,
                             mark_ticks: s.mark(market),
+                            pending_funding: s.pending_funding(account, market),
                         })
                         .collect(),
                     equity: m.equity,

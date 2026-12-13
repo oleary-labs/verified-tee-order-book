@@ -12,7 +12,7 @@ use types::account::RegisterAccount;
 use types::hash::{Domain, hash_parts};
 use types::system::{
     AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus,
-    NotaryInfo, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
+    FundingConfig, NotaryInfo, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 use types::{ChainId, ProducerId, PublicKey};
 
@@ -76,6 +76,8 @@ pub const HUMAN_USDC: u64 = 1_000_000;
 pub const INSURANCE_SEED: u64 = 10_000_000;
 /// The oracle stops counting a source after this long without a quote.
 pub const ORACLE_MAX_AGE_NS: u64 = 10_000_000_000;
+/// Perps fund every minute, so it shows in the UI (venues use 8 hours).
+pub const FUNDING_INTERVAL_NS: u64 = 60_000_000_000;
 
 #[derive(Clone, Debug)]
 pub struct Devnet {
@@ -579,6 +581,15 @@ impl Devnet {
                 future_tolerance_ns: 5_000_000_000,
                 max_move_bps: 0,
                 ema_blocks: 30,
+            })));
+            // 0.01% interest a minute, the rate capped at 0.3%, and the
+            // premium measured on a 20-lot fill.
+            v.push(admin(AdminAction::FundingConfig(FundingConfig {
+                market: m,
+                interval_ns: FUNDING_INTERVAL_NS,
+                interest_ppb: 100_000,
+                cap_ppb: 3_000_000,
+                impact_notional: 20 * self.start_mid(m) as u128,
             })));
         }
         v.push(admin(AdminAction::ChannelPolicy(ChannelPolicy {

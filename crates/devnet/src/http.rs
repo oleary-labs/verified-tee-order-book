@@ -242,6 +242,7 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
             }).collect::<Vec<_>>(),
             "positions": a.positions.iter().map(|p| json!({
                 "market": p.market, "size": p.size_lots, "entry": p.entry_cost.to_string(), "mark": p.mark_ticks,
+                "funding": p.pending_funding.to_string(),
             })).collect::<Vec<_>>(),
             "equity": a.margin.0.to_string(),
             "maintenance": a.margin.1.to_string(),
@@ -313,5 +314,8 @@ fn describe(e: &td_node::Event) -> String {
         Event::InsurancePayout { amount } => format!("insurance fund covered {amount}"),
         Event::Waiting { reason } => format!("below maintenance, waiting: {reason:?}"),
         Event::ChannelClosed { channel, end } => format!("channel {channel} closed ({end:?})"),
+        Event::FundingSettled { market, amount } => {
+            format!("funding in market {market}: {} {}", if amount < 0 { "paid" } else { "received" }, amount.unsigned_abs())
+        }
     }
 }

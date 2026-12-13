@@ -3,6 +3,7 @@
 //!
 //! - **Per input:** the result of each order and account operation, for the
 //!   account that submitted it.
+//! - **Funding settled** on a position as it changed, wherever that was.
 //! - **Block-level work:** one event per effect that names an account.
 //!   Channel collection before the inputs closes expired and idle channels;
 //!   the liquidation pass after them places closing orders, cancels orders,
@@ -95,6 +96,9 @@ pub enum Event {
     Waiting { reason: Deferral },
     /// One of the account's channels closed during channel collection.
     ChannelClosed { channel: ChannelId, end: ChannelEnd },
+    /// Funding owed (negative) or due on a position was paid, as the
+    /// position changed: before a fill, a liquidation close or ADL.
+    FundingSettled { market: MarketId, amount: i128 },
 }
 
 /// Every account event in a block, in the order of the outcome records:
@@ -116,8 +120,21 @@ pub fn account_events(block: &InputBlock, outcomes: &[OutcomeRecord]) -> Vec<Acc
                 event: Event::Order(o),
             });
         }
+        // Funding settled by this input's fills, for maker and taker alike.
+        funding_events(&rec.effects, &mut v);
     }
     v
+}
+
+fn funding_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
+    for e in effects {
+        if let Effect::FundingSettled { market, account, amount } = *e {
+            v.push(AccountEvent {
+                account,
+                event: Event::FundingSettled { market, amount },
+            });
+        }
+    }
 }
 
 fn order_outcome(input: &Input, status: Status, effects: &[Effect]) -> Option<OrderOutcome> {
@@ -177,6 +194,7 @@ fn order_outcome(input: &Input, status: Status, effects: &[Effect]) -> Option<Or
 
 /// One event per effect of block-level work that names an account.
 fn block_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
+    funding_events(effects, v);
     let mut push = |account, event| v.push(AccountEvent { account, event });
     for e in effects {
         match *e {
@@ -439,6 +457,40 @@ mod tests {
             (6, Event::Waiting {
                 reason: Deferral::Stale,
             }),
+        ]);
+    }
+
+    /// Funding settled while an input's fills change positions reaches both
+    /// accounts, maker and taker; so does funding settled during ADL.
+    #[test]
+    fn funding_settled_reaches_each_account() {
+        let block = InputBlock {
+            height: 3,
+            time_ns: 0,
+            inputs: vec![place(4, 1)],
+        };
+        let settled = |account, amount| Effect::FundingSettled {
+            market: PERP,
+            account,
+            amount,
+        };
+        let outcomes = vec![
+            OutcomeRecord {
+                index: 0,
+                status: Status::Accepted,
+                effects: vec![settled(4, -14), settled(9, 13)],
+            },
+            block_level(vec![settled(1, 5)]),
+        ];
+        let got: Vec<(AccountId, Event)> = account_events(&block, &outcomes)
+            .into_iter()
+            .filter(|e| !matches!(e.event, Event::Order(_)))
+            .map(|e| (e.account, e.event))
+            .collect();
+        assert_eq!(got, [
+            (4, Event::FundingSettled { market: PERP, amount: -14 }),
+            (9, Event::FundingSettled { market: PERP, amount: 13 }),
+            (1, Event::FundingSettled { market: PERP, amount: 5 }),
         ]);
     }
 
