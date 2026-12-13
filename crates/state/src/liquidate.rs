@@ -18,8 +18,18 @@
 //!   the bankruptcy price (where the account's equity would reach zero).
 //!   A fee on what fills goes to the insurance fund, capped so it never
 //!   takes the account back below maintenance.
-//! - **Fixed point:** the makers those orders filled against are rechecked,
-//!   and liquidated in turn, until no account is found.
+//! - **Bankruptcy:** an account at or below zero equity may fill past its
+//!   own bankruptcy price, by as much as the insurance fund holds. What the
+//!   book still can't take is auto-deleveraged: opposing positions, ranked
+//!   by profit ratio × effective leverage, are reduced against it at the
+//!   mark, or past the mark by what the fund can't cover. Once flat, its
+//!   remaining collateral passes to the fund at its haircut index value,
+//!   and the fund takes on that much of its debt, backed by the collateral.
+//!   Then the fund covers any deficit from its free balance. What's left is
+//!   bad debt, recorded.
+//! - **Fixed point:** the makers those orders filled against, and the
+//!   positions deleveraged, are rechecked, and liquidated in turn, until no
+//!   account is found.
 //!
 //! Every account's outcome is recorded: its closing orders, or why it waits.
 
@@ -29,10 +39,10 @@ use std::collections::BTreeSet;
 use book::{Event, NewOrder, OrderRef};
 use types::order::{OrderId, OrderKind, Side, Stp};
 use types::system::{CollateralPrice, MarketStatus};
-use types::{AccountId, Height, MarketId};
+use types::{AccountId, AssetId, Height, MarketId};
 
 use crate::outcome::{Deferral, Effect, OrderKey};
-use crate::perp::{MAX_PERP_PRICE_TICKS, Margin, Rate, liquidation_remainder, requirement};
+use crate::perp::{MAX_PERP_PRICE_TICKS, Margin, Rate, collateral_value, liquidation_remainder, requirement};
 use crate::{Leaf, State, side_byte};
 
 /// Holds the insurance fund: liquidation fees in, bankruptcy losses out.
@@ -185,12 +195,12 @@ impl State {
                 return Done::Finished;
             }
             let Some(close) = self.next_close(account, &m, &dry) else {
-                let flat = self
-                    .slots
-                    .range((account, 0)..=(account, MarketId::MAX))
-                    .all(|(_, s)| s.size == 0);
-                defer(fx, if flat { Deferral::Bankrupt } else { Deferral::NoLiquidity });
-                return Done::Finished;
+                if m.equity > 0 {
+                    // Solvent: the book may refill by the next block.
+                    defer(fx, Deferral::NoLiquidity);
+                    return Done::Finished;
+                }
+                return self.resolve_bankruptcy(account, budget, touched, fx);
             };
             if close.limit == 0 {
                 // No price can close it without passing the bankruptcy price.
@@ -271,10 +281,17 @@ impl State {
         // it leaves equity at zero with everything else at the mark.
         //   long:  qty × p × (1 − t) = qty × mark − equity
         //   short: qty × p × (1 + t) = qty × mark + equity
+        // A bankrupt account (equity ≤ 0, so it closes everything) may go
+        // past its own by what the insurance fund holds.
+        let equity = if m.equity <= 0 {
+            m.equity + self.fund_free() as i128
+        } else {
+            m.equity
+        };
         let q = qty as i128;
         let cap = MAX_PERP_PRICE_TICKS as u128 + 1;
         let (side, limit) = if s.size > 0 {
-            let need = q * per_lot as i128 - m.equity;
+            let need = q * per_lot as i128 - equity;
             let per_tick = (q as u128) * tick;
             let ticks = if need <= 0 {
                 1
@@ -288,7 +305,7 @@ impl State {
             };
             (Side::Ask, ticks.clamp(1, MAX_PERP_PRICE_TICKS as u128) as u64)
         } else {
-            let room = q * per_lot as i128 + m.equity;
+            let room = q * per_lot as i128 + equity;
             let per_tick = (q as u128) * tick;
             let ticks = if room <= 0 { 0 } else { (room as u128 / per_tick).min(cap) };
             // Divide by (1 + t), rounding down: a buyer may not pay more.
@@ -354,7 +371,6 @@ impl State {
             let settlement = self.settlement.expect("perps need a settlement asset");
             self.cash_delta(account, -(fee as i128));
             self.credit(INSURANCE_ACCOUNT, settlement, fee);
-            self.dirty.insert(Leaf::Balance(INSURANCE_ACCOUNT, settlement));
         }
         fx.push(Effect::Liquidation {
             market: close.market,
@@ -367,6 +383,214 @@ impl State {
             fee,
         });
         filled
+    }
+
+    /// The insurance fund's free settlement balance: what it can pay out.
+    fn fund_free(&self) -> u128 {
+        self.settlement
+            .map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
+    }
+
+    /// A bankrupt account the book can't close further: deleverage what's
+    /// left, take its collateral against its debt, and cover its deficit
+    /// from the fund as far as the fund allows.
+    fn resolve_bankruptcy(
+        &mut self,
+        account: AccountId,
+        budget: &mut Budget,
+        touched: &mut BTreeSet<AccountId>,
+        fx: &mut Vec<Effect>,
+    ) -> Done {
+        let none = BTreeSet::new();
+        loop {
+            let m = self.margin(account);
+            // Largest maintenance first, as for closing orders.
+            let Some(close) = self.next_close(account, &m, &none) else {
+                break;
+            };
+            if budget.left == 0 {
+                fx.push(Effect::LiquidationDeferred {
+                    account,
+                    reason: Deferral::Cap,
+                });
+                return Done::Capped;
+            }
+            budget.left -= 1;
+            self.deleverage(account, close.market, &m, touched, fx);
+        }
+        self.seize_collateral(account, fx);
+        let deficit = self.margin(account).equity;
+        if deficit < 0 {
+            let pay = deficit.unsigned_abs().min(self.fund_free());
+            if pay > 0 {
+                let settlement = self.settlement.expect("perps need a settlement asset");
+                self.debit_free(INSURANCE_ACCOUNT, settlement, pay);
+                self.cash_delta(account, pay as i128);
+                fx.push(Effect::InsurancePayout { account, amount: pay });
+            }
+            if pay < deficit.unsigned_abs() {
+                fx.push(Effect::LiquidationDeferred {
+                    account,
+                    reason: Deferral::Bankrupt,
+                });
+            }
+        }
+        Done::Finished
+    }
+
+    /// Closes a bankrupt account's whole position in `market` against
+    /// opposing positions, highest profit ratio × effective leverage first,
+    /// then account ID. The price is the mark if the fund can cover the
+    /// account's deficit, and otherwise the price at which the account's
+    /// equity plus the whole fund reaches zero: the opposing holders bear the
+    /// rest. Rounded in the fund's favour.
+    fn deleverage(
+        &mut self,
+        account: AccountId,
+        market: MarketId,
+        m: &Margin,
+        touched: &mut BTreeSet<AccountId>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let s = self.slots[&(account, market)];
+        let mk = &self.markets[&market];
+        let tick = mk.config.tick_size as u128;
+        let mark = mk.mark().expect("checked not stale") as u128 * tick;
+        let max = MAX_PERP_PRICE_TICKS as u128 * tick;
+        let q = s.size.unsigned_abs() as i128;
+        let backing = m.equity + self.fund_free() as i128;
+        let long = s.size > 0;
+        let price = if long {
+            // q × p = q × mark − backing, at least the mark.
+            let need = q * mark as i128 - backing;
+            let p = if need <= 0 { 0 } else { (need as u128).div_ceil(q as u128) };
+            p.max(mark).min(max)
+        } else {
+            // q × p = q × mark + backing, at most the mark.
+            let room = q * mark as i128 + backing;
+            let p = if room <= 0 { 0 } else { room as u128 / q as u128 };
+            p.min(mark)
+        };
+        let mut left = s.size.unsigned_abs();
+        for (other, size) in self.adl_ranking(market, account, long) {
+            if left == 0 {
+                break;
+            }
+            let qty = left.min(size);
+            left -= qty;
+            for (who, buy) in [(account, !long), (other, long)] {
+                let realized = self.perp_fill(who, market, buy, qty, price);
+                self.cash_delta(who, realized);
+                let slot = self.slots[&(who, market)];
+                if slot.is_empty() {
+                    self.slots.remove(&(who, market));
+                }
+                if who == account {
+                    fx.push(Effect::Adl {
+                        market,
+                        bankrupt: account,
+                        account: other,
+                        qty_lots: qty,
+                        price,
+                    });
+                }
+                fx.push(Effect::Position {
+                    market,
+                    account: who,
+                    size: slot.size,
+                    realized,
+                });
+            }
+            touched.insert(other);
+        }
+        assert_eq!(left, 0, "open interest balances, so the other side covers it");
+    }
+
+    /// The positions opposing a bankrupt long (if `long`) or short in
+    /// `market`, with their sizes, in ADL order: profit ratio (unrealized
+    /// P&L over entry cost) × effective leverage (notional over account
+    /// equity), highest first, then account ID. Both factors are in bps and
+    /// saturate; an account at or below zero equity counts as infinitely
+    /// leveraged. A scan of every position, run only when ADL triggers.
+    fn adl_ranking(&self, market: MarketId, bankrupt: AccountId, long: bool) -> Vec<(AccountId, u64)> {
+        let mk = &self.markets[&market];
+        let per_lot = mk.mark().expect("checked not stale") as u128 * mk.config.tick_size as u128;
+        let mut ranked: Vec<(u128, AccountId, u64)> = self
+            .slots
+            .iter()
+            .filter(|&(&(a, id), s)| id == market && a != bankrupt && s.size != 0 && (s.size > 0) != long)
+            .map(|(&(a, _), s)| {
+                let unrealized = s.unrealized(per_lot);
+                let cost = s.cost.unsigned_abs();
+                let profit = if unrealized > 0 && cost > 0 {
+                    (unrealized as u128).saturating_mul(BPS) / cost
+                } else {
+                    0
+                };
+                let notional = s.size.unsigned_abs() as u128 * per_lot;
+                let equity = self.margin(a).equity;
+                let leverage = if equity <= 0 {
+                    u128::MAX
+                } else {
+                    notional.saturating_mul(BPS) / equity as u128
+                };
+                (profit.saturating_mul(leverage), a, s.size.unsigned_abs())
+            })
+            .collect();
+        ranked.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+        ranked.into_iter().map(|(_, a, size)| (a, size)).collect()
+    }
+
+    /// A flat bankrupt account's collateral other than the settlement asset
+    /// passes to the insurance fund at its haircut index value, as much as
+    /// its debt needs, in asset order. The fund takes on that much of the
+    /// account's debt, backed by what it took, and keeps its free balance
+    /// for covering deficits. So the fund may hold a free balance and a
+    /// debt at once: fees and top-ups add to the free balance and never
+    /// repay the debt, which waits for the collateral to be converted.
+    fn seize_collateral(&mut self, account: AccountId, fx: &mut Vec<Effect>) {
+        let assets: Vec<AssetId> = self.collateral.keys().copied().collect();
+        for asset in assets {
+            let debt = self.cash(account).unsigned_abs();
+            if debt == 0 {
+                return;
+            }
+            let CollateralPrice::Market(id) = self.collateral[&asset].price else {
+                continue;
+            };
+            let free = self.balances.get(&(account, asset)).map_or(0, |b| b.free);
+            let haircut = self.collateral[&asset].haircut_bps;
+            let mk = &self.markets[&id];
+            let (tick, lot) = (mk.config.tick_size, mk.config.lot_size);
+            let Some(index) = mk.index() else { continue };
+            let all = collateral_value(free, index, tick, lot, haircut);
+            if all == 0 {
+                continue;
+            }
+            // Only what the debt needs, rounded up (all of it if the product
+            // would overflow).
+            let amount = match free.checked_mul(debt) {
+                Some(p) if all > debt => p.div_ceil(all).min(free),
+                _ => free,
+            };
+            let value = collateral_value(amount, index, tick, lot, haircut);
+            self.debit_free(account, asset, amount);
+            self.credit(INSURANCE_ACCOUNT, asset, amount);
+            self.cash_delta(account, value as i128);
+            // The fund takes on the debt rather than paying from its free
+            // balance, which it keeps for covering deficits. The debt is
+            // carried until the collateral is converted (not built).
+            if value > 0 {
+                *self.cash.entry(INSURANCE_ACCOUNT).or_default() -= value as i128;
+                self.dirty.insert(Leaf::Margin(INSURANCE_ACCOUNT));
+            }
+            fx.push(Effect::CollateralSeized {
+                account,
+                asset,
+                amount,
+                value,
+            });
+        }
     }
 }
 

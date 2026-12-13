@@ -570,7 +570,9 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     for l in by_ns(Namespace::Margin) {
         let account: AccountId = de(&l.id, "margin ID")?;
         let cash: i128 = de(&l.value, "margin leaf")?;
-        if account as usize >= s.accounts.len() || cash >= 0 {
+        // The insurance fund can owe what it took on with seized collateral.
+        let unknown = account as usize >= s.accounts.len() && account != crate::INSURANCE_ACCOUNT;
+        if unknown || cash >= 0 {
             return Err(malformed("cash for an unknown account, or not a debt"));
         }
         s.cash.insert(account, cash);

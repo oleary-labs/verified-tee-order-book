@@ -336,10 +336,18 @@ impl State {
         self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
     }
 
-    /// The insurance fund's balance, in the settlement asset.
+    /// The insurance fund's free settlement-asset balance: what it can pay
+    /// out to cover deficits.
     pub fn insurance_fund(&self) -> u128 {
         self.settlement
             .map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
+    }
+
+    /// What the insurance fund owes, in the settlement asset, for the
+    /// collateral it took from bankrupt accounts (held as its ordinary
+    /// balances). Repaid only once that collateral is converted.
+    pub fn insurance_debt(&self) -> u128 {
+        self.cash(INSURANCE_ACCOUNT).unsigned_abs()
     }
 
     pub fn liquidation_cap(&self) -> u32 {
@@ -1181,10 +1189,14 @@ impl State {
     }
 
     fn apply_deposit(&mut self, d: &Deposit, fx: &mut Vec<Effect>) -> Result<(), Code> {
-        if d.account as usize >= self.accounts.len() || !self.deposits.insert(d.deposit_id) {
+        // Anyone may top up the insurance fund, in the settlement asset.
+        let to_fund = d.account == INSURANCE_ACCOUNT && self.settlement == Some(d.asset);
+        if (d.account as usize >= self.accounts.len() && !to_fund) || !self.deposits.insert(d.deposit_id) {
             return Err(Code::Invalid);
         }
         self.dirty.insert(Leaf::Deposit(d.deposit_id));
+        // A top-up adds to the fund's free balance, its payout capacity; it
+        // doesn't repay debt the fund took on with seized collateral.
         self.credit(d.account, d.asset, d.amount as u128);
         *self.net_deposits.entry(d.asset).or_default() += d.amount as u128;
         fx.push(Effect::Deposited {

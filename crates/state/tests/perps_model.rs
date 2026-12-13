@@ -350,6 +350,38 @@ impl Model {
                         (maker.account, taker.account)
                     };
                     let price = price_ticks as i128 * Self::tick(market) as i128;
+                    self.fill(market, buyer, seller, qty_lots, price, &mut realized);
+                }
+                // Deleveraging: a fill at a price per lot, against the bankrupt
+                // account's side.
+                Effect::Adl {
+                    market,
+                    bankrupt,
+                    account,
+                    qty_lots,
+                    price,
+                } => {
+                    let long = self.positions[&(bankrupt, market)].0 > 0;
+                    let (buyer, seller) = if long { (account, bankrupt) } else { (bankrupt, account) };
+                    self.fill(market, buyer, seller, qty_lots, price as i128, &mut realized);
+                }
+                Effect::Position {
+                    account,
+                    market,
+                    size,
+                    realized: got,
+                } => {
+                    assert_eq!(realized.remove(&account), Some(got), "realized P&L, account {account}");
+                    assert_eq!(self.positions[&(account, market)].0, size as i128, "size after fill");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// One fill of `qty_lots` at `price` per lot, with the model's own
+    /// average-entry arithmetic; records each side's realized P&L.
+    fn fill(&mut self, market: u16, buyer: u32, seller: u32, qty_lots: u64, price: i128, realized: &mut BTreeMap<u32, i128>) {
                     for (who, sign) in [(buyer, 1i128), (seller, -1)] {
                         let (size, cost) = self.positions.entry((who, market)).or_default();
                         let q = qty_lots as i128;
@@ -370,19 +402,6 @@ impl Model {
                         }
                         realized.insert(who, r);
                     }
-                }
-                Effect::Position {
-                    account,
-                    market,
-                    size,
-                    realized: got,
-                } => {
-                    assert_eq!(realized.remove(&account), Some(got), "realized P&L, account {account}");
-                    assert_eq!(self.positions[&(account, market)].0, size as i128, "size after fill");
-                }
-                _ => {}
-            }
-        }
     }
 }
 
@@ -480,13 +499,22 @@ impl Run {
             g.push(r.deposit(a, USDC, rng.range(500, 8_000)));
             g.push(r.deposit(a, BTC, rng.range(0, 60)));
         }
+        // A seeded insurance fund (topped up in `apply`).
+        g.push(r.deposit(INSURANCE_ACCOUNT, USDC, 50_000));
         r.apply(g);
         (r, rng)
     }
 
     /// Applies one block, updates the model, and checks every account.
-    fn apply(&mut self, inputs: Vec<Input>) -> Vec<OutcomeRecord> {
+    fn apply(&mut self, mut inputs: Vec<Input>) -> Vec<OutcomeRecord> {
         self.h += 1;
+        // The insurance fund is topped up now and then, after the block's
+        // own input, so bankruptcies keep being covered as well as
+        // deleveraged.
+        if self.h.is_multiple_of(2_000) {
+            let top_up = self.deposit(INSURANCE_ACCOUNT, USDC, 20_000);
+            inputs.push(top_up);
+        }
         // One second of BFT time per block.
         let now = self.h * SEC;
         let out = self
@@ -576,6 +604,9 @@ impl Run {
                         reason: CancelReason::Liquidation,
                         ..
                     } => self.count("order cancelled by liquidation"),
+                    Effect::Adl { .. } => self.count("position deleveraged"),
+                    Effect::CollateralSeized { .. } => self.count("collateral seized"),
+                    Effect::InsurancePayout { .. } => self.count("insurance payout"),
                     _ => {}
                 }
             }
@@ -891,5 +922,19 @@ fn margin_matches_the_reference_model() {
         "spot order by a perps account",
     ] {
         assert!(stats.get(k).copied().unwrap_or(0) > 100, "too few: {k}");
+    }
+    // Every liquidation path too.
+    for k in [
+        "liquidation order",
+        "liquidation order unfilled",
+        "liquidation fee charged",
+        "order cancelled by liquidation",
+        "liquidation deferred: stale",
+        "liquidation deferred: no liquidity",
+        "position deleveraged",
+        "collateral seized",
+        "insurance payout",
+    ] {
+        assert!(stats.get(k).copied().unwrap_or(0) > 20, "too few: {k}");
     }
 }

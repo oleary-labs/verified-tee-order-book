@@ -920,3 +920,198 @@ fn liquidations_go_worst_first_up_to_the_cap() {
     // The cap is committed state: a restored replica defers the same way.
     t.check_replay();
 }
+
+/// A bankrupt account (here at −800 after a gap to 880) may fill past its
+/// own bankruptcy price by as much as the insurance fund holds; the fund
+/// then pays the deficit.
+#[test]
+fn the_insurance_fund_backs_a_bankrupt_close() {
+    let mut t = T::new();
+    let seed = t.deposit(INSURANCE_ACCOUNT, USDC, 5_000);
+    assert_eq!(t.block(vec![seed]), [OK]);
+    assert_eq!(t.s.insurance_fund(), 5_000);
+    long_90(&mut t);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 870, 90);
+    assert_eq!(t.block(vec![bid, oracle(PERP, 880)]), [OK, OK]);
+    // Equity −800 plus the fund's 5,000: the whole position may sell down
+    // to (90 × 880 − 4,200) / 90 = 833.3, so 834. It sells at 870.
+    let fx = t.liquidation();
+    assert_eq!(&fx[3..], [
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 90,
+            limit_ticks: 834,
+            filled_lots: 90,
+            fee: 0,
+        },
+        Effect::InsurancePayout {
+            account: 0,
+            amount: 1_700,
+        },
+    ]);
+    // 10,000 − 11,700 realized: the fund pays the 1,700 the account owes.
+    assert_eq!((t.s.position(0, PERP), t.usdc(0), t.s.cash(0)), ((0, 0), 0, 0));
+    assert_eq!(t.s.insurance_fund(), 3_300);
+    t.check_replay();
+}
+
+/// With no bids and too little in the fund, the position is deleveraged
+/// against the opposing holder, past the mark by what the fund can't cover.
+#[test]
+fn adl_closes_what_the_book_and_fund_cannot() {
+    let mut t = T::new();
+    let seed = t.deposit(INSURANCE_ACCOUNT, USDC, 500);
+    assert_eq!(t.block(vec![seed]), [OK]);
+    long_90(&mut t);
+    assert_eq!(t.block(vec![oracle(PERP, 880)]), [OK]);
+    // Equity −800, fund 500: the closing order may go no lower than
+    // (90 × 880 + 300) / 90 = 883.3, so 884, and finds no bids. Account 1's
+    // short is then bought back at 884, not the mark: it bears 360 of the
+    // 800 deficit (plus 60 of rounding), and the fund pays 440.
+    let liq = OrderKey {
+        account: 0,
+        id: OrderId::Liquidation { seq: 0 },
+    };
+    assert_eq!(t.liquidation(), vec![
+        Effect::Cancelled {
+            market: PERP,
+            order: liq,
+            qty_lots: 90,
+            reason: CancelReason::Unfilled,
+        },
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 90,
+            limit_ticks: 884,
+            filled_lots: 0,
+            fee: 0,
+        },
+        Effect::Adl {
+            market: PERP,
+            bankrupt: 0,
+            account: 1,
+            qty_lots: 90,
+            price: 884,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 0,
+            size: 0,
+            realized: -10_440,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 1,
+            size: 0,
+            realized: 10_440,
+        },
+        Effect::InsurancePayout {
+            account: 0,
+            amount: 440,
+        },
+    ]);
+    assert_eq!(t.usdc(1), 20_440);
+    assert_eq!((t.usdc(0), t.s.cash(0)), (0, 0));
+    assert_eq!(t.s.insurance_fund(), 60);
+    assert_eq!(t.s.open_interest(PERP), Some(0));
+    t.check_replay();
+}
+
+/// Account 2, whose only collateral is BTC, is deleveraged to zero equity
+/// and left owing 9,000. Its BTC passes to the fund, which takes on the
+/// debt.
+#[test]
+fn a_bankrupt_accounts_collateral_passes_to_the_fund_with_its_debt() {
+    let mut t = T::new();
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Limit, 1_000, 90);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // At 1,150, account 2 has 9,000 − 13,500 = −4,500, and the fund nothing.
+    assert_eq!(t.block(vec![oracle(PERP, 1_150)]), [OK]);
+    let fx = t.liquidation();
+    assert_eq!(&fx[2..], [
+        Effect::Adl {
+            market: PERP,
+            bankrupt: 2,
+            account: 0,
+            qty_lots: 90,
+            price: 1_100,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 2,
+            size: 0,
+            realized: -9_000,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 0,
+            size: 0,
+            realized: 9_000,
+        },
+        Effect::CollateralSeized {
+            account: 2,
+            asset: BTC,
+            amount: 100,
+            value: 9_000,
+        },
+    ]);
+    assert!(matches!(fx[1], Effect::Liquidation { account: 2, limit_ticks: 1_100, filled_lots: 0, .. }));
+    // Account 2 is clear; the fund holds the BTC and owes the 9,000.
+    assert_eq!((t.s.cash(2), t.s.balance(2, BTC).free), (0, 0));
+    assert_eq!(t.s.balance(INSURANCE_ACCOUNT, BTC).free, 100);
+    assert_eq!((t.s.insurance_fund(), t.s.insurance_debt()), (0, 9_000));
+    // A top-up adds to what the fund can pay out; its debt waits for the
+    // BTC to be converted.
+    let top_up = t.deposit(INSURANCE_ACCOUNT, USDC, 10_000);
+    assert_eq!(t.block(vec![top_up]), [OK]);
+    assert_eq!((t.s.insurance_fund(), t.s.insurance_debt()), (10_000, 9_000));
+    // Only the settlement asset can go to the fund.
+    let wrong = t.deposit(INSURANCE_ACCOUNT, BTC, 1);
+    t.supply.insert(BTC, 100);
+    assert_eq!(t.block(vec![wrong]), [R(Code::Invalid)]);
+    t.check_replay();
+}
+
+/// A flat account whose collateral no longer covers its debt, with nothing
+/// in the fund: the collateral goes to the fund, and the rest is bad debt,
+/// recorded every block it remains.
+#[test]
+fn a_deficit_the_fund_cannot_cover_is_recorded_as_bad_debt() {
+    let mut t = T::new();
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Limit, 1_000, 10);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    // Account 2 buys back at 1,100: a 1,000 loss, owed against its BTC.
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_100, 10);
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Ioc, 1_100, 10);
+    assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
+    assert_eq!(t.s.cash(2), -1_000);
+    // BTC falls to 5: its 100 are worth 450 after the haircut.
+    assert_eq!(t.block(vec![oracle(SPOT, 5)]), [OK]);
+    assert_eq!(t.liquidation(), vec![
+        Effect::CollateralSeized {
+            account: 2,
+            asset: BTC,
+            amount: 100,
+            value: 450,
+        },
+        Effect::LiquidationDeferred {
+            account: 2,
+            reason: Deferral::Bankrupt,
+        },
+    ]);
+    assert_eq!((t.s.cash(2), t.s.insurance_fund(), t.s.insurance_debt()), (-550, 0, 450));
+    assert_eq!(t.block(vec![]), []);
+    assert_eq!(t.liquidation(), vec![Effect::LiquidationDeferred {
+        account: 2,
+        reason: Deferral::Bankrupt,
+    }]);
+    t.check_replay();
+}

@@ -68,7 +68,8 @@ pub enum Deferral {
     Cap,
     /// The book couldn't fill its closing orders within their bankruptcy prices.
     NoLiquidity,
-    /// It has no positions left, and its equity is negative.
+    /// Bankrupt, with a deficit the insurance fund couldn't cover: bad debt,
+    /// left as the account's debt.
     Bankrupt,
 }
 
@@ -187,6 +188,30 @@ pub enum Effect {
     },
     LiquidationCapSet {
         cap: u32,
+    },
+    /// Auto-deleveraging: `account`'s opposing position was reduced by
+    /// `qty_lots` against bankrupt `bankrupt`'s, at `price` quote units per
+    /// lot (the mark, or past it by what the insurance fund couldn't
+    /// cover). Position effects for both follow.
+    Adl {
+        market: MarketId,
+        bankrupt: AccountId,
+        account: AccountId,
+        qty_lots: u64,
+        price: u128,
+    },
+    /// A bankrupt account's collateral passed to the insurance fund at its
+    /// haircut index value, and the fund took on that much of its debt.
+    CollateralSeized {
+        account: AccountId,
+        asset: AssetId,
+        amount: u128,
+        value: u128,
+    },
+    /// The insurance fund covered a bankrupt account's deficit.
+    InsurancePayout {
+        account: AccountId,
+        amount: u128,
     },
 }
 
