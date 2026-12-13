@@ -804,7 +804,7 @@ impl Gateway {
                             side_kind: SideKind::new(
                                 if bid { Side::Bid } else { Side::Ask },
                                 OrderKind::PostOnly,
-                                Stp::CancelTaker,
+                                Stp::CancelMaker,
                             ),
                             price_ticks: price.round().max(1.0) as u64,
                             qty_lots: qty,
@@ -830,7 +830,7 @@ impl Gateway {
                         side_kind: SideKind::new(
                             if bid { Side::Bid } else { Side::Ask },
                             OrderKind::Ioc,
-                            Stp::CancelTaker,
+                            Stp::CancelMaker,
                         ),
                         price_ticks: price.round() as u64,
                         qty_lots: 1 + rand() % 6,

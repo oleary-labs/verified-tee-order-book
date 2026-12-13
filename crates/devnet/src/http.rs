@@ -95,7 +95,7 @@ fn action(name: &str, v: &Value, gw: &Gateway, sup: Option<&Supervisor>) -> Resu
             };
             let body = OrderBody::Place {
                 market: num(v, "market")? as u16,
-                side_kind: SideKind::new(side, kind, Stp::CancelTaker),
+                side_kind: SideKind::new(side, kind, Stp::CancelMaker),
                 price_ticks: num(v, "price")?,
                 qty_lots: num(v, "qty")?,
             };

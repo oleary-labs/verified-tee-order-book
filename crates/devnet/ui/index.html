@@ -107,6 +107,7 @@ const CODES = {
   Decrypt: "couldn't decrypt", Sig: "bad signature", Nonce: "nonce already used", Expired: "expired",
   Context: "market not accepting orders", Funds: "insufficient funds",
   Book: "refused by the book (post-only would cross, or unknown order)", Channel: "channel", Invalid: "invalid",
+  Vault: "the vault can't pay that out yet", ReduceOnly: "reduce-only: nothing to reduce on that side, or not an IOC or market order",
 };
 function describe(a) {
   if (a.status !== "accepted") return `<span class=ask>rejected: ${CODES[a.status] || a.status}</span>`;

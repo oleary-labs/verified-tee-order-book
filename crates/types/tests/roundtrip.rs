@@ -19,7 +19,7 @@ fn arr<const N: usize>(r: &mut Rng) -> [u8; N] {
 
 fn side_kind(r: &mut Rng) -> SideKind {
     loop {
-        if let Some(sk) = SideKind::from_byte(r.below(32) as u8) {
+        if let Some(sk) = SideKind::from_byte(r.below(64) as u8) {
             return sk;
         }
     }
@@ -263,14 +263,17 @@ fn padded_plaintexts_round_trip_and_reject_bad_padding() {
 fn side_kind_rejects_reserved_bits() {
     for b in 0..=255u8 {
         let ok = SideKind::from_byte(b).is_some();
-        assert_eq!(ok, b < 32 && (b >> 3) & 3 != 3, "byte {b:#04x}");
+        // Bit 5 is reduce-only; bits 6 and 7 are reserved.
+        assert_eq!(ok, b < 64 && (b >> 3) & 3 != 3, "byte {b:#04x}");
         if let Some(sk) = SideKind::from_byte(b) {
-            assert_eq!(SideKind::new(sk.side(), sk.kind(), sk.stp()), sk);
+            let plain = SideKind::new(sk.side(), sk.kind(), sk.stp());
+            assert_eq!(if b & 0x20 != 0 { plain.reduce_only() } else { plain }, sk);
+            assert_eq!(sk.is_reduce_only(), b & 0x20 != 0);
         }
     }
     let mut bytes = encode(&samples::signed_order());
     // Place body: account(4) nonce(8) expiry(4) tag(1) market(2), then side_kind.
-    bytes[19] = 0x20;
+    bytes[19] = 0x40;
     assert!(decode::<SignedOrder>(&bytes).is_err());
 }
 

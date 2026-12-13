@@ -71,10 +71,12 @@ impl Gen {
             7 | 8 => OrderKind::Ioc,
             _ => OrderKind::Market,
         };
+        // Cancel-maker is the default (perps plan, P5); the others stay
+        // covered.
         let stp = match r.below(6) {
-            0 => Stp::CancelMaker,
+            0 => Stp::CancelTaker,
             1 => Stp::CancelBoth,
-            _ => Stp::CancelTaker,
+            _ => Stp::CancelMaker,
         };
         let offset = r.below(self.spread) as i64 - (self.spread / 3) as i64;
         let price = match side {

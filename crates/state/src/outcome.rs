@@ -30,6 +30,10 @@ pub enum Code {
     /// A withdrawal of more of a token than the vault holds: another
     /// account's debt in it isn't repaid yet.
     Vault,
+    /// A reduce-only order with no position to reduce on its side, or in a
+    /// spot market, or of a kind that could rest (only IOC and market
+    /// orders may be reduce-only).
+    ReduceOnly,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]

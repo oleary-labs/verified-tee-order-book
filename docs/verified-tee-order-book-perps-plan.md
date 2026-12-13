@@ -267,6 +267,19 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P5: Order features and ordering
 
+**Status: step 1 of 5 done (Dec 13, 2026).** Self-trade prevention defaults to cancel-maker, and reduce-only is built. Triggers, TWAP, the speed bump and measurements remain. [Progress](../bench/results/perps-p5/results.md).
+
+**Decisions (Dec 13, 2026).**
+
+1. **Self-trade prevention:** every order already carries its mode, and the book implements all three. Cancel-maker becomes the default where orders are built (the client helpers, and the devnet's gateway, bots and UI) and in the design doc. The seeded test corpora (adapter, workload) keep theirs, since their golden digests pin them.
+2. **Reduce-only:** a spare bit in `side_kind`, so envelopes don't grow. Only orders that don't rest may carry it: IOC and market orders, fired triggers and TWAP children. It's clipped at placement to the current position and executes in the same input, so the check at fill holds by construction. Resting reduce-only orders, which need re-trimming when the position changes, are deferred.
+3. **Triggers and TWAP as account operations**, whose envelope (176 bytes) is already larger and rarer, so ordinary order envelopes keep their size.
+4. **Triggers:** `PlaceTrigger` and `CancelTrigger`, perps only. Fired by the mark crossing the trigger price (above or below); a fired trigger becomes a market order with a protection limit, optionally reduce-only, checked for margin when it fires, with a failure recorded. A per-market trigger book ordered by trigger price; the trigger's ID is its operation's nonce. They fire after the oracle step and before funding and liquidation, so a stop-loss gets its chance first; in a block, by trigger price, then ID.
+5. **TWAP:** `PlaceTwap` and `CancelTwap` (total, slices, interval in blocks, protection limit, reduce-only). Each child is a market order with the protection limit, emitted at the start of its scheduled block, before the inputs. A rejected or unfilled child is a failure; three cancel the parent. Liquidation cancels the account's TWAPs; a cancel-all in a market cancels its TWAPs and triggers there.
+6. **Speed bump:** a per-market `N`, by a new admin action, default 0. Orders that can match on arrival (limit, IOC, market) wait in a committed queue and run at the start of block *h + N*, in their original order; cancels and post-only orders apply at once. A queued order reserves margin as if resting, and is fully rechecked when it runs. Liquidation closes never wait. Fired triggers and TWAP children wait too: they're taker flow, and a stop sweeping stale quotes is the race the bump exists to stop. The devnet's perps get `N = 2` (400 ms).
+7. **Block order:** channel collection; speed-bump orders due; TWAP children due; the inputs; the oracle step; triggers; funding; liquidation.
+8. **State and outputs:** new leaves for triggers, TWAP parents and queued orders, with snapshots; new effects, which become account activity events; open triggers and TWAPs in session answers; the devnet UI kept minimal.
+
 **Goal.** The order features that add work inside `apply`, and the ordering rules that change block composition.
 
 **Build**

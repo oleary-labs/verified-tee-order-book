@@ -23,7 +23,10 @@ pub enum OrderKind {
     Market,
 }
 
-/// Self-trade prevention. The PoC implements `CancelTaker` only.
+/// Self-trade prevention: what happens when an order would match one of
+/// its own account's resting orders. Clients default to `CancelMaker`
+/// (perps plan, P5): the stale resting order goes, and the incoming order
+/// keeps matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stp {
     CancelTaker,
@@ -31,8 +34,9 @@ pub enum Stp {
     CancelBoth,
 }
 
-/// Side, kind and self-trade mode packed into one byte:
-/// bit 0 side, bits 1–2 kind, bits 3–4 STP mode (3 is invalid), bits 5–7 zero.
+/// Side, kind and self-trade mode packed into one byte: bit 0 side, bits
+/// 1–2 kind, bits 3–4 STP mode (3 is invalid), bit 5 reduce-only, bits 6–7
+/// zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SideKind(u8);
 
@@ -57,7 +61,17 @@ impl SideKind {
     }
 
     pub fn from_byte(b: u8) -> Option<Self> {
-        (b & 0b1110_0000 == 0 && (b >> 3) & 0b11 != 3).then_some(SideKind(b))
+        (b & 0b1100_0000 == 0 && (b >> 3) & 0b11 != 3).then_some(SideKind(b))
+    }
+
+    /// The same order, reduce-only: it may only shrink a perp position
+    /// (perps plan, P5). Only IOC and market orders may carry it.
+    pub fn reduce_only(self) -> Self {
+        SideKind(self.0 | 1 << 5)
+    }
+
+    pub fn is_reduce_only(self) -> bool {
+        self.0 & 1 << 5 != 0
     }
 
     pub fn byte(self) -> u8 {

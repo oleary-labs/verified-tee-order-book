@@ -1250,3 +1250,87 @@ fn a_funding_tick_can_trigger_a_liquidation_in_the_same_block() {
     assert_eq!(t.s.insurance_fund(), 10);
     t.check_replay();
 }
+
+/// Reduce-only (P5): an IOC or market order that may only shrink a
+/// position, clipped to it. Account 0 is long 90 against account 1; a
+/// reduce-only sell of 200 sells 90, into account 1's bid, and leaves both
+/// flat. Refused: on the side that would add, with no position, on an
+/// order that could rest, and in a spot market.
+#[test]
+fn reduce_only_orders_are_clipped_to_the_position_they_reduce() {
+    let mut t = T::new();
+    long_90(&mut t);
+    let ro = |t: &mut T, account, market, side, kind, price, qty| {
+        t.order(
+            account,
+            OrderBody::Place {
+                market,
+                side_kind: SideKind::new(side, kind, Stp::CancelMaker).reduce_only(),
+                price_ticks: price,
+                qty_lots: qty,
+            },
+        )
+    };
+    let refused = Status::Rejected(Code::ReduceOnly);
+    let same_side = ro(&mut t, 0, PERP, Side::Bid, OrderKind::Ioc, 1_010, 5);
+    let flat = ro(&mut t, 2, PERP, Side::Ask, OrderKind::Ioc, 990, 5);
+    let resting = ro(&mut t, 0, PERP, Side::Ask, OrderKind::Limit, 1_010, 5);
+    let spot = ro(&mut t, 2, SPOT, Side::Ask, OrderKind::Ioc, 1, 5);
+    assert_eq!(t.block(vec![same_side, flat, resting, spot]), [refused; 4]);
+    assert_eq!(t.s.position(0, PERP).0, 90);
+
+    // Account 1 bids 150; account 0's reduce-only sell of 200 takes 90.
+    let bid = t.place(1, PERP, Side::Bid, OrderKind::Limit, 1_000, 150);
+    let sell = ro(&mut t, 0, PERP, Side::Ask, OrderKind::Ioc, 990, 200);
+    assert_eq!(t.block(vec![bid, sell]), [OK, OK]);
+    let (_, out, _) = t.log.last().unwrap();
+    let filled: u64 = out.outcomes[1]
+        .effects
+        .iter()
+        .map(|e| match e {
+            Effect::Fill { qty_lots, .. } => *qty_lots,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(filled, 90);
+    assert!(!out.outcomes[1].effects.iter().any(|e| matches!(e, Effect::Cancelled { .. })), "nothing left over");
+    assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (0, 0));
+    // The rest of account 1's bid rests.
+    assert_eq!(t.s.orders_of(1).iter().map(|(_, r, _)| r.qty_lots).sum::<u64>(), 60);
+    t.check_replay();
+}
+
+/// Cancel-maker, the default (P5), on a perp: an account's incoming order
+/// that would match its own resting order cancels that order and keeps
+/// going. The slot's resting lots follow the book.
+#[test]
+fn cancel_maker_removes_the_stale_resting_order() {
+    let mut t = T::new();
+    let ask = t.place(0, PERP, Side::Ask, OrderKind::Limit, 1_000, 10);
+    assert_eq!(t.block(vec![ask]), [OK]);
+    let buy = t.order(
+        0,
+        OrderBody::Place {
+            market: PERP,
+            side_kind: SideKind::new(Side::Bid, OrderKind::Ioc, Stp::CancelMaker),
+            price_ticks: 1_000,
+            qty_lots: 10,
+        },
+    );
+    assert_eq!(t.block(vec![buy]), [OK]);
+    let (_, out, _) = t.log.last().unwrap();
+    let reasons: Vec<CancelReason> = out.outcomes[0]
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Cancelled { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    // Its own ask goes (self-trade); with nothing else to match, the IOC's
+    // remainder goes unfilled.
+    assert_eq!(reasons, [CancelReason::SelfTrade, CancelReason::Unfilled]);
+    assert!(t.s.orders_of(0).is_empty());
+    assert_eq!(t.s.position(0, PERP).0, 0);
+    t.check_replay();
+}

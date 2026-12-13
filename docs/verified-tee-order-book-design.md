@@ -75,7 +75,7 @@ struct Order {                          // at most 36 bytes
 enum OrderBody {                        // 1-byte tag
     Place {                             // 19 bytes
         market: u16,
-        side_kind: u8,                  // side (1 bit) | Limit, PostOnly, Ioc, Market (2 bits) | STP mode (2 bits)
+        side_kind: u8,                  // side (1 bit) | Limit, PostOnly, Ioc, Market (2 bits) | STP mode (2 bits) | reduce-only (1 bit)
         price_ticks: u64,               // limit price; protection limit for Market
         qty_lots: u64,
     },
@@ -626,7 +626,8 @@ We write a small, single-writer, price-time-priority book rather than adopting a
 - **Prices:** fills execute at the maker's price. A taker matches while the best opposite price is at or better than its limit. A market order's price is its protection limit, so it behaves as IOC with a limit.
 - **Remainders:** Limit and PostOnly remainders rest. IOC and market remainders are cancelled (`Unfilled`).
 - **PostOnly** is rejected, not repriced, if it would cross the live top of book.
-- **Self-trade prevention:** cancel-taker by default (the taker's remainder is cancelled and earlier fills stand). Cancel-maker and cancel-both are also supported, selected per order in `side_kind`.
+- **Self-trade prevention:** selected per order in `side_kind`. Clients default to cancel-maker (perps plan, P5): the account's resting order is cancelled and the incoming order keeps matching, which protects market makers from their own stale quotes. Cancel-taker (the taker's remainder is cancelled and earlier fills stand) and cancel-both are also supported.
+- **Reduce-only** (perps plan, P5): a bit in `side_kind`. Only IOC and market orders in perp markets may carry it; the quantity is clipped to the position on the side that shrinks it, and an order that can't reduce anything is rejected with `REDUCE_ONLY`. It executes in the input that places it, so it can't overshoot.
 - **Expiry:** an order never fills after its expiry height. Expired makers are removed lazily when matching reaches them, and before a PostOnly crossing check, each with an `Expired` cancel event. An order arriving past its expiry is rejected.
 - **CancelAll** cancels the account's orders in this market, in `OrderId` order.
 - **Bounds:** prices and quantities above 2^62 are rejected, so notional stays below 2^124 and every fee fits in an `i128`.

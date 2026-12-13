@@ -33,7 +33,7 @@ use borsh::BorshSerialize;
 use merkle::Namespace;
 use types::account::{AccountOpBody, RegisterAccount};
 use types::market_data::{self, BookImage, Level, LevelUpdate, MarketData, MarketUpdate, Trade};
-use types::order::{OrderBody, OrderId, Side};
+use types::order::{OrderBody, OrderId, OrderKind, Side, SideKind};
 use types::system::{
     AdminAction, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, KeySchedule, MarketConfig, MarketStatus,
     NotarySetChange,
@@ -662,7 +662,7 @@ impl State {
                 market,
                 side_kind,
                 price_ticks,
-                qty_lots,
+                mut qty_lots,
             } => {
                 let m = self.markets.get(&market).ok_or(Code::Context)?;
                 if m.config.status != MarketStatus::Active {
@@ -672,6 +672,9 @@ impl State {
                     return Err(Code::Book);
                 }
                 let side = side_kind.side();
+                if side_kind.is_reduce_only() {
+                    qty_lots = self.reduce_only_qty(account, market, side_kind, qty_lots)?;
+                }
                 if m.perp.is_some() {
                     self.check_perp_order(account, market, side, price_ticks, qty_lots)?;
                 } else {
@@ -978,6 +981,27 @@ impl State {
             return Err(Code::Funds);
         }
         Ok(())
+    }
+
+    /// A reduce-only order's quantity: clipped to the position it reduces.
+    /// It must be an IOC or market order in a perp market, on the side that
+    /// shrinks the position. It executes in the input that places it, so
+    /// nothing else can change the position before it fills: it can't
+    /// overshoot, and never rests.
+    fn reduce_only_qty(&self, account: AccountId, market: MarketId, sk: SideKind, qty: u64) -> Result<u64, Code> {
+        let perp = self.markets.get(&market).is_some_and(|m| m.perp.is_some());
+        if !perp || !matches!(sk.kind(), OrderKind::Ioc | OrderKind::Market) {
+            return Err(Code::ReduceOnly);
+        }
+        let size = self.slots.get(&(account, market)).map_or(0, |s| s.size);
+        let reduces = match sk.side() {
+            Side::Bid => size < 0,
+            Side::Ask => size > 0,
+        };
+        if !reduces {
+            return Err(Code::ReduceOnly);
+        }
+        Ok(qty.min(size.unsigned_abs()))
     }
 
     /// Whether an account has anything at stake in perps.
