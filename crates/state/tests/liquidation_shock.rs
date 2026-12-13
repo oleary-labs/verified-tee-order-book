@@ -25,8 +25,8 @@ use types::hash::{Domain, Hash32, hash_value};
 use types::account::RegisterAccount;
 use types::order::{Order, OrderBody, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
-    OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
+    OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -41,7 +41,7 @@ const HAIRCUT: u16 = 2_000;
 const SEC: u64 = 1_000_000_000;
 /// Every block's outcomes root and state root, folded over all scenarios.
 /// Update only when the rules change on purpose.
-const GOLDEN: &str = "236e13225e3adf6cf49875c67bf001089d7b2816db6fdcc9455c778dfc3947f0";
+const GOLDEN: &str = "145af30e65c2ebfa16d50365b24ba4eaea513b6aa7e4aedb28450880cc6fd8ad";
 
 fn spot_config() -> MarketConfig {
     MarketConfig {
@@ -243,11 +243,14 @@ impl Sim {
                 }
             }
         }
+        // The liquidation pass's effects: the block-level records, less the
+        // funding step's tick, which comes before the pass.
         let got: Vec<Effect> = out
             .outcomes
             .iter()
             .filter(|o| o.index == BLOCK_LEVEL)
             .flat_map(|o| o.effects.clone())
+            .filter(|e| !matches!(e, Effect::FundingTick { .. }))
             .collect();
         // The reference pass, from the state the pass started from.
         let mut deferred = BTreeSet::new();
@@ -272,6 +275,7 @@ impl Sim {
                         self.count("lots deleveraged", qty_lots);
                     }
                     Effect::CollateralSeized { .. } => self.count("collateral takeovers", 1),
+                    Effect::FundingSettled { .. } => self.count("funding settled in the pass", 1),
                     Effect::InsurancePayout { amount, .. } => {
                         self.count("payouts", 1);
                         self.count("paid out", amount as u64);
@@ -364,6 +368,15 @@ fn scenario(seed: u64, shock_bps: u64) -> (BTreeMap<&'static str, u64>, u64, Has
             risk: risk(),
         }));
         g.push(t.admin(AdminAction::OracleConfig(oracle_config(m))));
+        // Funding every 2 s, capped at 0.5%: enough to matter against
+        // traders' equity through the shock.
+        g.push(t.admin(AdminAction::FundingConfig(FundingConfig {
+            market: m,
+            interval_ns: 2 * SEC,
+            interest_ppb: 100_000,
+            cap_ppb: 5_000_000,
+            impact_notional: 20 * MARK as u128,
+        })));
         g.push(t.quote(m, MARK));
     }
     g.push(t.quote(SPOT, BTC_PRICE));

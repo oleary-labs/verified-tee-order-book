@@ -1,14 +1,14 @@
 # Perps P4 progress: funding
 
-Dec 2026. In progress: steps 1–3 of 5 are done. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
+Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P4](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p4-funding), where the eight decisions are recorded.
 
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Types and the tick: `FundingConfig` and its admin action, per-market funding state, premium sampling, the tick in `apply`'s order, the `Funding` leaf and snapshots | **Done** |
 | 2 | Settlement and equity: each position's recorded index, settling before every change to a position, pending funding in every margin path | **Done** |
 | 3 | Outputs: account events, pending funding in `Positions`, the devnet config | **Done** |
-| 4 | Gates: a reference model that settles every position at every interval, conservation, the liquidation reference and model with funding, scenarios | Next |
-| 5 | Measurements: a tick's cost against positions, the worst block with a tick | |
+| 4 | Gates: a reference model that settles every position at every interval, conservation, the liquidation reference and model with funding, scenarios | **Done** |
+| 5 | Measurements: a tick's cost against positions, the worst block with a tick | Next |
 
 ## What steps 1–2 built
 
@@ -34,6 +34,17 @@ The code is in `crates/state/src/funding.rs`; its module comment describes the r
 - **Settlement goes through a pool.** Lazy settlement straight into each account's cash isn't conservative: a payer and its receiver settle at different times, so cash alone wouldn't balance between them. Settling against the protocol account makes every movement a transfer; the existing audit holds unchanged, and the pool's balance is the residue plus funding owed but not yet collected.
 - **A `Funding` leaf of its own**, rather than fields in the oracle leaf.
 
+## What step 4 built
+
+- **The funding gate,** `state/tests/funding.rs`: a generated workload on a funded perp (every 3 s of block time; interest 1 bp, cap 20 bps). Makers quote around the index plus a skew that drifts within ±60 bps, so the premium moves and the rate sometimes caps; takers cross; the oracle goes quiet now and then for 4–11 s, so the mark goes stale. Collateral is ample, so nothing is liquidated (asserted), and the book after each block is the book funding sampled.
+  - **An independent model**, written from the rules: its own impact prices and premium, its own rate, and every position accrued at every tick in exact units of 10⁻⁹ ("settles every interval").
+  - **After every block:** each tick's rate and index equal the model's; each position's pending funding is the model's accrual rounded down; each settlement is too, and a position that changes with less than a unit owed settles nothing and drops the fraction.
+  - **Conservation, after every block:** the pool (the protocol account's balance less its debt; this market has no fees) is exactly what was settled into it; and, net of what's still pending, it keeps a residue between 0 and one unit per settlement or open position.
+  - Then replay from scratch and from a snapshot restored halfway.
+- **Funding in the liquidation reference** (`state/tests/liquidation_ref`): pending funding in its margin, copied from the starting state, and its own settlement before both sides of every fill and both sides of ADL, in the engine's effect order. It now tracks and checks the protocol account too, which needed the trading fees credited to it.
+- **The shock test with funding:** its two perps fund every 2 s, capped at 0.5%, enough to matter against traders' equity. The reference must still match every block's pass.
+- **A hand-checked scenario,** `a_funding_tick_can_trigger_a_liquidation_in_the_same_block`.
+
 ## Checks so far
 
 | Check | Result |
@@ -41,5 +52,8 @@ The code is in `crates/state/src/funding.rs`; its module comment describes the r
 | Without funding, nothing changes | **Pass.** Every existing test passes unchanged, including the shock test's golden digest (`236e1322…`, debug and release). (A first version inserted the new effect mid-enum, which shifted later effects' encoding and moved the golden; new variants now go at the end.) |
 | A hand-checked scenario | **Pass.** `funding_accrues_lazily_and_settles_when_a_position_changes` in `state/tests/perps.rs`: a 2 s interval and an empty book, so the rate is the 0.015% interest, 0.15 per lot at a mark of 1,000. After the first tick, the 90-lot long's equity is 14 lower and the short's 13 higher, with no money moved; a trade between them settles both first (−14 and +13), leaving 1 of rounding with the protocol account; the second tick, on 60 lots each, is exactly 9 each way. Every amount was worked out by hand first. Replayed with a snapshot restore at every height. |
 | Unit tests | **Pass.** Rounding (payers up, receivers down) and the rate formula. |
-| Conservation | `State::audit` after every block of the scenario. The full conservation gate (the pool equals the residue once everything settles) is step 4. |
+| Reference model (gate) | **Pass.** 3,000 blocks: 976 ticks (96 at the cap), 24 intervals rolled over on a stale mark without a charge, 7 blocks without a sample (a thin book), 11,936 settlements. Every tick, every position's pending funding and every settlement matched the model, after every block. 6 s. |
+| Conservation (gate) | **Pass.** After every block of the gate: the pool equals the settlements exactly, and the residue net of pending funding stays within its bounds. `State::audit` after every block everywhere. |
+| Liquidation with funding | **Pass.** The shock test with funding on: the reference matched every block's pass, including 812 funding settlements made inside passes (36, 124, 276 and 376 across the four shocks). Traders liquidated: 3.0%, 12.3%, 24.5%, 32.2%. The golden digest moved to `145af30e…`, the same in debug and release. |
+| A funding tick triggers a liquidation | **Pass.** The mark falls to 936, leaving account 0 28 above maintenance; the next block's 5 bp tick leaves it owing 43 (42.12 rounded up), 15 short, and the same block's pass closes 1 lot at 930 after settling the 43, with a 10 fee. Worked out by hand first. *Found while writing it:* the interest moves the rate at most 5 bps from the average premium (the published formula), so with no premium samples the rate is at most 5 bps, whatever the interest is set to. The first draft of the scenario assumed a 10% tick from interest alone; the engine was right. |
 | Determinism lint, fuzz target build | **Pass.** |

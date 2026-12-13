@@ -233,7 +233,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P4: Funding
 
-**Status: steps 1–3 of 5 done (Dec 13, 2026).** The funding config, premium sampling, the tick, lazy settlement, pending funding in every margin path, and the outputs (account events, `Positions`, the devnet) are built. Gates and measurements remain. [Progress](../bench/results/perps-p4/results.md).
+**Status: steps 1–4 of 5 done (Dec 13, 2026).** Funding is built and its gates pass: lazy funding matches a model that settles every position at every interval, to the unit; conservation holds; and liquidation matches its reference with funding on. Measurements remain. [Progress](../bench/results/perps-p4/results.md).
 
 **Decisions (Dec 13, 2026).**
 
@@ -256,8 +256,9 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 **Gates**
 
-- **Reference model.** Lazy funding matches a model that settles every position at every interval, to the unit, across generated workloads.
-- **Conservation.** Funding paid equals funding received in every market, with the rounding residue going to the protocol.
+- **Reference model.** Lazy funding matches a model that settles every position at every interval, to the unit, across generated workloads. **Pass** (`state/tests/funding.rs`: 976 ticks, 11,936 settlements, every block).
+- **Conservation.** Funding paid equals funding received in every market, with the rounding residue going to the protocol. **Pass:** the pool equals what was settled into it, and net of pending funding keeps a residue between 0 and one unit per settlement or open position.
+- **Liquidation with funding** (added). The liquidation reference settles funding before every fill and ADL, and matches every pass of the shock test with funding on. **Pass** (812 settlements inside passes).
 
 **Measurements**
 

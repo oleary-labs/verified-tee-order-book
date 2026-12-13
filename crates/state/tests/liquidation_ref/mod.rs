@@ -45,6 +45,9 @@ pub struct Ledger<'a> {
     h: u64,
     accounts: u32,
     pos: BTreeMap<(u32, u16), (i128, i128)>,
+    /// Funding each position owes (negative) or is owed, not yet settled:
+    /// it counts in equity, and is paid when the position changes.
+    funding: BTreeMap<(u32, u16), i128>,
     /// (free, locked) per (account, asset), the insurance fund included.
     bal: BTreeMap<(u32, u16), (u128, u128)>,
     cash: BTreeMap<u32, i128>,
@@ -72,6 +75,7 @@ impl<'a> Ledger<'a> {
             h,
             accounts,
             pos: BTreeMap::new(),
+            funding: BTreeMap::new(),
             bal: BTreeMap::new(),
             cash: BTreeMap::new(),
             books: BTreeMap::new(),
@@ -91,11 +95,15 @@ impl<'a> Ledger<'a> {
             l.stale.insert(m, s.is_stale(m));
             l.index.insert(m, s.index(m));
         }
-        for a in (0..accounts).chain([INSURANCE_ACCOUNT]) {
+        for a in (0..accounts).chain([INSURANCE_ACCOUNT, PROTOCOL_ACCOUNT]) {
             for &m in p.perps.keys() {
                 let (size, cost) = s.position(a, m);
                 if size != 0 {
                     l.pos.insert((a, m), (size as i128, cost));
+                }
+                let owed = s.pending_funding(a, m);
+                if owed != 0 {
+                    l.funding.insert((a, m), owed);
                 }
             }
             for (asset, b) in s.balances_of(a) {
@@ -148,7 +156,7 @@ impl<'a> Ledger<'a> {
     /// Checks every balance, position and debt against `s`, the state after
     /// the real pass.
     pub fn check(&self, s: &State) {
-        for a in (0..self.accounts).chain([INSURANCE_ACCOUNT]) {
+        for a in (0..self.accounts).chain([INSURANCE_ACCOUNT, PROTOCOL_ACCOUNT]) {
             for &m in self.p.perps.keys() {
                 let (size, cost) = s.position(a, m);
                 assert_eq!(
@@ -229,6 +237,7 @@ impl<'a> Ledger<'a> {
                 equity += size * self.per_lot(m) - cost;
                 maintenance += self.mm(m, size);
             }
+            equity += self.funding.get(&(a, m)).copied().unwrap_or(0);
         }
         M { equity, maintenance }
     }
@@ -469,6 +478,21 @@ impl<'a> Ledger<'a> {
         }
     }
 
+    /// Pays a position's pending funding before it changes, as a transfer
+    /// with the protocol account's pool.
+    fn settle(&mut self, a: u32, m: u16) {
+        let owed = self.funding.remove(&(a, m)).unwrap_or(0);
+        if owed != 0 {
+            self.cash_delta(a, owed);
+            self.cash_delta(PROTOCOL_ACCOUNT, -owed);
+            self.fx.push(Effect::FundingSettled {
+                market: m,
+                account: a,
+                amount: owed,
+            });
+        }
+    }
+
     fn position_effect(&mut self, m: u16, a: u32, realized: i128) {
         let size = self.size(a, m) as i64;
         self.fx.push(Effect::Position {
@@ -529,12 +553,17 @@ impl<'a> Ledger<'a> {
                         taker_fee: taker_fee * tick as u128,
                     });
                     let buy = side == Side::Bid;
+                    self.settle(a, m);
                     let r = self.fill(a, m, buy, qty_lots, price);
                     self.cash_delta(a, r - taker_fee as i128 * tick);
                     self.position_effect(m, a, r);
+                    self.settle(maker.account, m);
                     let r = self.fill(maker.account, m, !buy, qty_lots, price);
                     self.cash_delta(maker.account, r - maker_fee * tick);
                     self.position_effect(m, maker.account, r);
+                    // Trading fees, net of the maker's rebate, to the protocol.
+                    let net = taker_fee as i128 * tick + maker_fee * tick;
+                    self.bal.entry((PROTOCOL_ACCOUNT, self.p.settlement)).or_default().0 += net as u128;
                     // The maker's order shrank or left the book.
                     let rest = self.books[&m].get(&maker).map(|r| r.qty_lots);
                     if rest.is_none()
@@ -658,6 +687,7 @@ impl<'a> Ledger<'a> {
                 self.queues.get_mut(&(m, !long)).unwrap().pop_front();
             }
             left -= qty;
+            self.settle(a, m);
             let r = self.fill(a, m, !long, qty as u64, price);
             self.cash_delta(a, r);
             self.fx.push(Effect::Adl {
@@ -669,6 +699,7 @@ impl<'a> Ledger<'a> {
                 price: price as u128,
             });
             self.position_effect(m, a, r);
+            self.settle(o, m);
             let r = self.fill(o, m, long, qty as u64, price);
             self.cash_delta(o, r);
             self.position_effect(m, o, r);

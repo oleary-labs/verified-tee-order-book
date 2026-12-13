@@ -1160,3 +1160,93 @@ fn funding_accrues_lazily_and_settles_when_a_position_changes() {
     // position's entry: the same outputs and roots from any height.
     t.check_replay();
 }
+
+/// A funding tick alone can push a position below maintenance, and it's
+/// liquidated in the same block: the tick comes before the pass. Account 0
+/// goes long 90 at 1,000 with 10,000 of USDC, and the mark falls to 936 in
+/// the same block: equity 4,240 against 4,212 of maintenance, 28 to spare,
+/// so nothing happens. The next block ticks at 5 bps (the interest; with
+/// no premium samples, it can move the rate no further): 0.468 per lot, so
+/// account 0 owes 42.12, rounded up to 43, and is 15 short. The least that
+/// restores maintenance is 1 lot, at any price (the bankruptcy price for
+/// one lot is below zero); it fills at 930 against account 2's bid,
+/// realizing −70, after settling the 43. The fee, 1% of 930, is 10.
+#[test]
+fn a_funding_tick_can_trigger_a_liquidation_in_the_same_block() {
+    let mut t = T::new();
+    let config = t.admin(AdminAction::FundingConfig(FundingConfig {
+        market: PERP,
+        interval_ns: 2_000_000_000,
+        interest_ppb: 500_000,
+        cap_ppb: 1_000_000,
+        impact_notional: 1_000,
+    }));
+    assert_eq!(t.block(vec![config]), [OK]);
+    // Block 3, at 3 s (no tick): the position, then the mark at 936.
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 90);
+    let bid = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    assert_eq!(t.block(vec![ask, bid, oracle(PERP, 936)]), [OK, OK, OK]);
+    assert_eq!(t.liquidation(), []);
+    let m = t.s.margin(0);
+    assert_eq!((m.equity, m.maintenance), (4_240, 4_212));
+    // Block 4, at 4 s: account 2's bid rests, then the tick, then the pass.
+    let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 930, 5);
+    assert_eq!(t.block(vec![bid]), [OK]);
+    let maker = OrderKey {
+        account: 2,
+        id: OrderId::Nonce(1),
+    };
+    assert_eq!(t.liquidation(), [
+        Effect::FundingTick {
+            market: PERP,
+            rate_ppb: 500_000,
+            index: 468_000_000,
+        },
+        Effect::Fill {
+            market: PERP,
+            maker,
+            taker: LIQ0,
+            taker_side: 1,
+            price_ticks: 930,
+            qty_lots: 1,
+            quote_amount: 930,
+            maker_fee: 0,
+            taker_fee: 0,
+        },
+        Effect::FundingSettled {
+            market: PERP,
+            account: 0,
+            amount: -43,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 0,
+            size: 89,
+            realized: -70,
+        },
+        Effect::Position {
+            market: PERP,
+            account: 2,
+            size: 1,
+            realized: 0,
+        },
+        Effect::Liquidation {
+            market: PERP,
+            account: 0,
+            seq: 0,
+            side: 1,
+            qty_lots: 1,
+            limit_ticks: 1,
+            filled_lots: 1,
+            fee: 10,
+        },
+    ]);
+    assert!(t.s.margin(0).meets_maintenance());
+    assert_eq!(t.usdc(0), 10_000 - 43 - 70 - 10);
+    // The pool collected 43; account 1's short is owed 42 of it (42.12,
+    // rounded down), unsettled.
+    assert_eq!(t.usdc(PROTOCOL_ACCOUNT), 43);
+    assert_eq!(t.s.pending_funding(1, PERP), 42);
+    assert_eq!(t.s.insurance_fund(), 10);
+    t.check_replay();
+}
