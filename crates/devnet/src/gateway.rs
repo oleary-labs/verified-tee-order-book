@@ -54,6 +54,9 @@ pub struct AccountView {
     pub fill_cursor: u64,
     pub activity: VecDeque<session::proto::ActivityRow>,
     pub activity_cursor: u64,
+    /// Open perp positions, and equity and maintenance margin.
+    pub positions: Vec<session::proto::PositionRow>,
+    pub margin: (i128, u128),
     pub error: Option<String>,
 }
 
@@ -542,6 +545,7 @@ impl Gateway {
                 Request::OpenOrders,
                 Request::Fills { after: cursor },
                 Request::Activity { after: activity },
+                Request::Positions,
             ]
             .iter()
             .map(|r| c.request(r))
@@ -563,7 +567,15 @@ impl Gateway {
                                 v.balances = rows.iter().map(|b| (b.asset, b.free, b.locked)).collect();
                             }
                             Response::OpenOrders { orders, .. } => v.orders = orders,
-                            Response::Positions { .. } => {}
+                            Response::Positions {
+                                rows,
+                                equity,
+                                maintenance,
+                                ..
+                            } => {
+                                v.positions = rows;
+                                v.margin = (equity, maintenance);
+                            }
                             Response::Fills { fills, next, .. } => {
                                 for f in fills {
                                     v.fills.push_front(f);

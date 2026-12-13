@@ -71,8 +71,12 @@
     <div class="row"><label>size</label><input id="qty" type="number" min="1" value="5"><span class="dim">lots</span></div>
     <div class="row"><button class="buy" onclick="place('buy')">Buy</button><button class="sell" onclick="place('sell')">Sell</button></div>
     <div id="msg"></div>
-    <h2 style="margin-top:12px">Order activity</h2>
+    <h2 style="margin-top:12px">Activity</h2>
     <div class="scroll" style="max-height:170px"><table><thead><tr><th>height</th><th>order</th><th>result</th></tr></thead><tbody id="activity"></tbody></table></div>
+    <div id="posbox" style="display:none">
+      <h2 style="margin-top:12px">Positions <span class="dim" id="margin"></span></h2>
+      <table><thead><tr><th>market</th><th>size</th><th>entry cost</th><th>mark</th></tr></thead><tbody id="positions"></tbody></table>
+    </div>
     <h2 style="margin-top:12px">Balances</h2>
     <table><thead><tr><th>asset</th><th>free</th><th>locked</th></tr></thead><tbody id="bal"></tbody></table>
     <h2 style="margin-top:12px">Open orders</h2>
@@ -166,8 +170,14 @@ function render(s) {
   $("acctinfo").className = a.error ? "warn" : "dim";
   $("bal").innerHTML = a.balances.map(b => `<tr><td>${ASSETS[b[0]] || b[0]}</td><td>${fmt(b[1])}</td><td>${fmt(b[2])}</td></tr>`).join("");
   $("orders").innerHTML = a.orders.map(o => `<tr><td>${s.markets[o.market]?.name}</td><td class="${o.side ? "ask" : "bid"}">${o.side ? "sell" : "buy"}</td><td>${fmt(o.price)}</td><td>${o.qty}</td><td><button onclick="cancel(${o.id})">cancel</button></td></tr>`).join("");
-  $("activity").innerHTML = (a.activity || []).map(x => `<tr><td>${x.height}</td><td style="text-align:left">${sent[x.id] || x.kind.toLowerCase() + " #" + x.id}</td><td style="text-align:left">${describe(x)}</td></tr>`).join("");
-  const latest = (a.activity || []).find(x => sent[x.id]);
+  $("activity").innerHTML = (a.activity || []).map(x => x.text !== undefined
+    ? `<tr><td>${x.height}</td><td style="text-align:left" colspan="2" class="warn">${x.text}</td></tr>`
+    : `<tr><td>${x.height}</td><td style="text-align:left">${sent[x.id] || x.kind.toLowerCase() + " #" + x.id}</td><td style="text-align:left">${describe(x)}</td></tr>`).join("");
+  const pos = a.positions || [];
+  $("posbox").style.display = pos.length ? "" : "none";
+  $("margin").textContent = pos.length ? `equity ${fmt(a.equity)} · maintenance ${fmt(a.maintenance)}` : "";
+  $("positions").innerHTML = pos.map(p => `<tr><td>${s.markets[p.market]?.name ?? p.market}</td><td class="${p.size > 0 ? "bid" : "ask"}">${p.size}</td><td>${fmt(p.entry)}</td><td>${p.mark ?? "–"}</td></tr>`).join("");
+  const latest = (a.activity || []).find(x => x.text === undefined && sent[x.id]);
   if (latest && $("msg").textContent.includes("waiting") && $("msg").textContent.includes(sent[latest.id])) {
     $("msg").innerHTML = `${sent[latest.id]}: ${describe(latest)}`;
   }

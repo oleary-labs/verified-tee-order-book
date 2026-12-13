@@ -210,13 +210,12 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
                 "market": o.market, "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                 "side": o.side, "price": o.price_ticks, "qty": o.qty_lots,
             })).collect::<Vec<_>>(),
-            // Order outcomes only, for now.
-            "activity": a.activity.iter().filter_map(|r| match r.event {
-                td_node::Event::Order(o) => Some((r.height, o)),
-                _ => None,
-            }).take(30).map(|(height, o)| {
+            "activity": a.activity.iter().take(30).map(|r| {
+                let td_node::Event::Order(o) = r.event else {
+                    return json!({ "height": r.height, "text": describe(&r.event) });
+                };
                 json!({
-                    "height": height,
+                    "height": r.height,
                     "id": match o.id { OrderId::Nonce(n) => n, OrderId::Channel { seq, .. } | OrderId::Liquidation { seq } => seq as u64 },
                     "kind": format!("{:?}", o.kind),
                     "status": match o.status {
@@ -228,6 +227,11 @@ pub fn snapshot(gw: &Gateway, sup: Option<&Supervisor>) -> Value {
                     "cancelled": o.cancelled.map(|(q, why)| json!([q, format!("{why:?}")])),
                 })
             }).collect::<Vec<_>>(),
+            "positions": a.positions.iter().map(|p| json!({
+                "market": p.market, "size": p.size_lots, "entry": p.entry_cost.to_string(), "mark": p.mark_ticks,
+            })).collect::<Vec<_>>(),
+            "equity": a.margin.0.to_string(),
+            "maintenance": a.margin.1.to_string(),
             "fills": a.fills.iter().take(20).map(|f| json!({
                 "height": f.height, "market": f.market, "side": f.side, "price": f.price_ticks,
                 "qty": f.qty_lots, "maker": f.maker, "fee": f.fee.to_string(),
@@ -255,5 +259,46 @@ fn events(mut s: TcpStream, gw: &Gateway, sup: Option<&Supervisor>) -> io::Resul
         write!(s, "data: {v}\n\n")?;
         s.flush()?;
         std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// A block-level account event, for the activity table.
+fn describe(e: &td_node::Event) -> String {
+    use td_node::Event;
+    let side = |s: u8| if s == 0 { "buy" } else { "sell" };
+    match *e {
+        Event::Order(_) => String::new(),
+        Event::Liquidation {
+            market,
+            side: s,
+            qty_lots,
+            limit_ticks,
+            filled_lots,
+            fee,
+            ..
+        } => format!(
+            "liquidation: {} {qty_lots} in market {market}, no worse than {limit_ticks}: filled {filled_lots}, fee {fee}",
+            side(s)
+        ),
+        Event::OrderCancelled {
+            market, id, qty_lots, reason,
+        } => format!("order {id:?} in market {market} cancelled ({reason:?}): {qty_lots} lots"),
+        Event::Adl {
+            market,
+            bankrupt,
+            side: s,
+            qty_lots,
+            price,
+        } => format!(
+            "{}: {} {qty_lots} in market {market} at {price}",
+            if bankrupt { "deleveraged (bankrupt)" } else { "deleveraged against a bankrupt account" },
+            side(s)
+        ),
+        Event::CollateralSeized { asset, amount, value } => {
+            format!("collateral to the insurance fund: {amount} of asset {asset}, credited {value}")
+        }
+        Event::InsurancePayout { amount } => format!("insurance fund covered {amount}"),
+        Event::Waiting { reason } => format!("below maintenance, waiting: {reason:?}"),
+        Event::ChannelClosed { channel, end } => format!("channel {channel} closed ({end:?})"),
     }
 }

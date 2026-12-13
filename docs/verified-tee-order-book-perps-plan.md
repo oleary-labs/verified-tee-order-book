@@ -337,7 +337,7 @@ The design's rule carries over: public outputs are commitments, the market-data 
 
 ## Liquidation outcomes to owners
 
-**Status: steps 1–2 of 4 done (Dec 13, 2026).** The private half of the rules above, for what P3 built. Before this, the end-of-block records reached no one but the fill index: an account saw its closing fills, but not the liquidation itself, the orders cancelled for it, ADL against it, collateral passing to the fund, payouts, or why it was waiting. Nor could it query its positions or margin.
+**Status: steps 1–3 of 4 done (Dec 13, 2026).** The private half of the rules above, for what P3 built. Before this, the end-of-block records reached no one but the fill index: an account saw its closing fills, but not the liquidation itself, the orders cancelled for it, ADL against it, collateral passing to the fund, payouts, or why it was waiting. Nor could it query its positions or margin.
 
 **How results reach owners.** An owner authenticates over a TLS session to a TD node and pulls `Balances`, `OpenOrders`, `Fills { after }`, `Activity { after }` and now `Positions`. The node keeps recent rows per account in an index built from each block's output. The index isn't committed state, and starts empty after a restart.
 
@@ -355,8 +355,8 @@ The design's rule carries over: public outputs are commitments, the market-data 
 | --- | --- | --- |
 | 1 | `td-node`: account events from every outcome record, end-of-block ones included (`td_node::events`) | **Done** |
 | 2 | `session`: the event in `ActivityRow`, wait deduplication, the `Positions` request | **Done** |
-| 3 | Devnet: gateway, HTTP JSON and UI; an end-to-end check on a local devnet that a liquidation reaches the owner's activity and an ADL the counterparty's | Next |
-| 4 | Docs: the design doc's privacy rules and outcome delivery | |
+| 3 | An end-to-end check through a real replica and sessions; devnet gateway, HTTP JSON and UI | **Done** |
+| 4 | Docs: the design doc's privacy rules and outcome delivery | Next |
 
 **Built so far**
 
@@ -367,7 +367,12 @@ The design's rule carries over: public outputs are commitments, the market-data 
   - A unit test feeds one block of every end-of-block effect through the mapping: each reaches the accounts it names, an ADL reaches both sides with opposite sides, and a closing order's remainder produces no row.
   - A unit test of the session index checks waits recorded at start and on a change of reason, skipped while unchanged, and recorded again after a block without one.
   - An integration test answers `Positions` over real sessions on a perps workload, against the replica's positions and margin.
-- **Devnet, so far:** it compiles against the new rows and shows only order events, as before. Step 3 does the rest.
+- **End-to-end check (step 3), `session/tests/liquidation.rs`:** a scripted perps chain, one transaction per block, through a real replica with real pre-validation (encrypted orders, a signed oracle feed), the node's index, and TLS sessions. *Changed from the plan:* the devnet has no perp markets or oracle feed, so the check runs here rather than on a local devnet. It covers the same delivery path without the processes, and adding perps to the devnet is its own item.
+  - **The scenario:** account 0 goes 100 lots long at 1,000 with 6,000 of collateral and rests a bid. A maker bids 30 lots at 940. The mark falls to 950, then 900.
+  - **Account 0 sees, in order:** its bid cancelled (`Liquidation`); a close of 97 lots no worse than 940 filling 30; a second close of 68 filling nothing; one `NoLiquidity` wait, though it retried an unfilled close in each of the following blocks; then, bankrupt, deleveraged 70 lots at 926 and the fund paying 980. Afterwards it has no positions and zero equity. Every amount was worked out by hand first, and all matched.
+  - **The counterparty sees** one ADL row (bought back 70 at 926) and its remaining 30-lot short.
+  - **The maker** sees only its own orders, its 30-lot fill against the closing order, and its position.
+- **Devnet:** the gateway also requests `Positions`. The HTTP state carries every activity row, with block-level events described in text, and the positions with equity and maintenance. The UI's activity table shows them, and a positions table appears when the account holds any. The devnet has no perps yet, so liquidation rows won't appear there until it does.
 
 ## Design doc updates
 
@@ -391,6 +396,7 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [ ] Converting the insurance fund's seized collateral: selling it into the spot market to repay the debt the fund took on with it. Until then, the debt is carried and the vault cap keeps the vault solvent per token.
 - [ ] Bad debt the fund can't cover stays as the account's debt, recorded every block. Whether to socialize it (across opposing holders, or all holders) or leave it to the operator is open.
 - [ ] Delivering liquidation outcomes to the owning accounts. In progress: see [Liquidation outcomes to owners](#liquidation-outcomes-to-owners).
+- [ ] Perps on the devnet: a perp market, a pinned oracle key and a signed oracle feed, so the UI and the process-level tests can exercise positions, liquidation and ADL.
 - [ ] A resting order removed during another account's input (expiry while matching, self-trade cancel-maker) reaches its owner only through `OpenOrders`, not as an activity row. The same fix as for end-of-block cancellations would apply: a row for every `Cancelled` effect naming the account.
 - [ ] An account the book can't close waits and retries one closing order per market every block, each counting against the cap. Step 5 showed this can stall the pass: in a bench run with no bids at all in two of three markets, accounts left below maintenance only by those positions retried with unfilled orders every block. At least 2,048 of them, two orders each, used the whole cap for 1,000 blocks until the run stopped, and any account ranked behind them waited. Options: retry an empty market only after a backoff, or once its book changes; count unfilled orders against a separate smaller budget; or hand the remainder to a backstop.
 - [ ] The worst ADL block (120 ms at 1M accounts) and the scan at 10M positions (171 ms) miss the budget on one thread. The next remedy in P6's order is the parallel read-only pre-pass: the scan on 4 threads takes 13 ms at 3M positions and 46 ms at 10M. Scoring for ADL could run in the same pre-pass, keyed to the block's marks.
