@@ -71,7 +71,9 @@ pub enum AccountOpBody {
     PlaceTrigger(TriggerOrder),
     /// Cancels one of the account's triggers, named by the nonce of the
     /// operation that placed it.
-    CancelTrigger { trigger: u64 },
+    CancelTrigger {
+        trigger: u64,
+    },
 }
 
 /// Plaintext of an [`AccountOpEnvelope`](crate::envelope::AccountOpEnvelope).

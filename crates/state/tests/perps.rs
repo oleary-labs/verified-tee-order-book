@@ -347,11 +347,14 @@ fn open_mark_and_close_realizes_pnl() {
     assert_eq!(t.s.position(0, PERP), (0, 0));
     assert_eq!(t.s.open_interest(PERP), Some(0));
     assert_eq!((t.usdc(0), t.usdc(1)), (11_000, 9_000));
-    assert_eq!(t.s.margin(0), Margin {
-        equity: 11_000,
-        initial: 0,
-        maintenance: 0
-    });
+    assert_eq!(
+        t.s.margin(0),
+        Margin {
+            equity: 11_000,
+            initial: 0,
+            maintenance: 0
+        }
+    );
 }
 
 #[test]
@@ -516,10 +519,10 @@ fn perp_orders_need_a_mark_and_sane_prices() {
     let c = t.admin(AdminAction::OracleConfig(one_source(7)));
     let b = t.place(0, 7, Side::Bid, OrderKind::Limit, 900, 1);
     assert_eq!(t.block(vec![c, b]), [OK, R(Code::Context)]);
-    assert_eq!(t.block(vec![oracle(7, 0), oracle(7, MAX_PERP_PRICE_TICKS + 1)]), [
-        R(Code::Invalid),
-        R(Code::Invalid)
-    ]);
+    assert_eq!(
+        t.block(vec![oracle(7, 0), oracle(7, MAX_PERP_PRICE_TICKS + 1)]),
+        [R(Code::Invalid), R(Code::Invalid)]
+    );
     let b = t.place(0, PERP, Side::Bid, OrderKind::Limit, MAX_PERP_PRICE_TICKS + 1, 1);
     assert_eq!(t.block(vec![b]), [R(Code::Book)]);
 }
@@ -740,59 +743,65 @@ fn a_liquidation_closes_just_enough_at_no_worse_than_bankruptcy() {
         account: 2,
         id: OrderId::Nonce(1),
     };
-    assert_eq!(t.liquidation(), vec![
-        Effect::Cancelled {
-            market: PERP,
-            order: OrderKey {
-                account: 0,
-                id: OrderId::Nonce(1)
+    assert_eq!(
+        t.liquidation(),
+        vec![
+            Effect::Cancelled {
+                market: PERP,
+                order: OrderKey {
+                    account: 0,
+                    id: OrderId::Nonce(1)
+                },
+                qty_lots: 1,
+                reason: CancelReason::Liquidation,
             },
-            qty_lots: 1,
-            reason: CancelReason::Liquidation,
-        },
-        Effect::Fill {
-            market: PERP,
-            maker,
-            taker: LIQ0,
-            taker_side: 1,
-            price_ticks: 900,
-            qty_lots: 85,
-            quote_amount: 76_500,
-            maker_fee: 0,
-            taker_fee: 0,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 0,
-            size: 5,
-            realized: -8_500,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 2,
-            size: 85,
-            realized: 0,
-        },
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 85,
-            limit_ticks: 889,
-            filled_lots: 85,
-            fee: 765,
-        },
-    ]);
+            Effect::Fill {
+                market: PERP,
+                maker,
+                taker: LIQ0,
+                taker_side: 1,
+                price_ticks: 900,
+                qty_lots: 85,
+                quote_amount: 76_500,
+                maker_fee: 0,
+                taker_fee: 0,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 0,
+                size: 5,
+                realized: -8_500,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 2,
+                size: 85,
+                realized: 0,
+            },
+            Effect::Liquidation {
+                market: PERP,
+                account: 0,
+                seq: 0,
+                side: 1,
+                qty_lots: 85,
+                limit_ticks: 889,
+                filled_lots: 85,
+                fee: 765,
+            },
+        ]
+    );
     // 10,000 − 8,500 realized − 765 fee. Equity 235 against 225 of maintenance.
     assert_eq!(t.s.position(0, PERP), (5, 5_000));
     assert_eq!(t.usdc(0), 735);
     assert_eq!(t.s.insurance_fund(), 765);
-    assert_eq!(t.s.margin(0), Margin {
-        equity: 235,
-        initial: 450,
-        maintenance: 225
-    });
+    assert_eq!(
+        t.s.margin(0),
+        Margin {
+            equity: 235,
+            initial: 450,
+            maintenance: 225
+        }
+    );
     // Healthy now: the next block leaves it alone.
     assert_eq!(t.block(vec![]), []);
     assert_eq!(t.liquidation(), vec![]);
@@ -820,28 +829,31 @@ fn liquidation_runs_to_a_fixed_point() {
     // 990: equity 9,000 − 85 × 90 = 1,350 against 3,825. It keeps 16 lots
     // (5%·n + 1%·(76,500 − n) ≤ 1,350 gives n ≤ 14,625) and sells 69 to
     // account 1 at 900, its bankruptcy price 900 − 1,350 / 69 = 880.4.
-    assert_eq!(closes, vec![
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 85,
-            limit_ticks: 889,
-            filled_lots: 85,
-            fee: 842,
-        },
-        Effect::Liquidation {
-            market: PERP,
-            account: 2,
-            seq: 1,
-            side: 1,
-            qty_lots: 69,
-            limit_ticks: 881,
-            filled_lots: 69,
-            fee: 621,
-        },
-    ]);
+    assert_eq!(
+        closes,
+        vec![
+            Effect::Liquidation {
+                market: PERP,
+                account: 0,
+                seq: 0,
+                side: 1,
+                qty_lots: 85,
+                limit_ticks: 889,
+                filled_lots: 85,
+                fee: 842,
+            },
+            Effect::Liquidation {
+                market: PERP,
+                account: 2,
+                seq: 1,
+                side: 1,
+                qty_lots: 69,
+                limit_ticks: 881,
+                filled_lots: 69,
+                fee: 621,
+            },
+        ]
+    );
     assert_eq!(t.s.position(2, PERP), (16, 15_840));
     // Account 2 has no USDC: its loss and fee are a debt against its BTC.
     assert_eq!(t.s.cash(2), -6_210 - 621);
@@ -859,12 +871,13 @@ fn liquidation_waits_for_liquidity_and_a_fresh_mark() {
     long_90(&mut t);
     // No bids: nothing could fill a closing order, so none is placed.
     assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
-    assert_eq!(t.liquidation(), vec![
-        Effect::LiquidationDeferred {
+    assert_eq!(
+        t.liquidation(),
+        vec![Effect::LiquidationDeferred {
             account: 0,
             reason: Deferral::NoLiquidity,
-        },
-    ]);
+        },]
+    );
     // A bid arrives in the same block as the market goes stale.
     let bid = t.place(2, PERP, Side::Bid, OrderKind::Limit, 900, 85);
     let quiet = t.admin(AdminAction::OracleConfig(OracleConfig {
@@ -873,10 +886,13 @@ fn liquidation_waits_for_liquidity_and_a_fresh_mark() {
     }));
     assert_eq!(t.block(vec![bid, quiet]), [OK, OK]);
     assert!(t.s.is_stale(PERP));
-    assert_eq!(t.liquidation(), vec![Effect::LiquidationDeferred {
-        account: 0,
-        reason: Deferral::Stale,
-    }]);
+    assert_eq!(
+        t.liquidation(),
+        vec![Effect::LiquidationDeferred {
+            account: 0,
+            reason: Deferral::Stale,
+        }]
+    );
     assert_eq!(t.s.position(0, PERP), (90, 90_000));
     // Fresh again: liquidated as in the basic case.
     let fresh = t.admin(AdminAction::OracleConfig(one_source(PERP)));
@@ -913,19 +929,29 @@ fn liquidations_go_worst_first_up_to_the_cap() {
     let fx = t.liquidation();
     let n = fx.len();
     assert!(
-        matches!(fx[n - 3], Effect::Liquidation { account: 3, filled_lots: 1, .. }),
+        matches!(
+            fx[n - 3],
+            Effect::Liquidation {
+                account: 3,
+                filled_lots: 1,
+                ..
+            }
+        ),
         "{fx:?}"
     );
-    assert_eq!(&fx[n - 2..], [
-        Effect::LiquidationDeferred {
-            account: 3,
-            reason: Deferral::NoLiquidity,
-        },
-        Effect::LiquidationDeferred {
-            account: 0,
-            reason: Deferral::Cap,
-        },
-    ]);
+    assert_eq!(
+        &fx[n - 2..],
+        [
+            Effect::LiquidationDeferred {
+                account: 3,
+                reason: Deferral::NoLiquidity,
+            },
+            Effect::LiquidationDeferred {
+                account: 0,
+                reason: Deferral::Cap,
+            },
+        ]
+    );
     // The cap is committed state: a restored replica defers the same way.
     t.check_replay();
 }
@@ -945,22 +971,25 @@ fn the_insurance_fund_backs_a_bankrupt_close() {
     // Equity −800 plus the fund's 5,000: the whole position may sell down
     // to (90 × 880 − 4,200) / 90 = 833.3, so 834. It sells at 870.
     let fx = t.liquidation();
-    assert_eq!(&fx[3..], [
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 90,
-            limit_ticks: 834,
-            filled_lots: 90,
-            fee: 0,
-        },
-        Effect::InsurancePayout {
-            account: 0,
-            amount: 1_700,
-        },
-    ]);
+    assert_eq!(
+        &fx[3..],
+        [
+            Effect::Liquidation {
+                market: PERP,
+                account: 0,
+                seq: 0,
+                side: 1,
+                qty_lots: 90,
+                limit_ticks: 834,
+                filled_lots: 90,
+                fee: 0,
+            },
+            Effect::InsurancePayout {
+                account: 0,
+                amount: 1_700,
+            },
+        ]
+    );
     // 10,000 − 11,700 realized: the fund pays the 1,700 the account owes.
     assert_eq!((t.s.position(0, PERP), t.usdc(0), t.s.cash(0)), ((0, 0), 0, 0));
     assert_eq!(t.s.insurance_fund(), 3_300);
@@ -981,32 +1010,35 @@ fn adl_closes_what_the_book_and_fund_cannot() {
     // is placed. Account 1's short is bought back at 884, not the mark: it
     // bears 360 of the 800 deficit (plus 60 of rounding), and the fund pays
     // 440.
-    assert_eq!(t.liquidation(), vec![
-        Effect::Adl {
-            market: PERP,
-            bankrupt: 0,
-            account: 1,
-            side: 1,
-            qty_lots: 90,
-            price: 884,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 0,
-            size: 0,
-            realized: -10_440,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 1,
-            size: 0,
-            realized: 10_440,
-        },
-        Effect::InsurancePayout {
-            account: 0,
-            amount: 440,
-        },
-    ]);
+    assert_eq!(
+        t.liquidation(),
+        vec![
+            Effect::Adl {
+                market: PERP,
+                bankrupt: 0,
+                account: 1,
+                side: 1,
+                qty_lots: 90,
+                price: 884,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 0,
+                size: 0,
+                realized: -10_440,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 1,
+                size: 0,
+                realized: 10_440,
+            },
+            Effect::InsurancePayout {
+                account: 0,
+                amount: 440,
+            },
+        ]
+    );
     assert_eq!(t.usdc(1), 20_440);
     assert_eq!((t.usdc(0), t.s.cash(0)), (0, 0));
     assert_eq!(t.s.insurance_fund(), 60);
@@ -1025,34 +1057,37 @@ fn a_bankrupt_accounts_collateral_passes_to_the_fund_with_its_debt() {
     assert_eq!(t.block(vec![ask, bid]), [OK, OK]);
     // At 1,150, account 2 has 9,000 − 13,500 = −4,500, and the fund nothing.
     assert_eq!(t.block(vec![oracle(PERP, 1_150)]), [OK]);
-    assert_eq!(t.liquidation(), [
-        Effect::Adl {
-            market: PERP,
-            bankrupt: 2,
-            account: 0,
-            side: 0,
-            qty_lots: 90,
-            price: 1_100,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 2,
-            size: 0,
-            realized: -9_000,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 0,
-            size: 0,
-            realized: 9_000,
-        },
-        Effect::CollateralSeized {
-            account: 2,
-            asset: BTC,
-            amount: 100,
-            value: 9_000,
-        },
-    ]);
+    assert_eq!(
+        t.liquidation(),
+        [
+            Effect::Adl {
+                market: PERP,
+                bankrupt: 2,
+                account: 0,
+                side: 0,
+                qty_lots: 90,
+                price: 1_100,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 2,
+                size: 0,
+                realized: -9_000,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 0,
+                size: 0,
+                realized: 9_000,
+            },
+            Effect::CollateralSeized {
+                account: 2,
+                asset: BTC,
+                amount: 100,
+                value: 9_000,
+            },
+        ]
+    );
     // Account 2 is clear; the fund holds the BTC and owes the 9,000.
     assert_eq!((t.s.cash(2), t.s.balance(2, BTC).free), (0, 0));
     assert_eq!(t.s.balance(INSURANCE_ACCOUNT, BTC).free, 100);
@@ -1085,24 +1120,33 @@ fn a_deficit_the_fund_cannot_cover_is_recorded_as_bad_debt() {
     assert_eq!(t.s.cash(2), -1_000);
     // BTC falls to 5: its 100 are worth 450 after the haircut.
     assert_eq!(t.block(vec![oracle(SPOT, 5)]), [OK]);
-    assert_eq!(t.liquidation(), vec![
-        Effect::CollateralSeized {
-            account: 2,
-            asset: BTC,
-            amount: 100,
-            value: 450,
-        },
-        Effect::LiquidationDeferred {
+    assert_eq!(
+        t.liquidation(),
+        vec![
+            Effect::CollateralSeized {
+                account: 2,
+                asset: BTC,
+                amount: 100,
+                value: 450,
+            },
+            Effect::LiquidationDeferred {
+                account: 2,
+                reason: Deferral::Bankrupt,
+            },
+        ]
+    );
+    assert_eq!(
+        (t.s.cash(2), t.s.insurance_fund(), t.s.insurance_debt()),
+        (-550, 0, 450)
+    );
+    assert_eq!(t.block(vec![]), []);
+    assert_eq!(
+        t.liquidation(),
+        vec![Effect::LiquidationDeferred {
             account: 2,
             reason: Deferral::Bankrupt,
-        },
-    ]);
-    assert_eq!((t.s.cash(2), t.s.insurance_fund(), t.s.insurance_debt()), (-550, 0, 450));
-    assert_eq!(t.block(vec![]), []);
-    assert_eq!(t.liquidation(), vec![Effect::LiquidationDeferred {
-        account: 2,
-        reason: Deferral::Bankrupt,
-    }]);
+        }]
+    );
     t.check_replay();
 }
 
@@ -1132,11 +1176,14 @@ fn funding_accrues_lazily_and_settles_when_a_position_changes() {
     assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000, 10_000));
     // Block 4, at 4 s: interval 2, the first tick.
     assert_eq!(t.block(vec![]), Vec::<Status>::new());
-    assert_eq!(t.liquidation(), [Effect::FundingTick {
-        market: PERP,
-        rate_ppb: 150_000,
-        index: 150_000_000,
-    }]);
+    assert_eq!(
+        t.liquidation(),
+        [Effect::FundingTick {
+            market: PERP,
+            rate_ppb: 150_000,
+            index: 150_000_000,
+        }]
+    );
     assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000 - 14, 10_000 + 13));
     assert_eq!((t.usdc(0), t.usdc(1)), (10_000, 10_000), "nothing paid yet");
 
@@ -1151,29 +1198,35 @@ fn funding_accrues_lazily_and_settles_when_a_position_changes() {
         .flat_map(|o| o.effects.iter().copied())
         .filter(|e| matches!(e, Effect::FundingSettled { .. }))
         .collect();
-    assert_eq!(settled, [
-        Effect::FundingSettled {
-            market: PERP,
-            account: 0,
-            amount: -14,
-        },
-        Effect::FundingSettled {
-            market: PERP,
-            account: 1,
-            amount: 13,
-        },
-    ]);
+    assert_eq!(
+        settled,
+        [
+            Effect::FundingSettled {
+                market: PERP,
+                account: 0,
+                amount: -14,
+            },
+            Effect::FundingSettled {
+                market: PERP,
+                account: 1,
+                amount: 13,
+            },
+        ]
+    );
     assert_eq!((t.usdc(0), t.usdc(1)), (10_000 - 14, 10_000 + 13));
     assert_eq!(t.usdc(PROTOCOL_ACCOUNT), 1, "the pool keeps the rounding");
     assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (60, -60));
 
     // Block 6, at 6 s: the second tick, on 60 lots each.
     assert_eq!(t.block(vec![]), Vec::<Status>::new());
-    assert_eq!(t.liquidation(), [Effect::FundingTick {
-        market: PERP,
-        rate_ppb: 150_000,
-        index: 300_000_000,
-    }]);
+    assert_eq!(
+        t.liquidation(),
+        [Effect::FundingTick {
+            market: PERP,
+            rate_ppb: 150_000,
+            index: 300_000_000,
+        }]
+    );
     assert_eq!((equity(&t, 0), equity(&t, 1)), (10_000 - 14 - 9, 10_000 + 13 + 9));
     // A restored replica carries the index, the samples and every
     // position's entry: the same outputs and roots from any height.
@@ -1215,51 +1268,54 @@ fn a_funding_tick_can_trigger_a_liquidation_in_the_same_block() {
         account: 2,
         id: OrderId::Nonce(1),
     };
-    assert_eq!(t.liquidation(), [
-        Effect::FundingTick {
-            market: PERP,
-            rate_ppb: 500_000,
-            index: 468_000_000,
-        },
-        Effect::Fill {
-            market: PERP,
-            maker,
-            taker: LIQ0,
-            taker_side: 1,
-            price_ticks: 930,
-            qty_lots: 1,
-            quote_amount: 930,
-            maker_fee: 0,
-            taker_fee: 0,
-        },
-        Effect::FundingSettled {
-            market: PERP,
-            account: 0,
-            amount: -43,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 0,
-            size: 89,
-            realized: -70,
-        },
-        Effect::Position {
-            market: PERP,
-            account: 2,
-            size: 1,
-            realized: 0,
-        },
-        Effect::Liquidation {
-            market: PERP,
-            account: 0,
-            seq: 0,
-            side: 1,
-            qty_lots: 1,
-            limit_ticks: 1,
-            filled_lots: 1,
-            fee: 10,
-        },
-    ]);
+    assert_eq!(
+        t.liquidation(),
+        [
+            Effect::FundingTick {
+                market: PERP,
+                rate_ppb: 500_000,
+                index: 468_000_000,
+            },
+            Effect::Fill {
+                market: PERP,
+                maker,
+                taker: LIQ0,
+                taker_side: 1,
+                price_ticks: 930,
+                qty_lots: 1,
+                quote_amount: 930,
+                maker_fee: 0,
+                taker_fee: 0,
+            },
+            Effect::FundingSettled {
+                market: PERP,
+                account: 0,
+                amount: -43,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 0,
+                size: 89,
+                realized: -70,
+            },
+            Effect::Position {
+                market: PERP,
+                account: 2,
+                size: 1,
+                realized: 0,
+            },
+            Effect::Liquidation {
+                market: PERP,
+                account: 0,
+                seq: 0,
+                side: 1,
+                qty_lots: 1,
+                limit_ticks: 1,
+                filled_lots: 1,
+                fee: 10,
+            },
+        ]
+    );
     assert!(t.s.margin(0).meets_maintenance());
     assert_eq!(t.usdc(0), 10_000 - 43 - 70 - 10);
     // The pool collected 43; account 1's short is owed 42 of it (42.12,
@@ -1312,7 +1368,13 @@ fn reduce_only_orders_are_clipped_to_the_position_they_reduce() {
         })
         .sum();
     assert_eq!(filled, 90);
-    assert!(!out.outcomes[1].effects.iter().any(|e| matches!(e, Effect::Cancelled { .. })), "nothing left over");
+    assert!(
+        !out.outcomes[1]
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Cancelled { .. })),
+        "nothing left over"
+    );
     assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (0, 0));
     // The rest of account 1's bid rests.
     assert_eq!(t.s.orders_of(1).iter().map(|(_, r, _)| r.qty_lots).sum::<u64>(), 60);
@@ -1385,7 +1447,10 @@ fn a_stop_fires_once_when_the_mark_crosses_it() {
     stop.side_kind = stop.side_kind.reduce_only();
     let stop = t.op(0, AccountOpBody::PlaceTrigger(stop));
     let take_id = t.next_nonce(0);
-    let take = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_100, Side::Ask, 1_050, 10)));
+    let take = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_100, Side::Ask, 1_050, 10)),
+    );
     let bid = t.place(1, PERP, Side::Bid, OrderKind::Limit, 940, 90);
     assert_eq!(t.block(vec![stop, take, bid]), [OK, OK, OK]);
     assert_eq!(t.s.triggers_of(0).len(), 2);
@@ -1396,12 +1461,15 @@ fn a_stop_fires_once_when_the_mark_crosses_it() {
     // Crossed: the stop fires, once.
     assert_eq!(t.block(vec![oracle(PERP, 945)]), [OK]);
     let fx = t.liquidation();
-    assert_eq!(fx.last(), Some(&Effect::TriggerFired {
-        market: PERP,
-        account: 0,
-        trigger: stop_id,
-        status: OK,
-    }));
+    assert_eq!(
+        fx.last(),
+        Some(&Effect::TriggerFired {
+            market: PERP,
+            account: 0,
+            trigger: stop_id,
+            status: OK,
+        })
+    );
     let filled: Vec<(u64, u64)> = fx
         .iter()
         .filter_map(|e| match e {
@@ -1416,7 +1484,10 @@ fn a_stop_fires_once_when_the_mark_crosses_it() {
         .collect();
     assert_eq!(filled, [(940, 90)]);
     assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (0, 0));
-    assert_eq!(t.s.triggers_of(0).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [take_id]);
+    assert_eq!(
+        t.s.triggers_of(0).iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [take_id]
+    );
     // Further down, nothing fires again.
     assert_eq!(t.block(vec![oracle(PERP, 930)]), [OK]);
     assert!(!t.liquidation().iter().any(|e| matches!(e, Effect::TriggerFired { .. })));
@@ -1432,7 +1503,10 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
     let refused = Status::Rejected(Code::Trigger);
     // Would fire at once (the mark is 1,000), not an IOC or market order, a
     // spot market, and a cancel of a trigger account 0 doesn't have.
-    let at_once = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_000, Side::Ask, 990, 1)));
+    let at_once = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_000, Side::Ask, 990, 1)),
+    );
     let mut limit = trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1);
     limit.side_kind = SideKind::new(Side::Ask, OrderKind::Limit, Stp::CancelMaker);
     let limit = t.op(0, AccountOpBody::PlaceTrigger(limit));
@@ -1447,9 +1521,15 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
 
     // Cancelled by the owner, and by a cancel-all in the market.
     let a = t.next_nonce(0);
-    let first = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)));
+    let first = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)),
+    );
     let cancel = t.op(0, AccountOpBody::CancelTrigger { trigger: a });
-    let second = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)));
+    let second = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)),
+    );
     let all = t.order(0, OrderBody::CancelAll { market: PERP });
     assert_eq!(t.block(vec![first, cancel, second, all]), [OK; 4]);
     assert!(t.s.triggers_of(0).is_empty());
@@ -1466,9 +1546,15 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
     let id1 = t.next_nonce(1);
     let cover = t.op(1, AccountOpBody::PlaceTrigger(cover));
     let id0 = t.next_nonce(0);
-    let more = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 955, Side::Bid, 1_300, 5)));
+    let more = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 955, Side::Bid, 1_300, 5)),
+    );
     let id2 = t.next_nonce(2);
-    let big = t.op(2, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 990, Side::Bid, 1_300, 100)));
+    let big = t.op(
+        2,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 990, Side::Bid, 1_300, 100)),
+    );
     assert_eq!(t.block(vec![ask, cover, more, big]), [OK; 4]);
     assert_eq!(t.block(vec![oracle(PERP, 940)]), [OK]);
     let fired: Vec<(u32, u64, Status)> = t
@@ -1476,14 +1562,23 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
         .iter()
         .filter_map(|e| match *e {
             Effect::TriggerFired {
-                account, trigger, status, ..
+                account,
+                trigger,
+                status,
+                ..
             } => Some((account, trigger, status)),
             _ => None,
         })
         .collect();
-    assert_eq!(fired, [(1, id1, OK), (0, id0, Status::Rejected(Code::Funds)), (2, id2, OK)]);
+    assert_eq!(
+        fired,
+        [(1, id1, OK), (0, id0, Status::Rejected(Code::Funds)), (2, id2, OK)]
+    );
     assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (90, -80));
-    assert!(t.s.orders_of(2).is_empty(), "account 2's ask, cancelled by its own trigger");
+    assert!(
+        t.s.orders_of(2).is_empty(),
+        "account 2's ask, cancelled by its own trigger"
+    );
     assert!(t.s.triggers_of(0).is_empty() && t.s.triggers_of(2).is_empty());
     t.check_replay();
 }

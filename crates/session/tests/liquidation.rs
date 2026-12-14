@@ -213,7 +213,13 @@ fn liquidation_and_adl_reach_their_owners() {
         });
     }
 
-    let identity = Identity::attested(&quoter(), keys(0, TEST_BLINDING_KEY).output, ROOTS, b"registered".to_vec()).unwrap();
+    let identity = Identity::attested(
+        &quoter(),
+        keys(0, TEST_BLINDING_KEY).output,
+        ROOTS,
+        b"registered".to_vec(),
+    )
+    .unwrap();
     let server = Server::start("127.0.0.1:0", TEST_CHAIN, identity, view.clone()).unwrap();
     let policy = Policy {
         chain: TEST_CHAIN,
@@ -258,19 +264,22 @@ fn liquidation_and_adl_reach_their_owners() {
     // Rechecked, it's still below maintenance, and nothing is left on the
     // book to close into: no order is placed, and it waits. It goes on
     // waiting while blocks pass, recorded once.
-    assert_eq!(&rows[2..], [
-        Event::Waiting {
-            reason: Deferral::NoLiquidity
-        },
-        Event::Adl {
-            market: PERP,
-            bankrupt: true,
-            side: 1,
-            qty_lots: 70,
-            price: 926,
-        },
-        Event::InsurancePayout { amount: 980 },
-    ]);
+    assert_eq!(
+        &rows[2..],
+        [
+            Event::Waiting {
+                reason: Deferral::NoLiquidity
+            },
+            Event::Adl {
+                market: PERP,
+                bankrupt: true,
+                side: 1,
+                qty_lots: 70,
+                price: 926,
+            },
+            Event::InsurancePayout { amount: 980 },
+        ]
+    );
     assert_eq!(positions(&mut c), (vec![], 0));
 
     // The ADL counterparty: deleveraged, buying back 70 of its 100 short.
@@ -279,13 +288,16 @@ fn liquidation_and_adl_reach_their_owners() {
         .into_iter()
         .filter(|e| !matches!(e, Event::Order(_)))
         .collect();
-    assert_eq!(rows, [Event::Adl {
-        market: PERP,
-        bankrupt: false,
-        side: 0,
-        qty_lots: 70,
-        price: 926,
-    }]);
+    assert_eq!(
+        rows,
+        [Event::Adl {
+            market: PERP,
+            bankrupt: false,
+            side: 0,
+            qty_lots: 70,
+            price: 926,
+        }]
+    );
     assert_eq!(positions(&mut c).0, [(PERP, -30)]);
 
     // The maker filled by the closing order sees only its own orders, and

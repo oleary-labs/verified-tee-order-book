@@ -164,7 +164,11 @@ pub(crate) fn liquidation_remainder(risk: &PerpRisk, notional: u128, budget: i12
     let mut floor = 0u128;
     for (i, t) in risk.tiers.iter().enumerate() {
         let last = i + 1 == risk.tiers.len();
-        let ceiling = if last { notional } else { notional.min(t.notional_ceiling) };
+        let ceiling = if last {
+            notional
+        } else {
+            notional.min(t.notional_ceiling)
+        };
         if ceiling <= floor {
             break;
         }

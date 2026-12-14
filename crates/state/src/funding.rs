@@ -213,7 +213,11 @@ impl State {
         if amount != 0 {
             self.cash_delta(account, amount);
             self.cash_delta(PROTOCOL_ACCOUNT, -amount);
-            fx.push(Effect::FundingSettled { market, account, amount });
+            fx.push(Effect::FundingSettled {
+                market,
+                account,
+                amount,
+            });
         }
     }
 }

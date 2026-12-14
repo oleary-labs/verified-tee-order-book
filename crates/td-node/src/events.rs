@@ -102,7 +102,11 @@ pub enum Event {
     /// The mark crossed one of the account's triggers: its order was placed
     /// (its fills are among the account's fills, as order
     /// `OrderId::Nonce(trigger)`), or refused with `status`.
-    TriggerFired { market: MarketId, trigger: u64, status: Status },
+    TriggerFired {
+        market: MarketId,
+        trigger: u64,
+        status: Status,
+    },
     /// One of the account's triggers was cancelled by a cancel-all in its
     /// market. (A trigger cancelled by its own operation is that
     /// operation's outcome.)
@@ -139,13 +143,24 @@ pub fn account_events(block: &InputBlock, outcomes: &[OutcomeRecord]) -> Vec<Acc
 fn funding_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
     for e in effects {
         let (account, event) = match *e {
-            Effect::FundingSettled { market, account, amount } => (account, Event::FundingSettled { market, amount }),
+            Effect::FundingSettled {
+                market,
+                account,
+                amount,
+            } => (account, Event::FundingSettled { market, amount }),
             Effect::TriggerFired {
                 market,
                 account,
                 trigger,
                 status,
-            } => (account, Event::TriggerFired { market, trigger, status }),
+            } => (
+                account,
+                Event::TriggerFired {
+                    market,
+                    trigger,
+                    status,
+                },
+            ),
             Effect::TriggerCancelled {
                 market,
                 account,
@@ -243,10 +258,11 @@ fn block_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
             // A closing order's unfilled remainder: its Liquidation event
             // says what filled.
             Effect::Cancelled {
-                order: state::OrderKey {
-                    id: OrderId::Liquidation { .. },
-                    ..
-                },
+                order:
+                    state::OrderKey {
+                        id: OrderId::Liquidation { .. },
+                        ..
+                    },
                 ..
             } => {}
             Effect::Cancelled {
@@ -425,60 +441,87 @@ mod tests {
             .into_iter()
             .map(|e| (e.account, e.event))
             .collect();
-        assert_eq!(got, [
-            (2, Event::ChannelClosed {
-                channel: 9,
-                end: ChannelEnd::Expired,
-            }),
-            (4, Event::Order(OrderOutcome {
-                account: 4,
-                id: OrderId::Nonce(1),
-                kind: OutcomeKind::Place,
-                status: Status::Accepted,
-                filled: 0,
-                rested: 5,
-                cancelled: None,
-            })),
-            (1, Event::OrderCancelled {
-                market: PERP,
-                id: OrderId::Nonce(8),
-                qty_lots: 3,
-                reason: CancelReason::Liquidation,
-            }),
-            // The closing order's unfilled remainder is not its own event.
-            (1, Event::Liquidation {
-                market: PERP,
-                seq: 0,
-                side: 1,
-                qty_lots: 10,
-                limit_ticks: 90,
-                filled_lots: 5,
-                fee: 4,
-            }),
-            (1, Event::Adl {
-                market: PERP,
-                bankrupt: true,
-                side: 1,
-                qty_lots: 5,
-                price: 95,
-            }),
-            (5, Event::Adl {
-                market: PERP,
-                bankrupt: false,
-                side: 0,
-                qty_lots: 5,
-                price: 95,
-            }),
-            (1, Event::CollateralSeized {
-                asset: 2,
-                amount: 7,
-                value: 60,
-            }),
-            (1, Event::InsurancePayout { amount: 30 }),
-            (6, Event::Waiting {
-                reason: Deferral::Stale,
-            }),
-        ]);
+        assert_eq!(
+            got,
+            [
+                (
+                    2,
+                    Event::ChannelClosed {
+                        channel: 9,
+                        end: ChannelEnd::Expired,
+                    }
+                ),
+                (
+                    4,
+                    Event::Order(OrderOutcome {
+                        account: 4,
+                        id: OrderId::Nonce(1),
+                        kind: OutcomeKind::Place,
+                        status: Status::Accepted,
+                        filled: 0,
+                        rested: 5,
+                        cancelled: None,
+                    })
+                ),
+                (
+                    1,
+                    Event::OrderCancelled {
+                        market: PERP,
+                        id: OrderId::Nonce(8),
+                        qty_lots: 3,
+                        reason: CancelReason::Liquidation,
+                    }
+                ),
+                // The closing order's unfilled remainder is not its own event.
+                (
+                    1,
+                    Event::Liquidation {
+                        market: PERP,
+                        seq: 0,
+                        side: 1,
+                        qty_lots: 10,
+                        limit_ticks: 90,
+                        filled_lots: 5,
+                        fee: 4,
+                    }
+                ),
+                (
+                    1,
+                    Event::Adl {
+                        market: PERP,
+                        bankrupt: true,
+                        side: 1,
+                        qty_lots: 5,
+                        price: 95,
+                    }
+                ),
+                (
+                    5,
+                    Event::Adl {
+                        market: PERP,
+                        bankrupt: false,
+                        side: 0,
+                        qty_lots: 5,
+                        price: 95,
+                    }
+                ),
+                (
+                    1,
+                    Event::CollateralSeized {
+                        asset: 2,
+                        amount: 7,
+                        value: 60,
+                    }
+                ),
+                (1, Event::InsurancePayout { amount: 30 }),
+                (
+                    6,
+                    Event::Waiting {
+                        reason: Deferral::Stale,
+                    }
+                ),
+            ]
+        );
     }
 
     /// Funding settled while an input's fills change positions reaches both
@@ -508,11 +551,32 @@ mod tests {
             .filter(|e| !matches!(e.event, Event::Order(_)))
             .map(|e| (e.account, e.event))
             .collect();
-        assert_eq!(got, [
-            (4, Event::FundingSettled { market: PERP, amount: -14 }),
-            (9, Event::FundingSettled { market: PERP, amount: 13 }),
-            (1, Event::FundingSettled { market: PERP, amount: 5 }),
-        ]);
+        assert_eq!(
+            got,
+            [
+                (
+                    4,
+                    Event::FundingSettled {
+                        market: PERP,
+                        amount: -14
+                    }
+                ),
+                (
+                    9,
+                    Event::FundingSettled {
+                        market: PERP,
+                        amount: 13
+                    }
+                ),
+                (
+                    1,
+                    Event::FundingSettled {
+                        market: PERP,
+                        amount: 5
+                    }
+                ),
+            ]
+        );
     }
 
     /// A fired trigger reaches its owner; so does one cancelled by a
@@ -549,14 +613,26 @@ mod tests {
             .filter(|e| !matches!(e.event, Event::Order(_)))
             .map(|e| (e.account, e.event))
             .collect();
-        assert_eq!(got, [
-            (4, Event::TriggerCancelled { market: PERP, trigger: 7 }),
-            (9, Event::TriggerFired {
-                market: PERP,
-                trigger: 3,
-                status: Status::Rejected(state::Code::Funds),
-            }),
-        ]);
+        assert_eq!(
+            got,
+            [
+                (
+                    4,
+                    Event::TriggerCancelled {
+                        market: PERP,
+                        trigger: 7
+                    }
+                ),
+                (
+                    9,
+                    Event::TriggerFired {
+                        market: PERP,
+                        trigger: 3,
+                        status: Status::Rejected(state::Code::Funds),
+                    }
+                ),
+            ]
+        );
     }
 
     /// Inputs past the end of the block, and inputs that name no account,

@@ -49,7 +49,11 @@ fn a_shocked_perp_position_is_liquidated_and_its_owner_sees_it() {
     // Go long, 20 lots at a time, until about 100.
     let size = |gw: &Gateway| {
         let s = gw.lock();
-        s.account.positions.iter().find(|p| p.market == perp).map_or(0, |p| p.size_lots)
+        s.account
+            .positions
+            .iter()
+            .find(|p| p.market == perp)
+            .map_or(0, |p| p.size_lots)
     };
     for _ in 0..30 {
         if size(&gw) >= TARGET_LOTS {
@@ -73,7 +77,9 @@ fn a_shocked_perp_position_is_liquidated_and_its_owner_sees_it() {
         }
         std::thread::sleep(Duration::from_millis(1_500));
     }
-    wait("the long position", Duration::from_secs(10), || size(&gw) >= TARGET_LOTS);
+    wait("the long position", Duration::from_secs(10), || {
+        size(&gw) >= TARGET_LOTS
+    });
     // Let the session catch up with the last fill.
     std::thread::sleep(Duration::from_secs(2));
 
@@ -83,11 +89,19 @@ fn a_shocked_perp_position_is_liquidated_and_its_owner_sees_it() {
     let (lots, mark, equity, maintenance) = {
         let s = gw.lock();
         let p = s.account.positions.iter().find(|p| p.market == perp).expect("position");
-        (p.size_lots, p.mark_ticks.expect("marked"), s.account.margin.0, s.account.margin.1)
+        (
+            p.size_lots,
+            p.mark_ticks.expect("marked"),
+            s.account.margin.0,
+            s.account.margin.1,
+        )
     };
     let notional = lots as f64 * mark as f64;
     let drop = (equity as f64 - 0.0125 * notional) / (0.9875 * notional);
-    assert!((0.02..0.5).contains(&drop), "{lots} lots at {mark}, equity {equity}: drop {drop}");
+    assert!(
+        (0.02..0.5).contains(&drop),
+        "{lots} lots at {mark}, equity {equity}: drop {drop}"
+    );
     let bps = -(drop * 10_000.0).round() as i64;
     println!("{lots} lots at {mark}; equity {equity}, maintenance {maintenance}; shock {bps} bps");
     let before = gw.lock().account.activity.len();
@@ -95,14 +109,18 @@ fn a_shocked_perp_position_is_liquidated_and_its_owner_sees_it() {
 
     // The liquidation reaches the owner: a closing order that filled, and
     // a smaller position.
-    wait("a liquidation in the account's activity", Duration::from_secs(30), || {
-        let s = gw.lock();
-        s.account
+    wait(
+        "a liquidation in the account's activity",
+        Duration::from_secs(30),
+        || {
+            let s = gw.lock();
+            s.account
             .activity
             .iter()
             .take(s.account.activity.len().saturating_sub(before))
             .any(|r| matches!(r.event, Event::Liquidation { market, filled_lots, .. } if market == perp && filled_lots > 0))
-    });
+        },
+    );
     wait("a smaller position", Duration::from_secs(10), || size(&gw) < lots);
     {
         let s = gw.lock();

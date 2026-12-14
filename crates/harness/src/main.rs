@@ -696,7 +696,11 @@ fn state_bench(cfg: &WorkloadConfig, block_ms: u64) -> Result<()> {
         commit_ns += c.as_nanos();
         for o in out.outcomes.iter().filter(|o| o.index != state::BLOCK_LEVEL) {
             accepted += usize::from(o.status == state::Status::Accepted);
-            fills += o.effects.iter().filter(|e| matches!(e, state::Effect::Fill { .. })).count();
+            fills += o
+                .effects
+                .iter()
+                .filter(|e| matches!(e, state::Effect::Fill { .. }))
+                .count();
         }
         inputs += input.inputs.len();
         per_block.push((

@@ -92,9 +92,7 @@ impl Model {
     /// interval. Returns the tick the engine should have recorded.
     fn step(&mut self, s: &State, time_ns: u64) -> Option<(i64, i128)> {
         let fresh = !s.is_stale(PERP);
-        if fresh
-            && let Some(index) = s.index(PERP)
-        {
+        if fresh && let Some(index) = s.index(PERP) {
             let book = s.book(PERP).unwrap();
             if let (Some(bid), Some(ask)) = (impact(book, Side::Bid, IMPACT), impact(book, Side::Ask, IMPACT)) {
                 let idx = index as i128 * FUNDING_SCALE;
@@ -125,7 +123,11 @@ impl Model {
         };
         *self
             .stats
-            .entry(if rate.unsigned_abs() == CAP as u128 { "tick at the cap" } else { "tick" })
+            .entry(if rate.unsigned_abs() == CAP as u128 {
+                "tick at the cap"
+            } else {
+                "tick"
+            })
             .or_default() += 1;
         let per_lot_rate = rate * mark as i128;
         self.index += per_lot_rate;
@@ -345,7 +347,12 @@ fn lazy_funding_matches_settling_every_interval_and_conserves() {
             for e in &o.effects {
                 match *e {
                     Effect::FundingSettled { account, amount, .. } => {
-                        assert_eq!(amount, m.rounded(account), "settlement, account {account}, height {}", t.h);
+                        assert_eq!(
+                            amount,
+                            m.rounded(account),
+                            "settlement, account {account}, height {}",
+                            t.h
+                        );
                         assert_ne!(amount, 0, "an empty settlement recorded");
                         m.owed.insert(account, 0);
                         m.settled += amount;
@@ -354,7 +361,12 @@ fn lazy_funding_matches_settling_every_interval_and_conserves() {
                     // A position changing settles first: what's left
                     // owed is under a unit, and is dropped.
                     Effect::Position { account, .. } => {
-                        assert_eq!(m.rounded(account), 0, "unsettled change, account {account}, height {}", t.h);
+                        assert_eq!(
+                            m.rounded(account),
+                            0,
+                            "unsettled change, account {account}, height {}",
+                            t.h
+                        );
                         m.owed.insert(account, 0);
                     }
                     Effect::FundingTick { rate_ppb, index, .. } => ticks.push((rate_ppb, index)),
@@ -409,7 +421,12 @@ fn lazy_funding_matches_settling_every_interval_and_conserves() {
             let r = restore(blinding(), &image.to_state_image(), root, 2).unwrap();
             let (mut state, mut c) = (r.state, r.committer);
             for (block, out, root) in &t.log[i + 1..] {
-                assert_eq!(&state.apply(block).unwrap(), out, "after restore, height {}", block.height);
+                assert_eq!(
+                    &state.apply(block).unwrap(),
+                    out,
+                    "after restore, height {}",
+                    block.height
+                );
                 assert_eq!(c.commit(block.height, &out.changes).state_root, *root);
             }
         }

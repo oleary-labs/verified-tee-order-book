@@ -21,8 +21,8 @@ use detrand::Rng;
 use merkle::Blinding;
 use state::snapshot::{Image, restore};
 use state::*;
-use types::hash::{Domain, Hash32, hash_value};
 use types::account::RegisterAccount;
+use types::hash::{Domain, Hash32, hash_value};
 use types::order::{Order, OrderBody, OrderKind, Side, SideKind, Stp};
 use types::system::{
     AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
@@ -264,7 +264,9 @@ impl Sim {
             ledger.check(&self.s);
             for e in &got {
                 match *e {
-                    Effect::Liquidation { account, filled_lots, .. } => {
+                    Effect::Liquidation {
+                        account, filled_lots, ..
+                    } => {
                         self.liquidated.insert(account);
                         self.count("closing orders", 1);
                         self.count("lots closed into the book", filled_lots);
@@ -328,7 +330,12 @@ impl Sim {
                 let r = restore(blinding(), &image.to_state_image(), root, 2).unwrap();
                 let (mut state, mut c) = (r.state, r.committer);
                 for (block, out, root) in &self.log[i + 1..] {
-                    assert_eq!(&state.apply(block).unwrap(), out, "after restore, height {}", block.height);
+                    assert_eq!(
+                        &state.apply(block).unwrap(),
+                        out,
+                        "after restore, height {}",
+                        block.height
+                    );
                     assert_eq!(c.commit(block.height, &out.changes).state_root, *root);
                 }
             }
@@ -459,14 +466,21 @@ fn price_shocks_liquidate_correctly() {
     let mut all: BTreeMap<u64, BTreeMap<&'static str, u64>> = BTreeMap::new();
     for (seed, shock) in [(1, 500), (2, 1_000), (3, 2_000), (4, 4_000)] {
         let (stats, share, d) = scenario(seed, shock);
-        println!("shock {:>4} bps: {:>5.1}% of traders liquidated, {stats:?}", shock, share as f64 / 100.0);
+        println!(
+            "shock {:>4} bps: {:>5.1}% of traders liquidated, {stats:?}",
+            shock,
+            share as f64 / 100.0
+        );
         digest = hash_value(Domain::Agreement, &(digest, d));
         all.insert(shock, stats);
     }
     let get = |shock: u64, k: &str| all[&shock].get(k).copied().unwrap_or(0);
     // Every path is exercised somewhere.
     assert!(get(500, "closing orders") > 0);
-    assert!(get(4_000, "deleveragings") > 0, "a 40% gap past the ladders deleverages");
+    assert!(
+        get(4_000, "deleveragings") > 0,
+        "a 40% gap past the ladders deleverages"
+    );
     assert!(get(4_000, "payouts") > 0);
     // Larger shocks leave the thinned book less to absorb, the fund less
     // to cover, and deleveraging more to do.

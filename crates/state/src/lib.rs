@@ -45,10 +45,10 @@ use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 
 pub use commit::{Committer, StateChanges, StateRoots};
 pub use input::{Input, InputBlock};
+pub use liquidate::{DEFAULT_LIQUIDATION_CAP, INSURANCE_ACCOUNT};
 pub use outcome::{
     BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Deferral, Effect, OrderKey, OutcomeRecord, Status, outcomes_root,
 };
-pub use liquidate::{DEFAULT_LIQUIDATION_CAP, INSURANCE_ACCOUNT};
 pub use perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Margin};
 pub use window::Window;
 
@@ -317,9 +317,7 @@ impl State {
 
     /// An account's position in a perp market: signed lots and signed entry cost.
     pub fn position(&self, account: AccountId, market: MarketId) -> (i64, i128) {
-        self.slots
-            .get(&(account, market))
-            .map_or((0, 0), |s| (s.size, s.cost))
+        self.slots.get(&(account, market)).map_or((0, 0), |s| (s.size, s.cost))
     }
 
     /// An account's open positions, by market: signed lots and signed
@@ -393,8 +391,7 @@ impl State {
     /// The insurance fund's free settlement-asset balance: what it can pay
     /// out to cover deficits.
     pub fn insurance_fund(&self) -> u128 {
-        self.settlement
-            .map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
+        self.settlement.map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
     }
 
     /// What the insurance fund owes, in the settlement asset, for the
@@ -1311,7 +1308,9 @@ impl State {
                 }
                 b.free -= amount as u128;
                 // Collateral may leave only while the account keeps its initial margin.
-                if self.collateral.contains_key(&asset) && self.has_perps(account) && !self.margin(account).meets_initial()
+                if self.collateral.contains_key(&asset)
+                    && self.has_perps(account)
+                    && !self.margin(account).meets_initial()
                 {
                     self.balances.get_mut(&(account, asset)).expect("just debited").free += amount as u128;
                     return Err(Code::Funds);
@@ -1602,10 +1601,14 @@ impl State {
             Leaf::Position(a, m) => {
                 // The funding entry joins once it's nonzero, so positions in
                 // markets without funding encode as before.
-                let v = self.slots.get(&(a, m)).filter(|s| s.size != 0).map(|s| match s.funding_entry {
-                    0 => enc(&(s.size, s.cost)),
-                    e => enc(&(s.size, s.cost, e)),
-                });
+                let v = self
+                    .slots
+                    .get(&(a, m))
+                    .filter(|s| s.size != 0)
+                    .map(|s| match s.funding_entry {
+                        0 => enc(&(s.size, s.cost)),
+                        e => enc(&(s.size, s.cost, e)),
+                    });
                 (Namespace::Position, enc(&(a, m)), v)
             }
             Leaf::Margin(a) => (Namespace::Margin, enc(&a), self.cash.get(&a).map(enc)),
@@ -1614,7 +1617,10 @@ impl State {
                 (Namespace::Collateral, enc(&asset), Some(enc(&(c.haircut_bps, c.price))))
             }
             Leaf::Oracle(m) => {
-                let o = self.markets[&m].oracle.as_ref().expect("oracle leaf for a configured market");
+                let o = self.markets[&m]
+                    .oracle
+                    .as_ref()
+                    .expect("oracle leaf for a configured market");
                 (
                     Namespace::Oracle,
                     enc(&m),
@@ -1652,11 +1658,7 @@ impl State {
                 (Namespace::Global, Vec::new(), Some(v))
             }
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
-            Leaf::Trigger(a, id) => (
-                Namespace::Trigger,
-                enc(&(a, id)),
-                self.triggers.get(&(a, id)).map(enc),
-            ),
+            Leaf::Trigger(a, id) => (Namespace::Trigger, enc(&(a, id)), self.triggers.get(&(a, id)).map(enc)),
             Leaf::Funding(m) => {
                 let f = self.markets[&m]
                     .perp
@@ -1666,7 +1668,14 @@ impl State {
                 (
                     Namespace::Funding,
                     enc(&m),
-                    Some(enc(&(f.config, f.index, f.premium_sum, f.samples, f.last_interval, f.rate))),
+                    Some(enc(&(
+                        f.config,
+                        f.index,
+                        f.premium_sum,
+                        f.samples,
+                        f.last_interval,
+                        f.rate,
+                    ))),
                 )
             }
         }
@@ -1676,7 +1685,10 @@ impl State {
     /// equal and as recorded, and every slot matching what the books and
     /// positions say it should be.
     fn audit_perps(&self) {
-        assert!(self.cash.values().all(|&c| c < 0), "cash must be a debt, and absent when zero");
+        assert!(
+            self.cash.values().all(|&c| c < 0),
+            "cash must be a debt, and absent when zero"
+        );
         let mut expected: BTreeMap<(AccountId, MarketId), Slot> = BTreeMap::new();
         let mut orders: BTreeMap<OrderKey, (Side, u64)> = BTreeMap::new();
         for (&id, m) in &self.markets {
@@ -1733,8 +1745,7 @@ impl State {
         }
         // Fills are zero-sum, so in the settlement asset, balances plus
         // perps cash less open entry cost is what came in.
-        let perps_adjust: i128 =
-            self.cash.values().sum::<i128>() - self.slots.values().map(|s| s.cost).sum::<i128>();
+        let perps_adjust: i128 = self.cash.values().sum::<i128>() - self.slots.values().map(|s| s.cost).sum::<i128>();
         for (asset, &s) in supply {
             let mut h = held.get(asset).copied().unwrap_or(0) as i128;
             if Some(*asset) == self.settlement {

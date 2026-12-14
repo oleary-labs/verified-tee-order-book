@@ -154,7 +154,10 @@ fn adversarial_sources_stay_outside_the_index() {
         let index = s.index(M);
         if s.is_stale(M) {
             stale_blocks += 1;
-            assert!(honest.len() + adversaries < 3, "stale with enough fresh sources (height {h})");
+            assert!(
+                honest.len() + adversaries < 3,
+                "stale with enough fresh sources (height {h})"
+            );
             assert_eq!(index, before, "a stale market holds its index (height {h})");
         } else if honest.len() > adversaries {
             let index = index.unwrap();

@@ -132,11 +132,7 @@ impl State {
         let mut out = Vec::new();
         self.walk_margins(accounts, |account, m, in_debt, slots| {
             let exposed = in_debt || slots.iter().any(|(_, s)| s.size != 0);
-            if exposed
-                && !m.meets_maintenance()
-                && account != INSURANCE_ACCOUNT
-                && account != crate::PROTOCOL_ACCOUNT
-            {
+            if exposed && !m.meets_maintenance() && account != INSURANCE_ACCOUNT && account != crate::PROTOCOL_ACCOUNT {
                 out.push((*m, account));
             }
         });
@@ -241,7 +237,10 @@ impl State {
         for (&asset, c) in &self.collateral {
             if let CollateralPrice::Market(id) = c.price
                 && stale(id)
-                && self.balances.get(&(account, asset)).is_some_and(|b| b.free + b.locked > 0)
+                && self
+                    .balances
+                    .get(&(account, asset))
+                    .is_some_and(|b| b.free + b.locked > 0)
             {
                 return Some(Deferral::Stale);
             }
@@ -482,8 +481,7 @@ impl State {
 
     /// The insurance fund's free settlement balance: what it can pay out.
     fn fund_free(&self) -> u128 {
-        self.settlement
-            .map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
+        self.settlement.map_or(0, |a| self.balance(INSURANCE_ACCOUNT, a).free)
     }
 
     /// A bankrupt account the book can't close further: deleverage what's
@@ -564,7 +562,11 @@ impl State {
         let price = if long {
             // q × p = q × mark − backing, at least the mark.
             let need = q * mark as i128 - backing;
-            let p = if need <= 0 { 0 } else { (need as u128).div_ceil(q as u128) };
+            let p = if need <= 0 {
+                0
+            } else {
+                (need as u128).div_ceil(q as u128)
+            };
             p.max(mark).min(max)
         } else {
             // q × p = q × mark + backing, at most the mark.
@@ -576,7 +578,9 @@ impl State {
         let mut left = s.size.unsigned_abs();
         while left > 0 {
             let queue = self.adl_queue(queues, key);
-            let other = *queue.front().expect("open interest balances, so the other side covers it");
+            let other = *queue
+                .front()
+                .expect("open interest balances, so the other side covers it");
             let size = self.slots.get(&(other, market)).map_or(0, |s| s.size);
             if size == 0 || (size > 0) == long {
                 queue.pop_front();

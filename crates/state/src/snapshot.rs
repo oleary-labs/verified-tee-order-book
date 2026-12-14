@@ -30,7 +30,9 @@ use types::{AccountId, AssetId, ChannelId, Height, MarketId, PublicKey};
 use crate::commit::{Committer, StateChanges, namespace, subtree};
 use crate::oracle::Oracle;
 use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Perp, Slot};
-use crate::{Account, Balance, Channel, DEFAULT_LIQUIDATION_CAP, Leaf, Lock, Market, OrderKey, State, Window, open_lots};
+use crate::{
+    Account, Balance, Channel, DEFAULT_LIQUIDATION_CAP, Leaf, Lock, Market, OrderKey, State, Window, open_lots,
+};
 
 /// One committed leaf.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
@@ -466,7 +468,10 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         let id: MarketId = de(&l.id, "oracle ID")?;
         type OracleLeaf = (OracleConfig, Vec<(u16, u64, u64)>, Option<u64>, bool, i128, Option<u64>);
         let (config, quotes, index, stale, ema, mark): OracleLeaf = de(&l.value, "oracle leaf")?;
-        let m = s.markets.get_mut(&id).ok_or(malformed("oracle for an unknown market"))?;
+        let m = s
+            .markets
+            .get_mut(&id)
+            .ok_or(malformed("oracle for an unknown market"))?;
         config.validate().map_err(malformed)?;
         let in_range = |p: u64| (1..=MAX_PERP_PRICE_TICKS).contains(&p);
         if config.market != id
@@ -596,7 +601,9 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         };
         let perp = s.markets.get(&market).is_some_and(|m| m.perp.is_some());
         if !perp || account as usize >= s.accounts.len() || size == 0 || size.unsigned_abs() > MAX_PERP_LOTS {
-            return Err(malformed("position in an unknown perp market or account, flat, or too large"));
+            return Err(malformed(
+                "position in an unknown perp market or account, flat, or too large",
+            ));
         }
         s.slots.insert(
             (account, market),
@@ -612,12 +619,16 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         let (account, id): (AccountId, u64) = de(&l.id, "trigger ID")?;
         let t: types::account::TriggerOrder = de(&l.value, "trigger leaf")?;
         let perp = s.markets.get(&t.market).is_some_and(|m| m.perp.is_some());
-        let ok_kind = matches!(t.side_kind.kind(), types::order::OrderKind::Ioc | types::order::OrderKind::Market);
+        let ok_kind = matches!(
+            t.side_kind.kind(),
+            types::order::OrderKind::Ioc | types::order::OrderKind::Market
+        );
         if !perp || !ok_kind || account as usize >= s.accounts.len() || t.qty_lots == 0 || t.qty_lots > MAX_PERP_LOTS {
             return Err(malformed("trigger for an unknown account or market, or malformed"));
         }
         s.triggers.insert((account, id), t);
-        s.trigger_book.insert((t.market, t.direction, t.trigger_ticks, account, id));
+        s.trigger_book
+            .insert((t.market, t.direction, t.trigger_ticks, account, id));
     }
     let owners: Vec<AccountId> = s.triggers.keys().map(|k| k.0).collect();
     if owners

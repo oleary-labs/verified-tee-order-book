@@ -295,7 +295,10 @@ fn describe(e: &td_node::Event) -> String {
             side(s)
         ),
         Event::OrderCancelled {
-            market, id, qty_lots, reason,
+            market,
+            id,
+            qty_lots,
+            reason,
         } => format!("order {id:?} in market {market} cancelled ({reason:?}): {qty_lots} lots"),
         Event::Adl {
             market,
@@ -305,7 +308,11 @@ fn describe(e: &td_node::Event) -> String {
             price,
         } => format!(
             "{}: {} {qty_lots} in market {market} at {price}",
-            if bankrupt { "deleveraged (bankrupt)" } else { "deleveraged against a bankrupt account" },
+            if bankrupt {
+                "deleveraged (bankrupt)"
+            } else {
+                "deleveraged against a bankrupt account"
+            },
             side(s)
         ),
         Event::CollateralSeized { asset, amount, value } => {
@@ -314,7 +321,11 @@ fn describe(e: &td_node::Event) -> String {
         Event::InsurancePayout { amount } => format!("insurance fund covered {amount}"),
         Event::Waiting { reason } => format!("below maintenance, waiting: {reason:?}"),
         Event::ChannelClosed { channel, end } => format!("channel {channel} closed ({end:?})"),
-        Event::TriggerFired { market, trigger, status } => match status {
+        Event::TriggerFired {
+            market,
+            trigger,
+            status,
+        } => match status {
             state::Status::Accepted => format!("trigger {trigger} in market {market} fired"),
             state::Status::Rejected(c) => {
                 format!("trigger {trigger} in market {market} fired, its order refused: {c:?}")

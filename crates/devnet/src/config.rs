@@ -11,8 +11,8 @@ use state::Input;
 use types::account::RegisterAccount;
 use types::hash::{Domain, hash_parts};
 use types::system::{
-    AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus,
-    FundingConfig, NotaryInfo, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, ChannelPolicy, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig,
+    MarketStatus, NotaryInfo, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 use types::{ChainId, ProducerId, PublicKey};
 

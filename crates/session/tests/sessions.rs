@@ -241,7 +241,10 @@ fn an_account_sees_its_positions_and_margin() {
                     .collect();
                 let want: Vec<_> = positions.iter().copied().zip(marks).collect();
                 assert_eq!(got, want, "account {account} positions");
-                assert_eq!((equity, initial, maintenance), (margin.equity, margin.initial, margin.maintenance));
+                assert_eq!(
+                    (equity, initial, maintenance),
+                    (margin.equity, margin.initial, margin.maintenance)
+                );
                 with_positions += usize::from(!rows.is_empty());
             }
             other => panic!("{other:?}"),

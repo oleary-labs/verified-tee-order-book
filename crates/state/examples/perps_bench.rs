@@ -22,7 +22,6 @@ use types::system::{
     OracleUpdate, PerpRisk, RiskTier,
 };
 
-
 const USDC: u16 = 0;
 const MID: u64 = 1_000;
 
@@ -410,7 +409,9 @@ fn oracle_cost(accounts: u32, markets: u16, sources: u16, blocks: u64) -> (f64, 
 
 fn oracle_sweep() {
     let markets = 8u16;
-    println!("\n4. Oracle: {markets} markets, every account holding a position in each; one quote per source per market per block");
+    println!(
+        "\n4. Oracle: {markets} markets, every account holding a position in each; one quote per source per market per block"
+    );
     println!(
         "   {:<10} {:<8} {:>16} {:>12} {:>18} {:>14}",
         "accounts", "sources", "µs/quote block", "µs/quote", "µs/empty block", "leaves/block"

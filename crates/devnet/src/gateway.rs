@@ -688,7 +688,12 @@ impl Gateway {
                 }
                 s.oracle_due = false;
                 let quotes: Vec<_> = (self.d.markets..self.d.markets + self.d.perps)
-                    .map(|m| (m, s.reference[self.d.underlying(m) as usize].exp().round().max(1.0) as u64))
+                    .map(|m| {
+                        (
+                            m,
+                            s.reference[self.d.underlying(m) as usize].exp().round().max(1.0) as u64,
+                        )
+                    })
                     .collect();
                 s.oracle.extend(quotes.iter().copied());
                 quotes

@@ -323,18 +323,30 @@ mod tests {
         ix.record_events(13, &[payout]);
         ix.record_events(14, &[waiting(1, Deferral::NoLiquidity)]);
         ix.record_events(15, &[waiting(1, Deferral::NoLiquidity)]);
-        assert_eq!(rows(&ix, 1), [
-            (10, Event::Waiting {
-                reason: Deferral::Stale
-            }),
-            (12, Event::Waiting {
-                reason: Deferral::NoLiquidity
-            }),
-            (13, Event::InsurancePayout { amount: 5 }),
-            (14, Event::Waiting {
-                reason: Deferral::NoLiquidity
-            }),
-        ]);
+        assert_eq!(
+            rows(&ix, 1),
+            [
+                (
+                    10,
+                    Event::Waiting {
+                        reason: Deferral::Stale
+                    }
+                ),
+                (
+                    12,
+                    Event::Waiting {
+                        reason: Deferral::NoLiquidity
+                    }
+                ),
+                (13, Event::InsurancePayout { amount: 5 }),
+                (
+                    14,
+                    Event::Waiting {
+                        reason: Deferral::NoLiquidity
+                    }
+                ),
+            ]
+        );
         assert_eq!(rows(&ix, 2), [(10, Event::Waiting { reason: Deferral::Cap })]);
         // Each account's rows are numbered from 1.
         assert_eq!(ix.activity_after(1, 2, 100).0[0].seq, 3);

@@ -82,5 +82,8 @@ fn random_blocks_never_panic_and_conserve() {
     // The liquidation pass meets these random states too (mostly deferring:
     // garbage prices leave markets stale or books empty). The model and
     // shock tests check its decisions.
-    assert!(!liquidation.is_empty(), "the liquidation pass never ran into an account");
+    assert!(
+        !liquidation.is_empty(),
+        "the liquidation pass never ran into an account"
+    );
 }

@@ -412,7 +412,11 @@ fn population(accounts: u32, victims: u32, kind: Victim, bids: bool, extra: u16,
         }
     }
     t.feed(g);
-    assert_eq!(t.s.position(MAKERS + 2 * (pairs - 1), PERP).0, LOTS as i64, "positions opened");
+    assert_eq!(
+        t.s.position(MAKERS + 2 * (pairs - 1), PERP).0,
+        LOTS as i64,
+        "positions opened"
+    );
     t
 }
 
@@ -469,7 +473,9 @@ fn paths() {
 
 fn shock() {
     let accounts = 1_000_000u32;
-    println!("\n3. Worst block under a 10% drop: {accounts} accounts with 3 positions each, closes into the book, cap 4,096");
+    println!(
+        "\n3. Worst block under a 10% drop: {accounts} accounts with 3 positions each, closes into the book, cap 4,096"
+    );
     println!(
         "   {:<14} {:>8} {:>10} {:>12} {:>14} {:>10}   closes per block",
         "liquidatable", "victims", "base ms", "worst ms", "blocks", "total ms"
@@ -503,7 +509,9 @@ fn shock() {
 /// them. They must wait without placing orders or spending the cap.
 fn stuck() {
     let accounts = 1_000_000u32;
-    println!("\n5. Stuck accounts: {accounts} accounts with 3 positions each, bids only in the shocked market, cap 4,096");
+    println!(
+        "\n5. Stuck accounts: {accounts} accounts with 3 positions each, bids only in the shocked market, cap 4,096"
+    );
     println!(
         "   {:<14} {:>8} {:>10} {:>12} {:>14} {:>16}",
         "liquidatable", "victims", "base ms", "worst ms", "blocks", "waiting after"
@@ -532,7 +540,9 @@ fn stuck() {
 
 fn adl() {
     let accounts = 1_000_000u32;
-    println!("\n4. Worst ADL block: {accounts} accounts with 3 positions each, bankrupt longs and no bids, so every one is deleveraged");
+    println!(
+        "\n4. Worst ADL block: {accounts} accounts with 3 positions each, bankrupt longs and no bids, so every one is deleveraged"
+    );
     println!(
         "   {:<8} {:>10} {:>12} {:>16}   effects (ADL / payouts)",
         "victims", "base ms", "block ms", "ms per victim"
@@ -584,7 +594,9 @@ fn deep_book(t: &mut Bench, perps: u16) -> Vec<Input> {
 
 fn funding() {
     let perps = 3u16;
-    println!("\n6. Funding: {perps} positions per account, every perp funded every 2 s, a 300-level book each side; ms per empty block");
+    println!(
+        "\n6. Funding: {perps} positions per account, every perp funded every 2 s, a 300-level book each side; ms per empty block"
+    );
     println!(
         "   {:<12} {:>12} {:>16} {:>14} {:>18} {:>22}",
         "positions", "no funding", "funded, no tick", "funded, tick", "scan alone, funded", "5k orders: quiet / tick"
@@ -627,7 +639,11 @@ fn funding() {
                 .map(|i| {
                     let a = rng.range(1, accounts as u64 - 1) as u32;
                     let m = rng.below(perps as u64) as u16;
-                    let (side, price) = if i % 2 == 0 { (Side::Bid, MID + 300) } else { (Side::Ask, MID - 300) };
+                    let (side, price) = if i % 2 == 0 {
+                        (Side::Bid, MID + 300)
+                    } else {
+                        (Side::Ask, MID - 300)
+                    };
                     t.place(a, m, side, OrderKind::Ioc, price, 1)
                 })
                 .collect();
@@ -670,7 +686,11 @@ fn funding() {
         for i in 0..fills {
             let a = rng.range(1, accounts as u64 - 1) as u32;
             // Alternate sides so positions churn rather than run off.
-            let (side, price) = if i % 2 == 0 { (Side::Bid, MID + 300) } else { (Side::Ask, MID - 300) };
+            let (side, price) = if i % 2 == 0 {
+                (Side::Bid, MID + 300)
+            } else {
+                (Side::Ask, MID - 300)
+            };
             inputs.push(t.place(a, 0, side, OrderKind::Ioc, price, 1));
         }
         let mut secs = 0.0;

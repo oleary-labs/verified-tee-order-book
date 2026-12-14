@@ -250,7 +250,10 @@ pub enum AdminAction {
     ChannelPolicy(ChannelPolicy),
     /// Creates a perp market. `config.quote_asset` must be the settlement
     /// asset; `base_asset` names the underlying and is never held.
-    PerpMarket { config: MarketConfig, risk: PerpRisk },
+    PerpMarket {
+        config: MarketConfig,
+        risk: PerpRisk,
+    },
     /// Adds a collateral asset or changes its haircut. The settlement asset
     /// comes first, and is set once.
     Collateral(CollateralConfig),

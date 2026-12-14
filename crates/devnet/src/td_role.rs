@@ -290,12 +290,12 @@ impl Td {
                 Some(p) if p == id => {}
                 _ => match self.view.with_replica(|r| (r.precheck(&fb), None)) {
                     Ok(()) => self.prechecked = Some(id),
-                Err(StepError::Rejected(why)) => {
-                    eprintln!("td-{}: rejected block {h}: {why:?}", self.j);
-                    self.blocks.remove(&h);
-                    return;
-                }
-                Err(StepError::Halted(_) | StepError::MissingKey(_)) => return,
+                    Err(StepError::Rejected(why)) => {
+                        eprintln!("td-{}: rejected block {h}: {why:?}", self.j);
+                        self.blocks.remove(&h);
+                        return;
+                    }
+                    Err(StepError::Halted(_) | StepError::MissingKey(_)) => return,
                 },
             }
             if fb.block.batches.iter().any(|r| !self.batches.contains_key(&r.id)) {

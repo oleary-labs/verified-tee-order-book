@@ -119,7 +119,11 @@ impl<'a> Ledger<'a> {
                     id: r.order.id,
                 };
                 let lock = p.spots.get(&m).map(|c| {
-                    let asset = if r.side == Side::Bid { c.quote_asset } else { c.base_asset };
+                    let asset = if r.side == Side::Bid {
+                        c.quote_asset
+                    } else {
+                        c.base_asset
+                    };
                     (asset, locked)
                 });
                 orders.push((k, m, lock));
@@ -165,8 +169,11 @@ impl<'a> Ledger<'a> {
                     "position, account {a}, market {m}"
                 );
             }
-            let got: BTreeMap<u16, (u128, u128)> =
-                s.balances_of(a).into_iter().map(|(x, b)| (x, (b.free, b.locked))).collect();
+            let got: BTreeMap<u16, (u128, u128)> = s
+                .balances_of(a)
+                .into_iter()
+                .map(|(x, b)| (x, (b.free, b.locked)))
+                .collect();
             let want: BTreeMap<u16, (u128, u128)> = self
                 .bal
                 .range((a, 0)..=(a, u16::MAX))
@@ -280,9 +287,10 @@ impl<'a> Ledger<'a> {
             self.defer(a, Deferral::Stale);
             return true;
         }
-        let collateral_stale = self.p.collateral.iter().any(|(&asset, &(spot, _))| {
-            self.stale[&spot] && self.bal.get(&(a, asset)).is_some_and(|b| b.0 + b.1 > 0)
-        });
+        let collateral_stale =
+            self.p.collateral.iter().any(|(&asset, &(spot, _))| {
+                self.stale[&spot] && self.bal.get(&(a, asset)).is_some_and(|b| b.0 + b.1 > 0)
+            });
         if collateral_stale {
             self.defer(a, Deferral::Stale);
             return true;
@@ -388,9 +396,7 @@ impl<'a> Ledger<'a> {
         let budget = m.equity - (m.maintenance - self.mm(market, size));
         // Largest kept r with requirement(r) + fee × (closed) ≤ budget, in
         // bps-scaled units. Monotone in r, since the fee is below every rate.
-        let fits = |r: i128| {
-            Self::scaled_requirement(risk, r * per_lot) + fee * (n - r) * per_lot <= budget * BPS
-        };
+        let fits = |r: i128| Self::scaled_requirement(risk, r * per_lot) + fee * (n - r) * per_lot <= budget * BPS;
         let keep = if budget <= 0 || !fits(0) {
             0
         } else {
@@ -425,7 +431,11 @@ impl<'a> Ledger<'a> {
         } else {
             // Greatest p with q·p·tick·(1 + t) ≤ q·mark + equity.
             let room = q * per_lot + equity;
-            let p = if room <= 0 { 0 } else { room * BPS / (q * tick * (BPS + t)) };
+            let p = if room <= 0 {
+                0
+            } else {
+                room * BPS / (q * tick * (BPS + t))
+            };
             (Side::Bid, q as u64, p.min(max) as u64)
         }
     }
@@ -436,7 +446,11 @@ impl<'a> Ledger<'a> {
         let q = qty as i128;
         let sign = if buy { 1 } else { -1 };
         let mut realized = 0;
-        let close = if size != 0 && size.signum() != sign { q.min(size.abs()) } else { 0 };
+        let close = if size != 0 && size.signum() != sign {
+            q.min(size.abs())
+        } else {
+            0
+        };
         if close > 0 {
             let removed = cost * close / size.abs();
             realized = -sign * close * price - removed;
@@ -575,7 +589,11 @@ impl<'a> Ledger<'a> {
                     notional += price * qty_lots as i128;
                     touched.insert(maker.account);
                 }
-                Event::Cancelled { order, qty_lots, reason } => {
+                Event::Cancelled {
+                    order,
+                    qty_lots,
+                    reason,
+                } => {
                     let reason = match reason {
                         BookCancel::Unfilled => CancelReason::Unfilled,
                         BookCancel::Expired => CancelReason::Expired,
@@ -633,7 +651,10 @@ impl<'a> Ledger<'a> {
             if pay > 0 {
                 self.bal.get_mut(&(INSURANCE_ACCOUNT, self.p.settlement)).unwrap().0 -= pay;
                 self.cash_delta(a, pay as i128);
-                self.fx.push(Effect::InsurancePayout { account: a, amount: pay });
+                self.fx.push(Effect::InsurancePayout {
+                    account: a,
+                    amount: pay,
+                });
             }
             if pay < e.unsigned_abs() {
                 self.defer(a, Deferral::Bankrupt);
@@ -747,7 +768,11 @@ impl<'a> Ledger<'a> {
                 continue;
             }
             let all = all as u128;
-            let amount = if all > debt { (free * debt).div_ceil(all).min(free) } else { free };
+            let amount = if all > debt {
+                (free * debt).div_ceil(all).min(free)
+            } else {
+                free
+            };
             let value = self.value(asset, amount).unwrap();
             self.bal.get_mut(&(a, asset)).unwrap().0 -= amount;
             self.bal.entry((INSURANCE_ACCOUNT, asset)).or_default().0 += amount;

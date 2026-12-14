@@ -94,10 +94,16 @@ fn liquidation_params() -> liquidation_ref::Params {
         perps: PERPS
             .iter()
             .map(|&m| {
-                (m, (perp_config(m), PerpRisk {
-                    tiers: tiers(),
-                    liquidation_fee_bps: 100,
-                }))
+                (
+                    m,
+                    (
+                        perp_config(m),
+                        PerpRisk {
+                            tiers: tiers(),
+                            liquidation_fee_bps: 100,
+                        },
+                    ),
+                )
             })
             .collect(),
         spots: BTreeMap::from([(SPOT, spot_config())]),
@@ -204,7 +210,12 @@ impl Model {
     /// The best bid and ask before the liquidation pass: the book now, plus
     /// the maker liquidity closing orders took and the orders liquidation
     /// cancelled. (Liquidation only removes liquidity.)
-    fn best_before_liquidation(&self, s: &State, market: u16, records: &[&OutcomeRecord]) -> (Option<u64>, Option<u64>) {
+    fn best_before_liquidation(
+        &self,
+        s: &State,
+        market: u16,
+        records: &[&OutcomeRecord],
+    ) -> (Option<u64>, Option<u64>) {
         let book = s.book(market).expect("perp market");
         let (mut bid, mut ask) = (book.best_bid(), book.best_ask());
         let mut add = |side: Side, p: u64| match side {
@@ -290,7 +301,9 @@ impl Model {
             }
             let per_lot = self.mark(m).unwrap_or(0) as u128 * Self::tick(m);
             equity += size * per_lot as i128 - cost;
-            let worse = (size + bids as i128).unsigned_abs().max((size - asks as i128).unsigned_abs());
+            let worse = (size + bids as i128)
+                .unsigned_abs()
+                .max((size - asks as i128).unsigned_abs());
             initial += Self::requirement(worse * per_lot, true);
             maintenance += Self::requirement(size.unsigned_abs() * per_lot, false);
         }
@@ -340,7 +353,11 @@ impl Model {
             return Some(Verdict::Funds);
         }
         let m = self.margin(s, account, Some((market, side, qty)), None);
-        Some(if Self::meets_initial(&m) { Verdict::Pass } else { Verdict::Funds })
+        Some(if Self::meets_initial(&m) {
+            Verdict::Pass
+        } else {
+            Verdict::Funds
+        })
     }
 
     /// A withdrawal's outcome: the free balance must cover it, the vault
@@ -417,27 +434,35 @@ impl Model {
 
     /// One fill of `qty_lots` at `price` per lot, with the model's own
     /// average-entry arithmetic; records each side's realized P&L.
-    fn fill(&mut self, market: u16, buyer: u32, seller: u32, qty_lots: u64, price: i128, realized: &mut BTreeMap<u32, i128>) {
-                    for (who, sign) in [(buyer, 1i128), (seller, -1)] {
-                        let (size, cost) = self.positions.entry((who, market)).or_default();
-                        let q = qty_lots as i128;
-                        let mut r = 0;
-                        // Closing part, at average entry, truncated toward zero.
-                        if *size != 0 && size.signum() != sign {
-                            let close = q.min(size.abs());
-                            let removed = *cost * close / size.abs();
-                            r = -sign * close * price - removed;
-                            *cost -= removed;
-                            *size -= -sign * close;
-                            let open = q - close;
-                            *size += sign * open;
-                            *cost += sign * open * price;
-                        } else {
-                            *size += sign * q;
-                            *cost += sign * q * price;
-                        }
-                        realized.insert(who, r);
-                    }
+    fn fill(
+        &mut self,
+        market: u16,
+        buyer: u32,
+        seller: u32,
+        qty_lots: u64,
+        price: i128,
+        realized: &mut BTreeMap<u32, i128>,
+    ) {
+        for (who, sign) in [(buyer, 1i128), (seller, -1)] {
+            let (size, cost) = self.positions.entry((who, market)).or_default();
+            let q = qty_lots as i128;
+            let mut r = 0;
+            // Closing part, at average entry, truncated toward zero.
+            if *size != 0 && size.signum() != sign {
+                let close = q.min(size.abs());
+                let removed = *cost * close / size.abs();
+                r = -sign * close * price - removed;
+                *cost -= removed;
+                *size -= -sign * close;
+                let open = q - close;
+                *size += sign * open;
+                *cost += sign * open * price;
+            } else {
+                *size += sign * q;
+                *cost += sign * q * price;
+            }
+            realized.insert(who, r);
+        }
     }
 }
 
@@ -516,7 +541,10 @@ impl Run {
         for m in PERPS {
             g.push(r.admin(AdminAction::PerpMarket {
                 config: perp_config(m),
-                risk: PerpRisk { tiers: tiers(), liquidation_fee_bps: 100 },
+                risk: PerpRisk {
+                    tiers: tiers(),
+                    liquidation_fee_bps: 100,
+                },
             }));
             g.push(r.admin(AdminAction::OracleConfig(oracle_config(m))));
             r.m.oracles.insert(m, RefOracle::new(oracle_config(m)));
@@ -588,8 +616,15 @@ impl Run {
                 }
             }
             for e in &rec.effects {
-                if let (Effect::Rested { market, order, price_ticks, .. }, Input::Order(o)) =
-                    (*e, &inputs[rec.index as usize])
+                if let (
+                    Effect::Rested {
+                        market,
+                        order,
+                        price_ticks,
+                        ..
+                    },
+                    Input::Order(o),
+                ) = (*e, &inputs[rec.index as usize])
                     && let OrderBody::Place { side_kind, .. } = o.body
                     && PERPS.contains(&market)
                 {
@@ -910,7 +945,11 @@ impl Run {
             let after_block = std::mem::replace(&mut self.m.oracles, marks_during);
             let m = self.m.margin(&self.s, a, None, None);
             self.m.oracles = after_block;
-            assert!(Model::meets_initial(&m), "spot lock broke initial margin (height {})", self.h);
+            assert!(
+                Model::meets_initial(&m),
+                "spot lock broke initial margin (height {})",
+                self.h
+            );
             self.count("spot order by a perps account");
         }
     }
@@ -972,8 +1011,14 @@ fn margin_matches_the_reference_model() {
     }
     // A closing order is placed only if something rests within its limit,
     // so it fills nothing only when what rests there has expired.
-    let (orders, unfilled) = (stats["liquidation order"], stats.get("liquidation order unfilled").copied().unwrap_or(0));
-    assert!(unfilled * 100 <= orders, "{unfilled} of {orders} closing orders unfilled");
+    let (orders, unfilled) = (
+        stats["liquidation order"],
+        stats.get("liquidation order unfilled").copied().unwrap_or(0),
+    );
+    assert!(
+        unfilled * 100 <= orders,
+        "{unfilled} of {orders} closing orders unfilled"
+    );
     // Every liquidation path too.
     for k in [
         "liquidation order",
