@@ -1,0 +1,40 @@
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 28.4 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 97387 (98.4% accepted): 774089/s in the input stage, 74974/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        8.36        0.00        0.01        0.01       75.42        2.74    86.48    11.44     9484
+   p99               0.00        0.00        0.37        8.86        0.00        0.01        0.08       75.87        2.95    87.49    12.15    10020
+   worst block        0.00        0.00        0.05        8.86        0.00        0.01        0.01       75.75        2.81    87.49    11.78     9653
+   worst: height 119: 6695 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 100000/s, 200 ms blocks, 3 runs (setup 29.2 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 482092 (98.1% accepted): 729760/s in the input stage, 214655/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.18       43.98        0.00        0.01        0.01       94.01       11.36   149.75    41.00    39417
+   p99               0.00        0.00        0.39       47.42        0.00        0.01        0.08       96.55       12.12   154.51    42.86    40353
+   worst block        0.00        0.00        0.17       47.42        0.00        0.01        0.01       95.54       11.36   154.51    41.15    39190
+   worst: height 108: 31761 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 300000/s, 200 ms blocks, 3 runs (setup 28.4 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 1442254 (98.2% accepted): 709302/s in the input stage, 367340/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.36      134.56        0.00        0.01        0.01       94.10       31.77   260.77    94.68   113694
+   p99               0.01        0.00        0.41      148.22        0.00        0.01        0.04       95.81       35.99   275.55    98.63   116161
+   worst block        0.00        0.00        0.34      148.22        0.00        0.01        0.01       94.68       32.29   275.55    96.68   114779
+   worst: height 116: 96721 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 600000/s, 200 ms blocks, 3 runs (setup 28.9 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 2887404 (98.3% accepted): 679595/s in the input stage, 432602/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.76      284.44        0.00        0.01        0.01       96.61       63.87   447.59   175.73   223172
+   p99               0.00        0.00        1.21      309.08        0.00        0.01        0.07      101.12       66.21   475.24   179.35   227203
+   worst block        0.00        0.00        0.71      309.08        0.00        0.01        0.01      101.12       64.29   475.24   177.91   223078
+   worst: height 117: 192571 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+

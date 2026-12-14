@@ -311,7 +311,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P6: Workloads, scaling sweeps and the decision
 
-**Status: in progress (Dec 13, 2026).** Steps 1 and 2 are done: the perps generator and its nine profiles, with every P1–P5 gate passing on each. Next is step 3, the measurements. [Progress](../bench/results/perps-p6/results.md).
+**Status: in progress (Dec 13, 2026).** Steps 1 to 3 are done: the perps generator and its nine profiles, with every P1–P5 gate passing on each, and the local sweeps. At 1M accounts every profile misses the 100 ms worst-block budget (101–434 ms), because the liquidation scan, and in shocks the ADL ranking, walk every account on one thread. Step 4, running both in parallel, is proposed. [Results](../bench/results/perps-p6/results.md).
 
 **Decisions (Dec 13, 2026).**
 

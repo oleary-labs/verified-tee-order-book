@@ -1,0 +1,225 @@
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 29.1 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 97387 (98.4% accepted): 746535/s in the input stage, 57519/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.05        8.63        0.00        0.01        0.01      101.08        2.78   112.67    11.55     9484
+   p99               0.00        0.00        0.36        9.64        0.00        0.01        0.07      104.27        2.90   115.77    12.24    10020
+   worst block        0.00        0.00        0.04        8.63        0.00        0.01        0.01      104.27        2.81   115.77    11.85     9416
+   worst: height 117: 6606 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.48 ms, inputs   8.16, liquidation 100.98; height 105: 6435 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    111.95 ms, inputs   8.52, liquidation 100.63; height 106: 6632 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.28 ms, inputs   8.24, liquidation 101.23; height 107: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.18 ms, inputs   8.47, liquidation 100.95; height 108: 6379 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.67 ms, inputs   8.12, liquidation 101.76; height 109: 6360 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.29 ms, inputs   9.64, liquidation 100.80; height 110: 6431 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.17 ms, inputs   9.22, liquidation 101.08; height 111: 6491 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    111.98 ms, inputs   8.47, liquidation 100.76; height 112: 6436 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.68 ms, inputs   9.18, liquidation 101.64; height 113: 6351 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.05 ms, inputs   8.88, liquidation 101.31; height 114: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.71 ms, inputs   8.67, liquidation 101.15; height 115: 6549 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    112.32 ms, inputs   8.61, liquidation 100.89; height 116: 6501 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.77 ms, inputs   8.63, liquidation 104.27; height 117: 6606 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    111.77 ms, inputs   8.69, liquidation 100.22; height 118: 6451 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.84 ms, inputs   8.96, liquidation 102.04; height 119: 6695 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== price-shock: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 28.3 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 97316 (97.5% accepted): 760450/s in the input stage, 36999/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.05        8.44        0.00        0.01        0.01       92.97        2.85   104.51    11.17     9587
+   p99               0.00        0.00        0.37        9.98        0.00       13.49        0.06      288.23       17.97   326.99    55.65    52682
+   worst block        0.00        0.00        0.09        8.47        0.00       12.87        0.02      288.23       17.31   326.99    54.76    52515
+   worst: height 118: 6461 inputs, 8187 triggers, 1641 closes, 6001 ADL, 9159 accounts liquidatable (0.92% of holders), 5973 past the cap
+    104.52 ms, inputs   8.39, liquidation  92.79; height 105: 6435 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    103.47 ms, inputs   8.52, liquidation  92.12; height 106: 6632 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    103.26 ms, inputs   8.10, liquidation  92.36; height 107: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    103.58 ms, inputs   8.23, liquidation  92.57; height 108: 6379 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    103.39 ms, inputs   8.26, liquidation  92.31; height 109: 6360 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.03 ms, inputs   8.23, liquidation  92.89; height 110: 6431 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.51 ms, inputs   8.63, liquidation  92.97; height 111: 6491 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.31 ms, inputs   8.44, liquidation  93.15; height 112: 6436 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    103.47 ms, inputs   8.35, liquidation  92.30; height 113: 6351 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    105.20 ms, inputs   8.65, liquidation  93.61; height 114: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    322.37 ms, inputs   9.98, liquidation 283.21; height 115: 6489 inputs, 8191 triggers, 1 closes, 7376 ADL, 18583 accounts liquidatable (1.86% of holders), 14505 past the cap
+    304.94 ms, inputs   8.39, liquidation 265.36; height 116: 6530 inputs, 8189 triggers, 0 closes, 11071 ADL, 14721 accounts liquidatable (1.47% of holders), 11564 past the cap
+    319.91 ms, inputs   8.75, liquidation 280.83; height 117: 6573 inputs, 8190 triggers, 0 closes, 11442 ADL, 11568 accounts liquidatable (1.16% of holders), 9117 past the cap
+    326.99 ms, inputs   8.47, liquidation 288.23; height 118: 6461 inputs, 8187 triggers, 1641 closes, 6001 ADL, 9159 accounts liquidatable (0.92% of holders), 5973 past the cap
+    316.30 ms, inputs   8.57, liquidation 279.24; height 119: 6678 inputs, 8188 triggers, 4045 closes, 150 ADL, 7622 accounts liquidatable (0.76% of holders), 3536 past the cap
+
+== correlated-shock: 1000000 accounts, 998126 holding 2993086 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 29.7 s)
+   depth within 10% of the mark: 3.371% of open interest
+   maker_lots = 20000000
+   inputs 95780 (92.4% accepted): 793527/s in the input stage, 31376/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        8.03        0.00        0.01        0.01      108.62        2.72   119.77    11.13     9618
+   p99               0.00        0.00        0.37        9.40        0.00       14.36        0.04      337.99       17.18   377.24    58.06    58475
+   worst block        0.00        0.00        0.02        9.40        0.00       12.61        0.03      337.99       17.18   377.24    58.06    58475
+   worst: height 121: 5825 inputs, 8190 triggers, 936 closes, 7908 ADL, 67792 accounts liquidatable (6.79% of holders), 65670 past the cap
+    119.98 ms, inputs   8.19, liquidation 108.62; height 111: 6461 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    118.60 ms, inputs   8.00, liquidation 107.94; height 112: 6339 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    118.91 ms, inputs   8.03, liquidation 108.19; height 113: 6398 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    118.89 ms, inputs   8.08, liquidation 108.10; height 114: 6510 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    118.85 ms, inputs   7.93, liquidation 108.24; height 115: 6329 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    119.14 ms, inputs   8.05, liquidation 108.39; height 116: 6478 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    119.77 ms, inputs   8.14, liquidation 108.90; height 117: 6198 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    120.27 ms, inputs   8.37, liquidation 109.04; height 118: 6427 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    119.19 ms, inputs   8.02, liquidation 108.51; height 119: 6327 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    118.89 ms, inputs   8.19, liquidation 107.89; height 120: 6629 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    377.24 ms, inputs   9.40, liquidation 337.99; height 121: 5825 inputs, 8190 triggers, 936 closes, 7908 ADL, 67792 accounts liquidatable (6.79% of holders), 65670 past the cap
+    373.49 ms, inputs   7.54, liquidation 336.24; height 122: 6434 inputs, 8189 triggers, 269 closes, 8052 ADL, 65459 accounts liquidatable (6.56% of holders), 63784 past the cap
+    371.25 ms, inputs   7.79, liquidation 334.82; height 123: 6550 inputs, 8189 triggers, 72 closes, 8917 ADL, 63476 accounts liquidatable (6.36% of holders), 61905 past the cap
+    368.60 ms, inputs   7.54, liquidation 331.59; height 124: 6452 inputs, 8186 triggers, 161 closes, 8446 ADL, 61251 accounts liquidatable (6.14% of holders), 59568 past the cap
+    369.58 ms, inputs   7.43, liquidation 332.17; height 125: 6423 inputs, 8189 triggers, 138 closes, 7977 ADL, 59662 accounts liquidatable (5.98% of holders), 57812 past the cap
+
+== mark-storm: 1000000 accounts, 998462 holding 2996120 positions, 8 perps, 9 sources, 20000/s, 200 ms blocks, 3 runs (setup 27.9 s)
+   depth within 10% of the mark: 3.214% of open interest
+   maker_lots = 20000000
+   inputs 99158 (92.0% accepted): 832784/s in the input stage, 65712/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        7.98        0.00        0.01        0.01       90.04        2.64   100.82    10.68     9275
+   p99               0.00        0.00        0.37        8.06        0.00        0.01        0.11       90.30        2.73   101.03    11.10     9836
+   worst block        0.00        0.00        0.05        8.06        0.00        0.01        0.01       90.26        2.64   101.03    10.60     9414
+   worst: height 107: 6629 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.89 ms, inputs   7.87, liquidation  89.88; height 105: 6573 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.90 ms, inputs   8.04, liquidation  90.16; height 106: 6732 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.03 ms, inputs   8.06, liquidation  90.26; height 107: 6629 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.17 ms, inputs   7.99, liquidation  89.49; height 108: 6506 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+     99.55 ms, inputs   7.57, liquidation  89.36; height 109: 6507 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.28 ms, inputs   7.74, liquidation  89.85; height 110: 6622 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.88 ms, inputs   8.05, liquidation  90.04; height 111: 6585 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.77 ms, inputs   7.97, liquidation  90.12; height 112: 6577 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.47 ms, inputs   7.81, liquidation  89.99; height 113: 6441 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.88 ms, inputs   8.04, liquidation  90.13; height 114: 6693 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.26 ms, inputs   7.97, liquidation  89.60; height 115: 6632 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.95 ms, inputs   7.99, liquidation  90.30; height 116: 6691 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.19 ms, inputs   7.92, liquidation  89.63; height 117: 6619 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.90 ms, inputs   7.98, liquidation  90.19; height 118: 6631 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    100.82 ms, inputs   8.06, liquidation  90.14; height 119: 6720 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== funding-tick: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 28.2 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 160314 (98.3% accepted): 798754/s in the input stage, 92600/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        8.06        0.00        0.01        0.01       97.99        2.68   108.80    10.84     9479
+   p99               0.01        0.00        0.37       88.14        0.00        0.01        0.06       99.00       21.78   208.90    72.38    84467
+   worst block        0.01        0.00        0.02       88.14        0.00        0.01        0.02       98.93       21.78   208.90    72.38    84467
+   worst: height 115: 70301 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    110.09 ms, inputs   8.15, liquidation  98.74; height 105: 6435 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.01 ms, inputs   8.13, liquidation  97.22; height 106: 6632 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    109.73 ms, inputs   8.05, liquidation  99.00; height 107: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.97 ms, inputs   8.03, liquidation  98.22; height 108: 6379 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    107.74 ms, inputs   7.93, liquidation  97.12; height 109: 6360 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    107.98 ms, inputs   8.04, liquidation  97.19; height 110: 6431 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.28 ms, inputs   8.16, liquidation  97.34; height 111: 6491 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    109.12 ms, inputs   8.13, liquidation  98.30; height 112: 6436 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.98 ms, inputs   7.92, liquidation  98.40; height 113: 6351 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    109.33 ms, inputs   8.20, liquidation  98.40; height 114: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    208.90 ms, inputs  88.14, liquidation  98.93; height 115: 70301 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.80 ms, inputs   7.86, liquidation  97.53; height 116: 6284 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.77 ms, inputs   8.08, liquidation  97.99; height 117: 6462 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.16 ms, inputs   7.85, liquidation  97.62; height 118: 6277 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    108.38 ms, inputs   8.06, liquidation  97.55; height 119: 6405 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== many-positions: 1000000 accounts, 999928 holding 7998962 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 69.0 s)
+   depth within 10% of the mark: 2.772% of open interest
+   maker_lots = 20000000
+   inputs 96729 (98.2% accepted): 788280/s in the input stage, 36007/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.05        8.21        0.00        0.01        0.01      168.01        2.68   179.10    11.06     9267
+   p99               0.00        0.00        0.76        8.41        0.00        0.01        0.41      169.65        2.73   180.76    11.34     9614
+   worst block        0.00        0.00        0.05        8.37        0.00        0.01        0.01      169.65        2.68   180.76    11.09     9111
+   worst: height 248: 6307 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    180.22 ms, inputs   8.33, liquidation 168.01; height 234: 6572 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.14 ms, inputs   8.06, liquidation 167.41; height 235: 6379 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    177.95 ms, inputs   7.88, liquidation 167.33; height 236: 6190 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    179.79 ms, inputs   8.17, liquidation 168.93; height 237: 6398 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    179.32 ms, inputs   8.21, liquidation 168.44; height 238: 6427 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.31 ms, inputs   8.15, liquidation 167.39; height 239: 6456 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.06 ms, inputs   7.84, liquidation 167.61; height 240: 6417 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    180.21 ms, inputs   8.28, liquidation 169.17; height 241: 6473 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.87 ms, inputs   8.06, liquidation 168.11; height 242: 6364 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    179.44 ms, inputs   8.29, liquidation 168.41; height 243: 6504 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    179.17 ms, inputs   8.41, liquidation 167.99; height 244: 6661 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.40 ms, inputs   8.24, liquidation 167.48; height 245: 6595 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    178.69 ms, inputs   8.34, liquidation 167.55; height 246: 6574 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    179.10 ms, inputs   8.09, liquidation 168.29; height 247: 6412 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    180.76 ms, inputs   8.37, liquidation 169.65; height 248: 6307 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== trigger-cluster: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 27.7 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 97537 (97.6% accepted): 783181/s in the input stage, 60757/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.05        8.19        0.00        0.01        0.01       91.44        2.73   102.84    10.87     9582
+   p99               0.00        0.00        0.38       10.00        0.00       13.36        0.20       92.56       10.91   125.88    46.95    44648
+   worst block        0.00        0.00        0.02       10.00        0.00       12.38        0.01       92.56       10.91   125.88    46.95    44648
+   worst: height 115: 6720 inputs, 8191 triggers, 191 closes, 0 ADL, 191 accounts liquidatable (0.02% of holders), 0 past the cap
+    102.87 ms, inputs   8.23, liquidation  91.09; height 105: 6435 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.20 ms, inputs   8.16, liquidation  90.38; height 106: 6632 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.26 ms, inputs   7.91, liquidation  90.70; height 107: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.67 ms, inputs   7.96, liquidation  91.04; height 108: 6379 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.50 ms, inputs   7.91, liquidation  90.89; height 109: 6371 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    101.75 ms, inputs   8.15, liquidation  90.82; height 110: 6427 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    102.93 ms, inputs   8.42, liquidation  91.69; height 111: 6493 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    102.68 ms, inputs   8.19, liquidation  91.85; height 112: 6436 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    102.44 ms, inputs   8.07, liquidation  91.66; height 113: 6367 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    102.84 ms, inputs   8.44, liquidation  91.62; height 114: 6544 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    125.88 ms, inputs  10.00, liquidation  92.56; height 115: 6720 inputs, 8191 triggers, 191 closes, 0 ADL, 191 accounts liquidatable (0.02% of holders), 0 past the cap
+    121.45 ms, inputs   8.07, liquidation  91.51; height 116: 6523 inputs, 8189 triggers, 208 closes, 0 ADL, 208 accounts liquidatable (0.02% of holders), 0 past the cap
+    123.39 ms, inputs   8.29, liquidation  91.43; height 117: 6552 inputs, 8190 triggers, 1 closes, 0 ADL, 219 accounts liquidatable (0.02% of holders), 0 past the cap
+    110.21 ms, inputs   8.21, liquidation  91.44; height 118: 6468 inputs, 2436 triggers, 0 closes, 0 ADL, 217 accounts liquidatable (0.02% of holders), 0 past the cap
+    103.30 ms, inputs   8.53, liquidation  91.90; height 119: 6655 inputs, 0 triggers, 65 closes, 0 ADL, 65 accounts liquidatable (0.01% of holders), 0 past the cap
+
+== twap-heavy: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 27.5 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 96959 (98.4% accepted): 760055/s in the input stage, 56073/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        9.26        8.51        0.00        0.01        0.01       90.28        7.37   115.62    30.91    25674
+   p99               0.00        0.00        9.66        8.80        0.00        0.01        0.16       91.03        7.52   116.66    31.35    25985
+   worst block        0.00        0.00        9.40        8.75        0.00        0.01        0.01       91.03        7.46   116.66    30.92    25666
+   worst: height 113: 6619 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.98 ms, inputs   8.00, liquidation  89.59; height 105: 6337 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    114.68 ms, inputs   8.24, liquidation  89.98; height 106: 6385 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.74 ms, inputs   8.52, liquidation  90.28; height 107: 6493 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.04 ms, inputs   8.35, liquidation  89.86; height 108: 6417 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.89 ms, inputs   8.31, liquidation  90.07; height 109: 6361 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    116.52 ms, inputs   8.67, liquidation  90.73; height 110: 6556 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    116.06 ms, inputs   8.67, liquidation  90.84; height 111: 6528 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    116.25 ms, inputs   8.73, liquidation  90.72; height 112: 6509 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    116.66 ms, inputs   8.75, liquidation  91.03; height 113: 6619 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.62 ms, inputs   8.51, liquidation  90.07; height 114: 6439 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.62 ms, inputs   8.80, liquidation  90.53; height 115: 6638 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    116.28 ms, inputs   8.49, liquidation  90.96; height 116: 6223 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.21 ms, inputs   8.47, liquidation  90.09; height 117: 6444 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    115.75 ms, inputs   8.71, liquidation  90.22; height 118: 6475 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    113.87 ms, inputs   8.36, liquidation  90.37; height 119: 6535 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== perfect-storm: 1000000 accounts, 998126 holding 2993086 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 27.8 s)
+   depth within 10% of the mark: 3.371% of open interest
+   maker_lots = 20000000
+   inputs 159944 (88.7% accepted): 811438/s in the input stage, 57102/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        9.23        8.10        0.00        0.01        0.01       81.26        7.23   106.11    32.13    25767
+   p99               0.00        0.00       10.45       83.89        0.00       10.07        0.60      293.30       38.62   434.46   116.58   140596
+   worst block        0.00        0.00        9.13       83.89        0.00        9.48        0.02      293.30       38.62   434.46   116.58   140596
+   worst: height 121: 70129 inputs, 4096 triggers, 905 closes, 8336 ADL, 67752 accounts liquidatable (6.79% of holders), 65641 past the cap
+    105.98 ms, inputs   8.03, liquidation  80.93; height 111: 6334 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    106.11 ms, inputs   8.31, liquidation  81.12; height 112: 6479 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    106.09 ms, inputs   8.08, liquidation  81.20; height 113: 6230 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    106.67 ms, inputs   8.25, liquidation  81.33; height 114: 6408 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.50 ms, inputs   8.10, liquidation  80.76; height 115: 6316 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    107.14 ms, inputs   8.57, liquidation  81.26; height 116: 6638 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.93 ms, inputs   8.07, liquidation  80.91; height 117: 6426 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    105.85 ms, inputs   8.22, liquidation  81.26; height 118: 6434 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    105.87 ms, inputs   8.32, liquidation  81.14; height 119: 6506 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    104.23 ms, inputs   8.08, liquidation  81.00; height 120: 6417 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+    434.46 ms, inputs  83.89, liquidation 293.30; height 121: 70129 inputs, 4096 triggers, 905 closes, 8336 ADL, 67752 accounts liquidatable (6.79% of holders), 65641 past the cap
+    326.65 ms, inputs   7.64, liquidation 281.73; height 122: 6409 inputs, 4096 triggers, 194 closes, 8076 ADL, 65354 accounts liquidatable (6.55% of holders), 63693 past the cap
+    320.70 ms, inputs   7.68, liquidation 276.07; height 123: 6429 inputs, 4096 triggers, 61 closes, 8478 ADL, 63424 accounts liquidatable (6.35% of holders), 61876 past the cap
+    339.63 ms, inputs   8.13, liquidation 292.66; height 124: 6484 inputs, 4096 triggers, 84 closes, 8521 ADL, 61424 accounts liquidatable (6.15% of holders), 59771 past the cap
+    322.19 ms, inputs   7.76, liquidation 278.58; height 125: 6305 inputs, 4553 triggers, 84 closes, 7469 ADL, 59696 accounts liquidatable (5.98% of holders), 57929 past the cap
+

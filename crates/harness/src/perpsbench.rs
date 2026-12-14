@@ -189,6 +189,9 @@ fn pct(v: &[f64], q: f64) -> f64 {
     v[((v.len() - 1) as f64 * q).round() as usize]
 }
 
+/// One number of a block's row.
+type Column<'a> = &'a dyn Fn(&Row) -> f64;
+
 pub struct Options {
     pub block_ms: u64,
     pub runs: usize,
@@ -253,7 +256,7 @@ pub fn bench(cfg: &PerpsConfig, o: &Options) -> Result<()> {
         print!(" {:>11}", format!("{s:?}"));
     }
     println!(" {:>8} {:>8} {:>8}", "apply", "commit", "leaves");
-    let line = |name: &str, f: &dyn Fn(&dyn Fn(&Row) -> f64) -> f64| {
+    let line = |name: &str, f: &dyn Fn(Column) -> f64| {
         print!("   {name:<10}");
         for s in 0..STAGES {
             print!(" {:>11.2}", f(&|r: &Row| r.stages[s]));

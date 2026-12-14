@@ -1,0 +1,30 @@
+== realistic: 1000000 accounts, 998573 holding 2995755 positions, 8 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 28.4 s)
+   depth within 10% of the mark: 3.200% of open interest
+   maker_lots = 20000000
+   inputs 97387 (98.4% accepted): 805430/s in the input stage, 59037/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        8.02        0.00        0.01        0.01       99.06        2.63   109.91    10.75     9484
+   p99               0.00        0.00        0.36        8.51        0.00        0.01        0.06      100.49        2.69   111.75    11.53    10020
+   worst block        0.00        0.00        0.04        8.51        0.00        0.01        0.01      100.49        2.69   111.75    11.15     9653
+   worst: height 119: 6695 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== realistic: 1000000 accounts, 997390 holding 2985706 positions, 50 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 29.0 s)
+   depth within 10% of the mark: 22.336% of open interest
+   maker_lots = 20000000
+   inputs 99092 (98.2% accepted): 686204/s in the input stage, 59697/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04        9.66        0.01        0.05        0.08       97.73        2.94   110.62    12.86    10920
+   p99               0.00        0.00        0.45        9.89        0.01        0.05        0.09       98.85        3.76   111.90    14.42    11304
+   worst block        0.00        0.00        0.02        9.89        0.01        0.05        0.09       98.85        2.99   111.90    12.92    11038
+   worst: height 119: 6706 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
+== realistic: 1000000 accounts, 995744 holding 2974807 positions, 200 perps, 3 sources, 20000/s, 200 ms blocks, 3 runs (setup 30.7 s)
+   depth within 10% of the mark: 87.835% of open interest
+   maker_lots = 20000000
+   inputs 105673 (98.4% accepted): 608287/s in the input stage, 56870/s over all of apply
+   ms            Channels    Released       Twaps      Inputs     Oracles    Triggers     Funding Liquidation      Output    apply   commit   leaves
+   p50               0.00        0.00        0.04       11.52        0.02        0.17        0.12      108.16        3.66   123.84    15.87    12585
+   p99               0.00        0.00        0.52       12.04        0.02        0.17        0.30      109.27        4.27   125.48    18.45    13166
+   worst block        0.00        0.00        0.04       12.04        0.02        0.17        0.14      109.27        3.80   125.48    16.13    12858
+   worst: height 118: 7175 inputs, 0 triggers, 0 closes, 0 ADL, 0 accounts liquidatable (0.00% of holders), 0 past the cap
+
