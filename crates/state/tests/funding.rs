@@ -18,17 +18,21 @@
 //!
 //! Then the log replays from scratch and from a restored snapshot.
 
+#[allow(dead_code)]
+mod funding_ref;
+
 use std::collections::BTreeMap;
 
 use detrand::Rng;
+use funding_ref::Model;
 use merkle::Blinding;
 use state::snapshot::{Image, restore};
 use state::*;
 use types::account::RegisterAccount;
 use types::order::{Order, OrderBody, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FUNDING_SCALE, FundingConfig, MarketConfig,
-    MarketStatus, OracleConfig, OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
+    OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -48,100 +52,6 @@ fn funding_config() -> FundingConfig {
         interest_ppb: INTEREST,
         cap_ppb: CAP,
         impact_notional: IMPACT,
-    }
-}
-
-/// The model's impact price for `notional` against `side`: the notional
-/// over the lots a fill takes, the last level's fraction counted to 10^-9
-/// of a lot; in quote units per lot × 10^9.
-fn impact(book: &book::Book, side: Side, notional: u128) -> Option<i128> {
-    let levels = book.depth(side, 256);
-    let mut remaining = notional;
-    let mut nano_lots = 0u128;
-    for (price, qty, _) in levels {
-        if remaining == 0 {
-            break;
-        }
-        let take = remaining.min(price as u128 * qty);
-        nano_lots += if take == price as u128 * qty {
-            qty * 1_000_000_000
-        } else {
-            take * 1_000_000_000 / price as u128
-        };
-        remaining -= take;
-    }
-    (remaining == 0 && nano_lots > 0).then(|| (notional * 1_000_000_000_000_000_000 / nano_lots) as i128)
-}
-
-/// Funding as the plan states it, and every position accrued at every
-/// tick.
-struct Model {
-    sum: i128,
-    samples: i128,
-    interval: Option<u64>,
-    index: i128,
-    /// Exact accrual since each account's last settlement, × 10^9.
-    owed: BTreeMap<u32, i128>,
-    settled: i128,
-    settlements: u64,
-    stats: BTreeMap<&'static str, u64>,
-}
-
-impl Model {
-    /// The block's funding step: a premium sample, then a tick at a new
-    /// interval. Returns the tick the engine should have recorded.
-    fn step(&mut self, s: &State, time_ns: u64) -> Option<(i64, i128)> {
-        let fresh = !s.is_stale(PERP);
-        if fresh && let Some(index) = s.index(PERP) {
-            let book = s.book(PERP).unwrap();
-            if let (Some(bid), Some(ask)) = (impact(book, Side::Bid, IMPACT), impact(book, Side::Ask, IMPACT)) {
-                let idx = index as i128 * FUNDING_SCALE;
-                let premium = ((bid - idx).max(0) - (idx - ask).max(0)) * FUNDING_SCALE / idx;
-                self.sum += premium;
-                self.samples += 1;
-            } else {
-                *self.stats.entry("block without a sample: thin book").or_default() += 1;
-            }
-        }
-        let now = time_ns / INTERVAL;
-        let last = *self.interval.get_or_insert(now);
-        if now <= last {
-            return None;
-        }
-        self.interval = Some(now);
-        let avg = if self.samples > 0 {
-            self.sum.div_euclid(self.samples)
-        } else {
-            0
-        };
-        (self.sum, self.samples) = (0, 0);
-        let rate = (avg + (INTEREST as i128 - avg).clamp(-500_000, 500_000)).clamp(-(CAP as i128), CAP as i128);
-        let Some(mark) = s.mark(PERP).filter(|_| fresh) else {
-            // A boundary on a stale mark rolls over without a charge.
-            *self.stats.entry("interval rolled over stale").or_default() += 1;
-            return None;
-        };
-        *self
-            .stats
-            .entry(if rate.unsigned_abs() == CAP as u128 {
-                "tick at the cap"
-            } else {
-                "tick"
-            })
-            .or_default() += 1;
-        let per_lot_rate = rate * mark as i128;
-        self.index += per_lot_rate;
-        for a in 0..MAKERS + TAKERS {
-            let size = s.position(a, PERP).0 as i128;
-            if size != 0 {
-                *self.owed.entry(a).or_default() -= size * per_lot_rate;
-            }
-        }
-        Some((rate as i64, self.index))
-    }
-
-    fn rounded(&self, a: u32) -> i128 {
-        self.owed.get(&a).copied().unwrap_or(0).div_euclid(FUNDING_SCALE)
     }
 }
 
@@ -291,16 +201,7 @@ fn lazy_funding_matches_settling_every_interval_and_conserves() {
     }
     g.push(t.quote(1_000));
     t.block(g);
-    let mut m = Model {
-        sum: 0,
-        samples: 0,
-        interval: None,
-        index: 0,
-        owed: BTreeMap::new(),
-        settled: 0,
-        settlements: 0,
-        stats: BTreeMap::new(),
-    };
+    let mut m = Model::new(funding_config(), 1, MAKERS + TAKERS);
     m.step(&t.s, t.h * SEC);
 
     let mut r = Rng::new(11);
@@ -346,29 +247,8 @@ fn lazy_funding_matches_settling_every_interval_and_conserves() {
         for o in &out.outcomes {
             for e in &o.effects {
                 match *e {
-                    Effect::FundingSettled { account, amount, .. } => {
-                        assert_eq!(
-                            amount,
-                            m.rounded(account),
-                            "settlement, account {account}, height {}",
-                            t.h
-                        );
-                        assert_ne!(amount, 0, "an empty settlement recorded");
-                        m.owed.insert(account, 0);
-                        m.settled += amount;
-                        m.settlements += 1;
-                    }
-                    // A position changing settles first: what's left
-                    // owed is under a unit, and is dropped.
-                    Effect::Position { account, .. } => {
-                        assert_eq!(
-                            m.rounded(account),
-                            0,
-                            "unsettled change, account {account}, height {}",
-                            t.h
-                        );
-                        m.owed.insert(account, 0);
-                    }
+                    Effect::FundingSettled { account, amount, .. } => m.settle(account, amount),
+                    Effect::Position { account, .. } => m.changed(account),
                     Effect::FundingTick { rate_ppb, index, .. } => ticks.push((rate_ppb, index)),
                     Effect::Liquidation { .. } | Effect::LiquidationDeferred { .. } | Effect::Adl { .. } => {
                         panic!("nothing should be liquidated: {e:?}")

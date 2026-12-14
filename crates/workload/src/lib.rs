@@ -8,6 +8,7 @@
 mod generate;
 pub mod log;
 mod model;
+pub mod perps;
 mod profile;
 
 use std::fmt;

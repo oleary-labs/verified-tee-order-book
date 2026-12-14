@@ -15,6 +15,7 @@ use replay::stages::{EchoStage, NondeterministicStage};
 use replay::{Trace, first_divergence};
 use stagetrace::{MonotonicClock, Stage, Tracer};
 use workload::log::{LogReader, hex, write_log};
+use workload::perps::{PerpsConfig, PerpsProfile, PerpsWorkload, generate_perps};
 use workload::{Profile, WorkloadConfig, generate};
 
 #[derive(Parser)]
@@ -40,6 +41,29 @@ enum Cmd {
         #[arg(long, default_value_t = 8)]
         markets: u16,
         #[arg(long, default_value_t = 1_000)]
+        accounts: u32,
+        #[arg(short, long)]
+        out: PathBuf,
+    },
+    /// Generate a perps workload log.
+    GenPerps {
+        #[arg(long, default_value = "realistic")]
+        profile: PerpsProfile,
+        /// Overrides the profile's parameters: one `name = value` a line.
+        #[arg(long)]
+        profile_file: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long, default_value_t = 5_000)]
+        duration_ms: u64,
+        /// Arrivals per second, oracle quotes aside.
+        #[arg(long, default_value_t = 20_000)]
+        rate: u64,
+        #[arg(long, default_value_t = 8)]
+        perps: u16,
+        #[arg(long, default_value_t = 2)]
+        spots: u16,
+        #[arg(long, default_value_t = 10_000)]
         accounts: u32,
         #[arg(short, long)]
         out: PathBuf,
@@ -204,6 +228,21 @@ fn main() -> ExitCode {
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+fn print_perps(w: &PerpsWorkload, digest: &[u8; 32]) {
+    let c = &w.config;
+    println!(
+        "perps profile {} seed {} rate {}/s duration {} ms spots {} perps {} accounts {} (generator v{})",
+        c.profile, c.seed, c.rate_per_sec, c.duration_ms, c.spots, c.perps, c.accounts, w.generator_version
+    );
+    for ((name, value), (_, default)) in c.params.fields().into_iter().zip(c.profile.params().fields()) {
+        if value != default {
+            println!("  {name} = {value} (the profile's own: {default})");
+        }
+    }
+    println!("{} setup operations, {} timed entries", w.setup.len(), w.entries.len());
+    println!("log    {}", hex(digest));
+}
+
 fn run(cli: Cli) -> Result<ExitCode> {
     match cli.cmd {
         Cmd::Gen {
@@ -238,8 +277,46 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("header {}", hex(&digests.header));
             println!("log    {}", hex(&digests.log));
         }
+        Cmd::GenPerps {
+            profile,
+            profile_file,
+            seed,
+            duration_ms,
+            rate,
+            perps,
+            spots,
+            accounts,
+            out,
+        } => {
+            let mut params = profile.params();
+            if let Some(path) = profile_file {
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                params.apply_file(&text)?;
+            }
+            let cfg = PerpsConfig {
+                profile,
+                seed,
+                duration_ms,
+                rate_per_sec: rate,
+                spots,
+                perps,
+                accounts,
+                params,
+            };
+            let started = Instant::now();
+            let w = generate_perps(&cfg)?;
+            println!("generated in {:.2?}", started.elapsed());
+            let (bytes, digest) = w.encode();
+            std::fs::write(&out, bytes)?;
+            print_perps(&w, &digest);
+        }
         Cmd::Info { log } => {
             let bytes = std::fs::read(&log)?;
+            if bytes.starts_with(&workload::perps::PERPS_LOG_MAGIC) {
+                let w = PerpsWorkload::decode(&bytes)?;
+                print_perps(&w, &w.encode().1);
+                return Ok(ExitCode::SUCCESS);
+            }
             let w = workload::log::decode_log(&bytes)?;
             let (_, digests) = workload::log::encode_log(&w);
             let c = &w.header.config;

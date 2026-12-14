@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 pub mod book_ops;
 pub mod envelopes;
 pub mod inputs;
+pub mod perps;
 
 use borsh::BorshSerialize;
 use types::AccountId;

@@ -149,6 +149,40 @@ enum Leaf {
     TriggerDue(MarketId, types::account::TriggerDirection),
 }
 
+/// The stages of [`State::apply`], in order, each named for the work that
+/// just ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Expired and idle channels.
+    Channels,
+    /// Orders that waited out a speed bump.
+    Released,
+    /// TWAP children.
+    Twaps,
+    Inputs,
+    /// Indexes and marks.
+    Oracles,
+    Triggers,
+    Funding,
+    Liquidation,
+    /// The change set and the market data.
+    Output,
+}
+
+impl Stage {
+    pub const ALL: [Stage; 9] = [
+        Stage::Channels,
+        Stage::Released,
+        Stage::Twaps,
+        Stage::Inputs,
+        Stage::Oracles,
+        Stage::Triggers,
+        Stage::Funding,
+        Stage::Liquidation,
+        Stage::Output,
+    ];
+}
+
 /// What one block did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockOutput {
@@ -474,6 +508,18 @@ impl State {
 
     /// Applies one block. The block must be at the next height.
     pub fn apply(&mut self, block: &InputBlock) -> Result<BlockOutput, ApplyError> {
+        self.apply_observed(block, |_, _, _| {})
+    }
+
+    /// [`State::apply`], calling `observe` as each stage ends with the state
+    /// and the outcome records so far. It only looks: a bench reads its own
+    /// clock there, and a test checks a stage against the state it started
+    /// from.
+    pub fn apply_observed(
+        &mut self,
+        block: &InputBlock,
+        mut observe: impl FnMut(Stage, &State, &[OutcomeRecord]),
+    ) -> Result<BlockOutput, ApplyError> {
         let expected = self.height + 1;
         if block.height != expected {
             return Err(ApplyError::WrongHeight {
@@ -494,6 +540,7 @@ impl State {
                 effects: block_effects,
             });
         }
+        observe(Stage::Channels, self, &outcomes);
         // Orders that waited out a speed bump, then TWAP children due this
         // block, before its inputs.
         let mut released = Vec::new();
@@ -505,6 +552,7 @@ impl State {
                 effects: released,
             });
         }
+        observe(Stage::Released, self, &outcomes);
         let mut twaps = Vec::new();
         // Fired triggers and TWAP children share a cap. TWAPs run first, so
         // they get at most half: they can't hold back a stop.
@@ -517,6 +565,7 @@ impl State {
                 effects: twaps,
             });
         }
+        observe(Stage::Twaps, self, &outcomes);
         for (i, input) in block.inputs.iter().enumerate() {
             let mut effects = Vec::new();
             let status = match self.apply_input(h, block.time_ns, input, &mut effects) {
@@ -529,7 +578,9 @@ impl State {
                 effects,
             });
         }
+        observe(Stage::Inputs, self, &outcomes);
         self.aggregate_oracles(block.time_ns);
+        observe(Stage::Oracles, self, &outcomes);
         // Triggers fire on the new mark, before funding and liquidation.
         let mut fired = Vec::new();
         self.fire_triggers(h, scheduled - children, &mut fired);
@@ -540,6 +591,7 @@ impl State {
                 effects: fired,
             });
         }
+        observe(Stage::Triggers, self, &outcomes);
         let mut funding = Vec::new();
         self.fund(block.time_ns, &mut funding);
         if !funding.is_empty() {
@@ -549,6 +601,7 @@ impl State {
                 effects: funding,
             });
         }
+        observe(Stage::Funding, self, &outcomes);
         // Liquidation runs against the marks just set.
         let mut liquidations = Vec::new();
         if !self.liquidation_skipped() {
@@ -561,12 +614,15 @@ impl State {
                 effects: liquidations,
             });
         }
-        Ok(BlockOutput {
+        observe(Stage::Liquidation, self, &outcomes);
+        let out = BlockOutput {
             height: h,
             outcomes,
             changes: self.drain_changes(),
             market_data: self.drain_market_data(h),
-        })
+        };
+        observe(Stage::Output, self, &out.outcomes);
+        Ok(out)
     }
 
     /// Trades and changed levels per market, plus full images at image

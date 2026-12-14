@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use book::{Book, CancelReason as BookCancel, Event, NewOrder, OrderRef};
-use state::{CancelReason, Deferral, Effect, INSURANCE_ACCOUNT, OrderKey, PROTOCOL_ACCOUNT, State};
+use state::{CancelReason, Deferral, Effect, INSURANCE_ACCOUNT, OrderKey, PROTOCOL_ACCOUNT, State, TwapEnd};
 use types::order::{OrderId, OrderKind, Side, Stp};
 use types::system::{MarketConfig, PerpRisk};
 
@@ -59,6 +59,11 @@ pub struct Ledger<'a> {
     books: BTreeMap<u16, Book>,
     /// Resting orders per account: key, market, and (asset, amount) locked.
     orders: BTreeMap<u32, Vec<Resting>>,
+    /// Live TWAPs, as (ID, market), and orders waiting out a speed bump, as
+    /// market and lots. Only perps may have one here: a queued spot order's
+    /// lock isn't modelled.
+    twaps: BTreeMap<u32, Vec<(u64, u16)>>,
+    queued: BTreeMap<u32, BTreeMap<OrderKey, (u16, u64)>>,
     marks: BTreeMap<u16, Option<u64>>,
     stale: BTreeMap<u16, bool>,
     index: BTreeMap<u16, Option<u64>>,
@@ -85,6 +90,8 @@ impl<'a> Ledger<'a> {
             cash: BTreeMap::new(),
             books: BTreeMap::new(),
             orders: BTreeMap::new(),
+            twaps: BTreeMap::new(),
+            queued: BTreeMap::new(),
             marks: BTreeMap::new(),
             stale: BTreeMap::new(),
             index: BTreeMap::new(),
@@ -135,6 +142,10 @@ impl<'a> Ledger<'a> {
             }
             orders.sort_by_key(|o| o.0);
             l.orders.insert(a, orders);
+            l.twaps
+                .insert(a, s.twaps_of(a).iter().map(|t| (t.0, t.1.market)).collect());
+            let queued = s.queued_of(a).into_iter().map(|(m, k, lots, _)| (k, (m, lots)));
+            l.queued.insert(a, queued.collect());
         }
         l
     }
@@ -362,7 +373,34 @@ impl<'a> Ledger<'a> {
         best.map(|(_, m)| m)
     }
 
+    /// Its TWAPs end first, each taking its queued child with it; then its
+    /// other queued orders; then its resting ones.
     fn cancel_all(&mut self, a: u32) {
+        let mut queued = self.queued.remove(&a).unwrap_or_default();
+        let gone = |order, (market, qty_lots), reason| Effect::Cancelled {
+            market,
+            order,
+            qty_lots,
+            reason,
+        };
+        for (twap, market) in self.twaps.remove(&a).unwrap_or_default() {
+            let child = OrderKey {
+                account: a,
+                id: OrderId::Nonce(twap),
+            };
+            if let Some(q) = queued.remove(&child) {
+                self.fx.push(gone(child, q, CancelReason::User));
+            }
+            self.fx.push(Effect::TwapEnded {
+                market,
+                account: a,
+                twap,
+                end: TwapEnd::Liquidated,
+            });
+        }
+        for (order, q) in queued {
+            self.fx.push(gone(order, q, CancelReason::Liquidation));
+        }
         for (k, m, lock) in self.orders.remove(&a).unwrap_or_default() {
             let mut ev = Vec::new();
             self.books.get_mut(&m).unwrap().cancel_for(

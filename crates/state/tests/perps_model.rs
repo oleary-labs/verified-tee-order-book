@@ -12,11 +12,12 @@
 //! `PERPS_MODEL_INPUTS` sets inputs per seed, over 3 seeds (default 30,000;
 //! the plan's gate is millions in total, for example 1,000,000).
 
+#[allow(dead_code)]
+mod funding_ref;
+mod liquidation_ref;
 mod oracle_ref;
 
 use std::collections::BTreeMap;
-
-mod liquidation_ref;
 
 use detrand::Rng;
 use oracle_ref::RefOracle;
@@ -24,8 +25,8 @@ use state::*;
 use types::account::{AccountOp, AccountOpBody, RegisterAccount};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
-    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, MarketConfig, MarketStatus, OracleConfig,
-    OracleUpdate, PerpRisk, RiskTier,
+    AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
+    OracleConfig, OracleUpdate, PerpRisk, RiskTier,
 };
 
 const USDC: u16 = 0;
@@ -126,6 +127,17 @@ fn oracle_config(market: u16) -> OracleConfig {
     }
 }
 
+/// A tick every 40 blocks.
+fn funding_config(market: u16) -> FundingConfig {
+    FundingConfig {
+        market,
+        interval_ns: 40 * SEC,
+        interest_ppb: 100_000,
+        cap_ppb: 20_000_000,
+        impact_notional: 2_000,
+    }
+}
+
 /// What margin decides for a perp order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
@@ -148,9 +160,8 @@ struct Model {
     /// Resting lots per account and perp market, `(bids, asks)`: rebuilt
     /// from the books once per input.
     open: BTreeMap<u32, BTreeMap<u16, (u128, u128)>>,
-    /// Side and price of every resting perp order, so the top of book the
-    /// oracle step saw can be rebuilt after liquidation has changed it.
-    prices: BTreeMap<(u16, OrderKey), (Side, u64)>,
+    /// Each perp market's funding, accrued by the reference model.
+    funding: BTreeMap<u16, funding_ref::Model>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,59 +204,9 @@ impl Model {
     }
 
     fn refresh_open(&mut self, s: &State) {
-        self.prices.clear();
         for a in 0..ACCOUNTS {
             self.open.insert(a, Self::open_lots(s, a));
-            for (m, r, _) in s.orders_of(a) {
-                if PERPS.contains(&m) {
-                    let k = OrderKey {
-                        account: r.order.account,
-                        id: r.order.id,
-                    };
-                    self.prices.insert((m, k), (r.side, r.price_ticks));
-                }
-            }
         }
-    }
-
-    /// The best bid and ask before the liquidation pass: the book now, plus
-    /// the maker liquidity closing orders took and the orders liquidation
-    /// cancelled. (Liquidation only removes liquidity.)
-    fn best_before_liquidation(
-        &self,
-        s: &State,
-        market: u16,
-        records: &[&OutcomeRecord],
-    ) -> (Option<u64>, Option<u64>) {
-        let book = s.book(market).expect("perp market");
-        let (mut bid, mut ask) = (book.best_bid(), book.best_ask());
-        let mut add = |side: Side, p: u64| match side {
-            Side::Bid => bid = Some(bid.map_or(p, |b| b.max(p))),
-            Side::Ask => ask = Some(ask.map_or(p, |a| a.min(p))),
-        };
-        for rec in records {
-            for e in &rec.effects {
-                match *e {
-                    Effect::Fill {
-                        market: m,
-                        taker_side,
-                        price_ticks,
-                        ..
-                    } if m == market => add(if taker_side == 0 { Side::Ask } else { Side::Bid }, price_ticks),
-                    Effect::Cancelled {
-                        market: m,
-                        order,
-                        reason: CancelReason::Liquidation,
-                        ..
-                    } if m == market => {
-                        let (side, p) = self.prices[&(m, order)];
-                        add(side, p);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (bid, ask)
     }
 
     fn open_of(&self, account: u32) -> BTreeMap<u16, (u128, u128)> {
@@ -301,7 +262,7 @@ impl Model {
                 continue;
             }
             let per_lot = self.mark(m).unwrap_or(0) as u128 * Self::tick(m);
-            equity += size * per_lot as i128 - cost;
+            equity += size * per_lot as i128 - cost + self.funding[&m].rounded(account);
             let worse = (size + bids as i128)
                 .unsigned_abs()
                 .max((size - asks as i128).unsigned_abs());
@@ -428,7 +389,16 @@ impl Model {
                     assert_eq!(realized.remove(&account), Some(got), "realized P&L, account {account}");
                     assert_eq!(self.positions[&(account, market)].0, size as i128, "size after fill");
                 }
+                Effect::FundingSettled {
+                    market,
+                    account,
+                    amount,
+                } => self.funding.get_mut(&market).unwrap().settle(account, amount),
                 _ => {}
+            }
+            // Settled before it changed.
+            if let Effect::Position { account, market, .. } = *e {
+                self.funding.get_mut(&market).unwrap().changed(account);
             }
         }
     }
@@ -549,6 +519,11 @@ impl Run {
             }));
             g.push(r.admin(AdminAction::OracleConfig(oracle_config(m))));
             r.m.oracles.insert(m, RefOracle::new(oracle_config(m)));
+            g.push(r.admin(AdminAction::FundingConfig(funding_config(m))));
+            r.m.funding.insert(
+                m,
+                funding_ref::Model::new(funding_config(m), perp_config(m).tick_size, ACCOUNTS),
+            );
         }
         let mut rng = Rng::new(seed);
         for a in 0..ACCOUNTS {
@@ -578,28 +553,60 @@ impl Run {
             time_ns: now,
             inputs: inputs.clone(),
         };
-        let before = self.s.clone();
-        let out = self.s.apply(&block).unwrap();
-        let got: Vec<Effect> = out
-            .outcomes
-            .iter()
-            .filter(|o| o.index == BLOCK_LEVEL)
-            .flat_map(|o| o.effects.clone())
-            .collect();
-        // When the pass did anything, the reference pass, from the state the
-        // pass started from (the same block with the pass left out), must
-        // record exactly the same effects and leave exactly the same
-        // balances. When it did nothing, the check below that no account is
-        // left below maintenance without a deferral covers it.
-        if !got.is_empty() {
-            let mut before_pass = before;
-            before_pass.skip_liquidation(true);
-            before_pass.apply(&block).unwrap();
-            let params = liquidation_params();
-            let (want, ledger) = liquidation_ref::Ledger::new(&params, &before_pass, self.h).run();
-            assert_eq!(got, want, "liquidation pass, height {}", self.h);
-            ledger.check(&self.s);
-            self.count("liquidation pass checked against the reference");
+        // Each stage is checked from the state it started from. The oracle
+        // step reads the book as the inputs left it; the funding step, the
+        // marks and the book after the triggers; the liquidation pass, what
+        // the funding step left. The model catches up on the inputs' own
+        // effects first, since they settle funding.
+        let params = liquidation_params();
+        let mut tops = BTreeMap::new();
+        let mut ticks = Vec::new();
+        let mut pass = None;
+        let mut seen = 0;
+        let m = &mut self.m;
+        let out = self
+            .s
+            .apply_observed(&block, |stage, s, records| {
+                let new = &records[std::mem::replace(&mut seen, records.len())..];
+                match stage {
+                    Stage::Inputs => {
+                        for rec in new {
+                            m.observe(&rec.effects);
+                        }
+                        for p in PERPS {
+                            if let Some(book) = s.book(p) {
+                                tops.insert(p, (book.best_bid(), book.best_ask()));
+                            }
+                        }
+                    }
+                    Stage::Triggers => {
+                        for (&market, f) in &mut m.funding {
+                            if let Some((rate_ppb, index)) = f.step(s, now) {
+                                ticks.push(Effect::FundingTick {
+                                    market,
+                                    rate_ppb,
+                                    index,
+                                });
+                            }
+                        }
+                    }
+                    Stage::Funding => {
+                        let got: Vec<Effect> = new.iter().flat_map(|r| r.effects.clone()).collect();
+                        assert_eq!(got, ticks, "funding ticks, height {}", block.height);
+                        pass = Some(liquidation_ref::Ledger::new(&params, s, block.height).run());
+                    }
+                    Stage::Liquidation => {
+                        let got: Vec<Effect> = new.iter().flat_map(|r| r.effects.clone()).collect();
+                        let (want, ledger) = pass.take().unwrap();
+                        assert_eq!(got, want, "liquidation pass, height {}", block.height);
+                        ledger.check(s);
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap();
+        for _ in &ticks {
+            self.count("funding tick");
         }
         for rec in out.outcomes.iter().filter(|o| o.index != BLOCK_LEVEL) {
             if let Input::Oracle(o) = &inputs[rec.index as usize] {
@@ -617,33 +624,17 @@ impl Run {
                 }
             }
             for e in &rec.effects {
-                if let (
-                    Effect::Rested {
-                        market,
-                        order,
-                        price_ticks,
-                        ..
-                    },
-                    Input::Order(o),
-                ) = (*e, &inputs[rec.index as usize])
-                    && let OrderBody::Place { side_kind, .. } = o.body
-                    && PERPS.contains(&market)
-                {
-                    self.m.prices.insert((market, order), (side_kind.side(), price_ticks));
-                }
                 match *e {
                     Effect::Deposited { asset, amount, .. } => *self.supply.entry(asset).or_default() += amount as i128,
                     Effect::Withdrawn { asset, amount, .. } => *self.supply.entry(asset).or_default() -= amount as i128,
                     _ => {}
                 }
             }
-            self.m.observe(&rec.effects);
         }
         // The end-of-block oracle step, from quotes, block time and the book
         // as the block's inputs left it.
-        let liquidation: Vec<&OutcomeRecord> = out.outcomes.iter().filter(|o| o.index == BLOCK_LEVEL).collect();
         for m in PERPS {
-            let (bid, ask) = self.m.best_before_liquidation(&self.s, m, &liquidation);
+            let (bid, ask) = tops[&m];
             let r = self.m.oracles.get_mut(&m).expect("perp market's oracle");
             r.end_block(now, bid, ask);
             let want = (r.index, r.mark, r.stale);
@@ -690,6 +681,7 @@ impl Run {
                     Effect::Adl { .. } => self.count("position deleveraged"),
                     Effect::CollateralSeized { .. } => self.count("collateral seized"),
                     Effect::InsurancePayout { .. } => self.count("insurance payout"),
+                    Effect::FundingSettled { .. } => self.count("funding settled in the pass"),
                     _ => {}
                 }
             }
@@ -704,6 +696,9 @@ impl Run {
                 let (size, cost) = self.m.positions.get(&(a, m)).copied().unwrap_or((0, 0));
                 let (gs, gc) = self.s.position(a, m);
                 assert_eq!((gs as i128, gc), (size, cost), "position, account {a} market {m}");
+            }
+            if PERPS.iter().any(|m| self.m.funding[m].rounded(a) != 0) {
+                self.count("account checked with funding pending");
             }
             let want = self.m.margin(&self.s, a, None, None);
             let got = self.s.margin(a);
@@ -898,8 +893,8 @@ impl Run {
             })
         );
         let had_perps = self.m.has_perps(&self.s, a);
-        // The marks inputs in this block are checked against.
-        let marks_during = self.m.oracles.clone();
+        // The marks and funding inputs in this block are checked against.
+        let during = (self.m.oracles.clone(), self.m.funding.clone());
         let outcomes = self.apply(vec![input]);
         let status = outcomes.iter().find(|o| o.index == 0).expect("one outcome").status;
         if let Some(want) = prediction {
@@ -929,7 +924,7 @@ impl Run {
             });
         }
         // A spot lock of collateral never takes a perps account below its
-        // initial margin, at the marks in force when it was placed. Not
+        // initial margin, at the marks and funding in force when it was placed. Not
         // checkable if the block's liquidation pass then changed the account.
         let liquidation_touched = outcomes.iter().filter(|o| o.index == BLOCK_LEVEL).any(|o| {
             o.effects.iter().any(|e| match *e {
@@ -943,9 +938,13 @@ impl Run {
             self.count("spot lock not checked: liquidation followed");
         }
         if spot_place && had_perps && status == Status::Accepted && !liquidation_touched {
-            let after_block = std::mem::replace(&mut self.m.oracles, marks_during);
+            let m = &mut self.m;
+            let after_block = (
+                std::mem::replace(&mut m.oracles, during.0),
+                std::mem::replace(&mut m.funding, during.1),
+            );
             let m = self.m.margin(&self.s, a, None, None);
-            self.m.oracles = after_block;
+            (self.m.oracles, self.m.funding) = after_block;
             assert!(
                 Model::meets_initial(&m),
                 "spot lock broke initial margin (height {})",
@@ -1007,6 +1006,8 @@ fn margin_matches_the_reference_model() {
         "perp market stale at a block's end",
         "account in debt",
         "spot order by a perps account",
+        "funding tick",
+        "account checked with funding pending",
     ] {
         assert!(stats.get(k).copied().unwrap_or(0) > 100, "too few: {k}");
     }
@@ -1030,6 +1031,7 @@ fn margin_matches_the_reference_model() {
         "position deleveraged",
         "collateral seized",
         "insurance payout",
+        "funding settled in the pass",
     ] {
         assert!(stats.get(k).copied().unwrap_or(0) > 20, "too few: {k}");
     }

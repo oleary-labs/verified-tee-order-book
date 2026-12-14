@@ -311,6 +311,22 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P6: Workloads, scaling sweeps and the decision
 
+**Status: in progress (Dec 13, 2026).** Steps 1 and 2 are done: the perps generator and its nine profiles, with every P1–P5 gate passing on each. Next is step 3, the measurements. [Progress](../bench/results/perps-p6/results.md).
+
+**Decisions (Dec 13, 2026).**
+
+1. **Generator:** a second log format for perps profiles, with triggers, TWAPs, reduce-only orders, oracle quotes and collateral deposits. The existing profiles stay byte-identical.
+2. **Starting positions:** built by real trades in a setup phase, with a realistic spread of leverage.
+3. **Profiles:** the eight below, plus `perfect-storm`, where everything hits one block. "Perps mixed" is named `realistic`, since an older pinned profile has the name `perps-mixed`.
+4. **Calibration:** any parameter can be overridden with `--profile-file`. `bench/private/` is git-ignored, and results from private profiles are never committed. The command is `vtob gen-perps`.
+5. **Stage timing:** `apply` reports when each stage ends and the bench reads the clock, so no clock enters deterministic code.
+6. **Sweeps:** one thing varied at a time around 1M accounts, 3M positions and 8 markets, up to 10M positions. The full grid isn't feasible.
+7. **Correctness gates:** every profile runs at small scale against the oracle, liquidation, funding and trigger models, with conservation and replay checks. The large margin model gains funding, which P4 left out.
+8. **Remedies only if needed:** measure first, and build the parallel scan only if a realistic profile goes over budget. Two synthetic cases already do: the worst ADL block (120 ms) and the scan at 10M positions (171 ms), against 100 ms.
+9. **Decide on TDX numbers,** not the development machine's: one short VM run near the end.
+
+**Steps:** (1) generator, leverage model, realistic profile, profile files; (2) stress profiles and correctness gates; (3) stage timing, bench command, local sweeps; (4) any remedy the sweeps call for; (5) TDX run, decision, write-up.
+
 **Goal.** Realistic and adversarial perps load, measured at scale, and a decision on whether serial `apply` stands.
 
 **Build**
