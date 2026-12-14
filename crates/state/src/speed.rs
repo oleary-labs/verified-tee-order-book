@@ -189,6 +189,9 @@ impl State {
             return false;
         };
         let q = self.dequeue(pos);
+        if q.source == Source::Twap {
+            self.twap_child_cancelled(key);
+        }
         fx.push(Effect::Cancelled {
             market: q.market,
             order: key,

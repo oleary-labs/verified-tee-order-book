@@ -14,13 +14,13 @@
 //! leaves. So everything but the secrets is checked against the commitment
 //! rather than trusted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use book::{Book, Fees, OrderRef, Resting};
 use borsh::{BorshDeserialize, BorshSerialize};
 use merkle::{Blinding, Namespace, Tree, state_key};
 use types::hash::{Hash32, ProtocolHash};
-use types::order::Side;
+use types::order::{OrderId, Side};
 use types::system::{
     ChannelPolicy, CollateralConfig, CollateralPrice, FundingConfig, KeySchedule, MarketConfig, NotarySetChange,
     OracleConfig, PerpRisk,
@@ -755,6 +755,25 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             s.locks.insert(q.key, lock);
         }
         s.queue.insert(pos, q);
+    }
+    // A TWAP waits for a child exactly when one is queued for it.
+    let children: BTreeSet<OrderKey> = s
+        .queue
+        .values()
+        .filter(|q| q.source == crate::speed::Source::Twap)
+        .map(|q| q.key)
+        .collect();
+    let waiting: BTreeSet<OrderKey> = s
+        .twaps
+        .iter()
+        .filter(|(_, t)| t.in_flight)
+        .map(|(&(account, id), _)| OrderKey {
+            account,
+            id: OrderId::Nonce(id),
+        })
+        .collect();
+    if children != waiting {
+        return Err(malformed("a TWAP and its queued child disagree"));
     }
     // Open interest as recorded: long lots, which must equal short lots.
     for (&id, m) in &s.markets {

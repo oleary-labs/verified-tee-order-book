@@ -1943,3 +1943,37 @@ fn a_twap_waits_for_its_queued_child() {
     assert_eq!(t.s.position(0, PERP).0, 30);
     t.check_replay();
 }
+
+/// A TWAP's queued child shares the TWAP's ID, so a plain cancel by that ID
+/// takes out the child alone. The TWAP isn't left waiting for it: the slice
+/// is retried at the next scheduled block, and the total still fills.
+#[test]
+fn cancelling_a_queued_twap_child_does_not_strand_the_twap() {
+    let mut t = T::new();
+    let bump = t.admin(AdminAction::SpeedBump {
+        market: PERP,
+        blocks: 2,
+    });
+    let ask = post(&mut t, 1, Side::Ask, 1_000, 100);
+    assert_eq!(t.block(vec![bump, ask]), [OK, OK]);
+    let id = t.next_nonce(0);
+    let place = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 30, 3, 1)));
+    assert_eq!(t.block(vec![place]), [OK]);
+    t.block(vec![]);
+    assert_eq!(t.s.queued_of(0).len(), 1);
+    let cancel = t.order(
+        0,
+        OrderBody::Cancel {
+            target: OrderId::Nonce(id),
+        },
+    );
+    assert_eq!(t.block(vec![cancel]), [OK]);
+    assert!(t.s.queued_of(0).is_empty());
+    assert_eq!(t.s.twaps_of(0).len(), 1, "the TWAP itself goes on");
+    for _ in 0..10 {
+        t.block(vec![]);
+    }
+    assert_eq!(t.s.position(0, PERP).0, 30);
+    assert!(t.s.twaps_of(0).is_empty());
+    t.check_replay();
+}

@@ -210,6 +210,16 @@ impl State {
         self.dirty.insert(Leaf::Twap(account, id));
     }
 
+    /// A TWAP's queued child was cancelled on its own: the slice didn't run,
+    /// so the TWAP stops waiting for it and retries at its next block.
+    pub(crate) fn twap_child_cancelled(&mut self, child: OrderKey) {
+        let OrderId::Nonce(id) = child.id else { return };
+        if let Some(t) = self.twaps.get_mut(&(child.account, id)) {
+            t.in_flight = false;
+            self.dirty.insert(Leaf::Twap(child.account, id));
+        }
+    }
+
     /// Records a child's result: at once, or when a queued child executes.
     /// Then the TWAP ends, or waits for its next child.
     #[allow(clippy::too_many_arguments)]
