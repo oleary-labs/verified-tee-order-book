@@ -233,7 +233,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=13).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=14).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -400,10 +400,8 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         if haircut_bps >= 10_000 {
             return Err(malformed("collateral haircut"));
         }
-        if price == CollateralPrice::Settlement {
-            if haircut_bps != 0 || s.settlement.replace(asset).is_some() {
-                return Err(malformed("settlement asset with a haircut, or more than one"));
-            }
+        if price == CollateralPrice::Settlement && (haircut_bps != 0 || s.settlement.replace(asset).is_some()) {
+            return Err(malformed("settlement asset with a haircut, or more than one"));
         }
         s.collateral.insert(
             asset,
@@ -637,6 +635,33 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     {
         return Err(malformed("an account past its trigger limit"));
     }
+    for l in by_ns(Namespace::Twap) {
+        let (account, id): (AccountId, u64) = de(&l.id, "TWAP ID")?;
+        let t: crate::twap::Twap = de(&l.value, "TWAP leaf")?;
+        let o = &t.order;
+        let in_progress = t.done < o.slices
+            && t.filled < o.total_lots
+            && t.failures < crate::twap::TWAP_MAX_FAILURES
+            && t.next > img.height;
+        if !s.markets.contains_key(&o.market)
+            || account as usize >= s.accounts.len()
+            || !crate::twap::Twap::valid(o)
+            || !in_progress
+        {
+            return Err(malformed(
+                "TWAP for an unknown account or market, malformed, or finished",
+            ));
+        }
+        s.twaps.insert((account, id), t);
+        s.twap_schedule.insert((t.next, account, id));
+    }
+    let owners: Vec<AccountId> = s.twaps.keys().map(|k| k.0).collect();
+    if owners
+        .chunk_by(|a, b| a == b)
+        .any(|c| c.len() > crate::twap::MAX_TWAPS_PER_ACCOUNT)
+    {
+        return Err(malformed("an account past its TWAP limit"));
+    }
     for l in by_ns(Namespace::Margin) {
         let account: AccountId = de(&l.id, "margin ID")?;
         let cash: i128 = de(&l.value, "margin leaf")?;
@@ -779,6 +804,7 @@ impl State {
         all.extend(self.slots.keys().map(|(a, m)| Leaf::Position(*a, *m)));
         all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
         all.extend(self.triggers.keys().map(|(a, id)| Leaf::Trigger(*a, *id)));
+        all.extend(self.twaps.keys().map(|(a, id)| Leaf::Twap(*a, *id)));
         all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
         all.extend(
             self.markets

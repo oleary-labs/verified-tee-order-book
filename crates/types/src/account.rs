@@ -45,6 +45,20 @@ pub struct TriggerOrder {
     pub qty_lots: u64,
 }
 
+/// A TWAP order (perps plan, P5): `total_lots` executed in `slices` child
+/// orders, one every `interval_blocks` blocks, each an IOC or market order
+/// (optionally reduce-only) with `limit_ticks` as its protection limit.
+/// The state machine emits the children itself, driven by block height.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TwapOrder {
+    pub market: MarketId,
+    pub side_kind: SideKind,
+    pub limit_ticks: u64,
+    pub total_lots: u64,
+    pub slices: u16,
+    pub interval_blocks: u16,
+}
+
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AccountOpBody {
     /// The channel key is derived from the enclosing envelope's HPKE exchange.
@@ -73,6 +87,12 @@ pub enum AccountOpBody {
     /// operation that placed it.
     CancelTrigger {
         trigger: u64,
+    },
+    /// Starts a TWAP, named by this operation's nonce.
+    PlaceTwap(TwapOrder),
+    /// Cancels one of the account's TWAPs.
+    CancelTwap {
+        twap: u64,
     },
 }
 

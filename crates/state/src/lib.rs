@@ -25,6 +25,7 @@ pub mod outcome;
 mod perp;
 pub mod snapshot;
 mod trigger;
+mod twap;
 mod window;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,7 +48,8 @@ pub use commit::{Committer, StateChanges, StateRoots};
 pub use input::{Input, InputBlock};
 pub use liquidate::{DEFAULT_LIQUIDATION_CAP, INSURANCE_ACCOUNT};
 pub use outcome::{
-    BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Deferral, Effect, OrderKey, OutcomeRecord, Status, outcomes_root,
+    BLOCK_LEVEL, CancelReason, ChannelEnd, Code, Deferral, Effect, OrderKey, OutcomeRecord, Status, TwapEnd,
+    outcomes_root,
 };
 pub use perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Margin};
 pub use window::Window;
@@ -138,6 +140,7 @@ enum Leaf {
     Oracle(MarketId),
     Funding(MarketId),
     Trigger(AccountId, u64),
+    Twap(AccountId, u64),
 }
 
 /// What one block did.
@@ -199,6 +202,10 @@ pub struct State {
     /// the trigger book: (market, direction, trigger price, account, ID).
     triggers: BTreeMap<(AccountId, u64), types::account::TriggerOrder>,
     trigger_book: BTreeSet<(MarketId, types::account::TriggerDirection, u64, AccountId, u64)>,
+    /// Live TWAPs by (account, TWAP ID), and when each next runs: (height,
+    /// account, ID).
+    twaps: BTreeMap<(AccountId, u64), twap::Twap>,
+    twap_schedule: BTreeSet<(Height, AccountId, u64)>,
     /// Side and remaining lots of every resting perp order: what its
     /// account's slot counts. Derived from the books.
     perp_orders: BTreeMap<OrderKey, (Side, u64)>,
@@ -259,6 +266,8 @@ impl State {
             cash: BTreeMap::new(),
             triggers: BTreeMap::new(),
             trigger_book: BTreeSet::new(),
+            twaps: BTreeMap::new(),
+            twap_schedule: BTreeSet::new(),
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
@@ -455,6 +464,16 @@ impl State {
                 index: BLOCK_LEVEL,
                 status: Status::Accepted,
                 effects: block_effects,
+            });
+        }
+        // TWAP children due this block, before its inputs.
+        let mut twaps = Vec::new();
+        self.run_twaps(h, &mut twaps);
+        if !twaps.is_empty() {
+            outcomes.push(OutcomeRecord {
+                index: BLOCK_LEVEL,
+                status: Status::Accepted,
+                effects: twaps,
             });
         }
         for (i, input) in block.inputs.iter().enumerate() {
@@ -758,6 +777,7 @@ impl State {
                 m.book.cancel_all(account, &mut events);
                 self.settle(market, &events, None, fx);
                 self.cancel_triggers_in(account, market, fx);
+                self.cancel_twaps(account, Some(market), outcome::TwapEnd::CancelAll, fx);
                 Ok(())
             }
         }
@@ -1327,6 +1347,8 @@ impl State {
             }
             AccountOpBody::PlaceTrigger(t) => self.place_trigger(account, nonce, t, fx),
             AccountOpBody::CancelTrigger { trigger } => self.cancel_trigger(account, trigger, fx),
+            AccountOpBody::PlaceTwap(o) => self.place_twap(h, account, nonce, o, fx),
+            AccountOpBody::CancelTwap { twap } => self.cancel_twap(account, twap, fx),
         }
     }
 
@@ -1659,6 +1681,7 @@ impl State {
             }
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
             Leaf::Trigger(a, id) => (Namespace::Trigger, enc(&(a, id)), self.triggers.get(&(a, id)).map(enc)),
+            Leaf::Twap(a, id) => (Namespace::Twap, enc(&(a, id)), self.twaps.get(&(a, id)).map(enc)),
             Leaf::Funding(m) => {
                 let f = self.markets[&m]
                     .perp

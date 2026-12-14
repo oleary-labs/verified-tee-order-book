@@ -14,7 +14,9 @@
 //! deleveraged, not against whom. Fills, including those of closing orders,
 //! are indexed from the effects directly (see the session crate).
 
-use state::{BLOCK_LEVEL, CancelReason, ChannelEnd, Deferral, Effect, Input, InputBlock, OutcomeRecord, Status};
+use state::{
+    BLOCK_LEVEL, CancelReason, ChannelEnd, Deferral, Effect, Input, InputBlock, OutcomeRecord, Status, TwapEnd,
+};
 use types::order::{OrderBody, OrderId};
 use types::{AccountId, AssetId, ChannelId, MarketId};
 
@@ -111,6 +113,19 @@ pub enum Event {
     /// market. (A trigger cancelled by its own operation is that
     /// operation's outcome.)
     TriggerCancelled { market: MarketId, trigger: u64 },
+    /// A child of one of the account's TWAPs ran (its fills are among the
+    /// account's fills, as order `OrderId::Nonce(twap)`).
+    TwapSlice {
+        market: MarketId,
+        twap: u64,
+        slice: u16,
+        qty_lots: u64,
+        filled_lots: u64,
+        status: Status,
+    },
+    /// One of the account's TWAPs ended. (One cancelled by its own
+    /// operation is that operation's outcome.)
+    TwapEnded { market: MarketId, twap: u64, end: TwapEnd },
 }
 
 /// Every account event in a block, in the order of the outcome records:
@@ -167,6 +182,31 @@ fn funding_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
                 trigger,
                 cancel_all: true,
             } => (account, Event::TriggerCancelled { market, trigger }),
+            Effect::TwapSlice {
+                market,
+                account,
+                twap,
+                slice,
+                qty_lots,
+                filled_lots,
+                status,
+            } => (
+                account,
+                Event::TwapSlice {
+                    market,
+                    twap,
+                    slice,
+                    qty_lots,
+                    filled_lots,
+                    status,
+                },
+            ),
+            Effect::TwapEnded {
+                market,
+                account,
+                twap,
+                end,
+            } if end != TwapEnd::Cancelled => (account, Event::TwapEnded { market, twap, end }),
             _ => continue,
         };
         v.push(AccountEvent { account, event });
@@ -631,6 +671,63 @@ mod tests {
                         status: Status::Rejected(state::Code::Funds),
                     }
                 ),
+            ]
+        );
+    }
+
+    /// TWAP slices and endings reach the owner, except a cancel by the
+    /// TWAP's own operation.
+    #[test]
+    fn twap_events_reach_their_owner() {
+        let block = InputBlock {
+            height: 3,
+            time_ns: 0,
+            inputs: vec![place(4, 1)],
+        };
+        let ended = |twap, end| Effect::TwapEnded {
+            market: PERP,
+            account: 4,
+            twap,
+            end,
+        };
+        let outcomes = vec![
+            block_level(vec![Effect::TwapSlice {
+                market: PERP,
+                account: 4,
+                twap: 2,
+                slice: 1,
+                qty_lots: 10,
+                filled_lots: 5,
+                status: Status::Accepted,
+            }]),
+            OutcomeRecord {
+                index: 0,
+                status: Status::Accepted,
+                effects: vec![ended(2, TwapEnd::Cancelled)],
+            },
+            block_level(vec![ended(3, TwapEnd::Liquidated)]),
+        ];
+        let got: Vec<Event> = account_events(&block, &outcomes)
+            .into_iter()
+            .filter(|e| !matches!(e.event, Event::Order(_)))
+            .map(|e| e.event)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Event::TwapSlice {
+                    market: PERP,
+                    twap: 2,
+                    slice: 1,
+                    qty_lots: 10,
+                    filled_lots: 5,
+                    status: Status::Accepted,
+                },
+                Event::TwapEnded {
+                    market: PERP,
+                    twap: 3,
+                    end: TwapEnd::Liquidated,
+                },
             ]
         );
     }

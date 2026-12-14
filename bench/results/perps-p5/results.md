@@ -1,13 +1,13 @@
 # Perps P5 progress: order features and ordering
 
-Dec 2026. In progress: steps 1–2 of 5 are done. Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
+Dec 2026. In progress: steps 1–3 of 5 are done. Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
 
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Self-trade prevention defaults to cancel-maker; reduce-only | **Done** |
 | 2 | Triggers: stop and take-profit orders fired by the mark | **Done** |
-| 3 | TWAP: parent orders that emit one child per scheduled block | Next |
-| 4 | Speed bump: taker orders wait `N` blocks in a committed queue | |
+| 3 | TWAP: parent orders that emit one child per scheduled block | **Done** |
+| 4 | Speed bump: taker orders wait `N` blocks in a committed queue | Next |
 | 5 | Measurements: the trigger scan per mark move, TWAP scheduling, block composition under the speed bump | |
 
 ## What step 1 built
@@ -34,6 +34,18 @@ The code is in `crates/state/src/trigger.rs`; its module comment describes the r
 - **State encoding:** a `Trigger` leaf per trigger under `accounts_root`; restore rebuilds both maps and checks each trigger's market, kind, quantity and the per-account limit.
 - **Outputs:** account events `TriggerFired` (with the order's status) and `TriggerCancelled` (by a cancel-all); a `Triggers` session request listing an account's resting triggers; the devnet's activity text. The devnet UI doesn't place or list triggers yet.
 
+## What step 3 built
+
+The code is in `crates/state/src/twap.rs`; its module comment describes the rules.
+
+- **Types:** `types::account::TwapOrder` (market, the children's `side_kind`, protection limit, total, slices, interval in blocks); account operations `PlaceTwap` and `CancelTwap`, appended; `merkle::Namespace::Twap`.
+- **Placing:** an IOC or market order kind (optionally reduce-only), a total of 1 to 2^48 lots, 1 to 1,000 slices, an interval of 1 to 10,000 blocks; at most 16 live per account. A new rejection code, `Code::Twap`, appended. The TWAP is named by its operation's nonce. Any market: a spot child locks what it could spend, like any order.
+- **Children:** a new start-of-block step after channel collection and before the inputs. Each TWAP due emits one child, by account and ID: what's still unfilled over the slices left, rounded up, so a short slice is caught up later. It's placed through the same path as an input's (`State::place_order`), as order `OrderId::Nonce(twap)`: children never rest, so the shared ID can't collide, and each is told apart by its block. The first child runs the block after the TWAP is placed. A child refused, or filling nothing, is a failure.
+- **Ending** (`TwapEnd`): completed (last slice, or the total filled); cancelled by its owner; by a cancel-all in its market; by its owner's liquidation (the pass ends the account's TWAPs before closing anything); or failed, after 3 failures.
+- **State encoding:** a `Twap` leaf per live TWAP (its order, next height, children run, lots filled, failures) under `accounts_root`; restore rebuilds the schedule and checks each TWAP is valid, unfinished and scheduled after the image's height, and the per-account limit.
+- **Outputs:** effects `TwapPlaced`, `TwapSlice` (quantity, lots filled, status) and `TwapEnded`; account events for slices and endings (a cancel by the TWAP's own operation is that operation's outcome); a `Twaps` session request with each TWAP's progress and next height; the devnet's activity text. The devnet UI doesn't place or list TWAPs yet.
+- **Also in this step:** `rustfmt` and clippy are now installed, and clippy's warnings in the crates this work touched are fixed (style only: type aliases for three complex types, a collapsed `if`, `is_multiple_of`, a range check, a saturating subtraction, a redundant closure, an index loop).
+
 ## Checks
 
 | Check | Result |
@@ -45,4 +57,7 @@ The code is in `crates/state/src/trigger.rs`; its module comment describes the r
 | A stop fires once, when crossed | **Pass.** `a_stop_fires_once_when_the_mark_crosses_it`: a reduce-only stop below 950 (to sell 200) and a take-profit above 1,100 on a 90-lot long. At 960 nothing fires; at 945 the stop fires once, clipped to 90, filled at 940 against a bid, leaving both sides flat; the take-profit keeps resting; at 930 nothing fires again. Replayed through a restore at every height, so resting triggers survive snapshots. |
 | Refusals, cancels, order, used up | **Pass.** `triggers_are_checked_cancelled_ordered_and_used_up`: refused when it would fire at once, as a limit order, in a spot market, and cancelling a trigger the account doesn't have; cancelled by its owner and by a cancel-all; three triggers crossed in one block fire by trigger price (950, 955, 990); one whose order can't be margined (a mark of 940 leaves its owner 4,600 of equity against 8,930) fires, is refused with `Funds`, and is used up; one whose order meets only its owner's own ask cancels it (cancel-maker). Replayed through restores. |
 | Trigger events | **Pass.** A unit test in `td_node::events`: fired and cancel-all cancellations reach their owner; a cancel by the trigger's own operation is that operation's outcome. |
+| TWAP children at their scheduled heights | **Pass.** `a_twap_emits_its_children_at_their_scheduled_heights`: 30 lots in 3 slices every 2 blocks emit children at exactly start + 1, + 3 and + 5, and in no block between; the first finds 5 lots, so the next are ⌈25 / 2⌉ = 13, then 12; then it completes, the position 30. Replayed through a restore at every height, so the schedule survives snapshots. |
+| TWAP endings | **Pass.** `twaps_end_on_failures_cancels_and_liquidation`: refused as a limit kind, with zero slices, and cancelling one the account doesn't have; three children in a row with nothing to fill end it (`Failed`); cancelled by its owner and by a cancel-all; and liquidation ends a live one (`Liquidated`). Replayed through restores. |
+| TWAP events | **Pass.** A unit test in `td_node::events`: slices and endings reach the owner; a cancel by its own operation doesn't repeat as an event. |
 | Everything else | Every state test passes unchanged (no shock golden change: nothing there uses reduce-only); the workspace builds without warnings; determinism lint; fuzz targets build. |

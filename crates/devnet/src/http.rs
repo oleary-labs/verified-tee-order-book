@@ -334,6 +334,15 @@ fn describe(e: &td_node::Event) -> String {
         Event::TriggerCancelled { market, trigger } => {
             format!("trigger {trigger} in market {market} cancelled by cancel-all")
         }
+        Event::TwapSlice {
+            market,
+            twap,
+            slice,
+            qty_lots,
+            filled_lots,
+            ..
+        } => format!("TWAP {twap} in market {market}: slice {slice}, {filled_lots} of {qty_lots} filled"),
+        Event::TwapEnded { market, twap, end } => format!("TWAP {twap} in market {market} ended: {end:?}"),
         Event::FundingSettled { market, amount } => {
             let verb = if amount < 0 { "paid" } else { "received" };
             format!("funding in market {market}: {verb} {}", amount.unsigned_abs())

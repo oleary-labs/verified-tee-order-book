@@ -184,10 +184,11 @@ impl Model {
             .iter()
             .position(|x| notional <= x.notional_ceiling)
             .unwrap_or(t.len() - 1);
-        let mut offset = 0u128;
-        for j in 0..k {
-            offset += t[j].notional_ceiling * (rate(j + 1) - rate(j));
-        }
+        let offset: u128 = t[..k]
+            .iter()
+            .enumerate()
+            .map(|(j, tier)| tier.notional_ceiling * (rate(j + 1) - rate(j)))
+            .sum();
         (notional * rate(k) - offset).div_ceil(10_000)
     }
 

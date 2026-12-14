@@ -38,6 +38,25 @@ pub enum Code {
     /// out of range or past the account's limit; or a cancel naming a
     /// trigger the account doesn't have.
     Trigger,
+    /// A TWAP that isn't an IOC or market order kind, has a total, slice
+    /// count or interval out of range, or is past the account's limit; or a
+    /// cancel naming a TWAP the account doesn't have.
+    Twap,
+}
+
+/// Why a TWAP ended.
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwapEnd {
+    /// Its last slice ran, or its total filled.
+    Completed,
+    /// Cancelled by its owner.
+    Cancelled,
+    /// A cancel-all in its market.
+    CancelAll,
+    /// Its owner was liquidated.
+    Liquidated,
+    /// Too many children refused or filling nothing.
+    Failed,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,11 +286,36 @@ pub enum Effect {
         trigger: u64,
         status: Status,
     },
+    /// A TWAP started, named by its operation's nonce; its first child runs
+    /// the next block.
+    TwapPlaced {
+        market: MarketId,
+        account: AccountId,
+        twap: u64,
+    },
+    /// A TWAP child ran, as order `OrderId::Nonce(twap)`: its fills precede
+    /// this. `slice` counts from 1.
+    TwapSlice {
+        market: MarketId,
+        account: AccountId,
+        twap: u64,
+        slice: u16,
+        qty_lots: u64,
+        filled_lots: u64,
+        status: Status,
+    },
+    TwapEnded {
+        market: MarketId,
+        account: AccountId,
+        twap: u64,
+        end: TwapEnd,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of block-level
-/// work: channel collection before the inputs, and liquidation after them.
-/// Each has its own record, in that order.
+/// work: channel collection and TWAP children before the inputs; triggers,
+/// funding and liquidation after them. Each has its own record, in that
+/// order.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Debug, PartialEq, Eq)]
 pub struct OutcomeRecord {
     pub index: u32,

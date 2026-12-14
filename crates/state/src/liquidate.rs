@@ -63,6 +63,9 @@ struct Budget {
     adl: AdlQueues,
 }
 
+/// ADL scores per (market, side held), unsorted: (score, account).
+type Scores = BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>>;
+
 /// The pass's ADL queues, per market and side held (long = `true`). The
 /// first time the pass needs one, every position in every market is scored
 /// in one walk; each queue is sorted the first time it's used. A queue
@@ -70,7 +73,7 @@ struct Budget {
 #[derive(Default)]
 struct AdlQueues {
     /// Scores not yet sorted into a queue: `None` until the first walk.
-    scored: Option<BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>>>,
+    scored: Option<Scores>,
     queues: BTreeMap<(MarketId, bool), VecDeque<AccountId>>,
 }
 
@@ -307,7 +310,10 @@ impl State {
     }
 
     /// Cancels every order the account has resting, in any market.
+    /// Also ends its TWAPs: a liquidated account's schedule shouldn't keep
+    /// trading for it.
     fn cancel_orders(&mut self, account: AccountId, fx: &mut Vec<Effect>) {
+        self.cancel_twaps(account, None, crate::outcome::TwapEnd::Liquidated, fx);
         let lo = OrderKey {
             account,
             id: OrderId::Nonce(0),
@@ -642,13 +648,13 @@ impl State {
     /// bps and saturate; an account at or below zero equity counts as
     /// infinitely leveraged. One walk of every account, run only when ADL
     /// triggers.
-    fn adl_scores(&self, only: Option<(MarketId, bool)>) -> BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>> {
+    fn adl_scores(&self, only: Option<(MarketId, bool)>) -> Scores {
         let per_lot: BTreeMap<MarketId, u128> = self
             .markets
             .iter()
             .map(|(&id, mk)| (id, mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128))
             .collect();
-        let mut out: BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>> = BTreeMap::new();
+        let mut out: Scores = BTreeMap::new();
         self.walk_margins(0..=AccountId::MAX, |a, m, _, slots| {
             for &(market, s) in slots {
                 let key = (market, s.size > 0);

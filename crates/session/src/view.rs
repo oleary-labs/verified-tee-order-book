@@ -8,7 +8,7 @@ use state::{Deferral, Effect, OrderKey, State};
 use td_node::{AccountEvent, Applied, Event, Prevalidate, Replica};
 use types::{AccountId, Height, PublicKey};
 
-use crate::proto::{ActivityRow, BalanceRow, FillRow, OpenOrder, PositionRow, Request, Response, TriggerRow};
+use crate::proto::{ActivityRow, BalanceRow, FillRow, OpenOrder, PositionRow, Request, Response, TriggerRow, TwapRow};
 
 /// Recent fills and account events per account. Not part of the committed
 /// state: a node rebuilds it from block outputs, and it starts empty after
@@ -279,6 +279,21 @@ impl<P: Prevalidate + Send + Sync> QuerySource for NodeView<P> {
                     .triggers_of(account)
                     .into_iter()
                     .map(|(trigger, order)| TriggerRow { trigger, order })
+                    .collect(),
+            },
+            Request::Twaps => Response::Twaps {
+                height,
+                rows: s
+                    .twaps_of(account)
+                    .into_iter()
+                    .map(|(twap, order, done, filled_lots, failures, next)| TwapRow {
+                        twap,
+                        order,
+                        done,
+                        filled_lots,
+                        failures,
+                        next_height: next.saturating_sub(1),
+                    })
                     .collect(),
             },
             Request::Auth { .. } => Response::Denied("already authenticated".into()),

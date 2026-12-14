@@ -39,6 +39,11 @@ impl M {
     }
 }
 
+/// A resting order: its key, market, and the (asset, amount) it locks.
+type Resting = (OrderKey, u16, Option<(u16, u128)>);
+/// ADL scores per (market, holders long): (score, account).
+type Scores = BTreeMap<(u16, bool), Vec<(u128, u32)>>;
+
 /// The reference's own copy of everything the pass reads and writes.
 pub struct Ledger<'a> {
     p: &'a Params,
@@ -53,7 +58,7 @@ pub struct Ledger<'a> {
     cash: BTreeMap<u32, i128>,
     books: BTreeMap<u16, Book>,
     /// Resting orders per account: key, market, and (asset, amount) locked.
-    orders: BTreeMap<u32, Vec<(OrderKey, u16, Option<(u16, u128)>)>>,
+    orders: BTreeMap<u32, Vec<Resting>>,
     marks: BTreeMap<u16, Option<u64>>,
     stale: BTreeMap<u16, bool>,
     index: BTreeMap<u16, Option<u64>>,
@@ -63,7 +68,7 @@ pub struct Ledger<'a> {
     /// ADL queues per (market, holders long), sorted when first needed
     /// from scores taken, for every market, at the pass's first ADL.
     queues: BTreeMap<(u16, bool), VecDeque<u32>>,
-    scored: Option<BTreeMap<(u16, bool), Vec<(u128, u32)>>>,
+    scored: Option<Scores>,
 }
 
 impl<'a> Ledger<'a> {
@@ -730,8 +735,8 @@ impl<'a> Ledger<'a> {
 
     /// ADL scores of every open position per (market, holders long), or
     /// only `only`'s.
-    fn scores(&self, only: Option<(u16, bool)>) -> BTreeMap<(u16, bool), Vec<(u128, u32)>> {
-        let mut out: BTreeMap<(u16, bool), Vec<(u128, u32)>> = BTreeMap::new();
+    fn scores(&self, only: Option<(u16, bool)>) -> Scores {
+        let mut out: Scores = BTreeMap::new();
         for (&(o, m), &(s, c)) in &self.pos {
             let key = (m, s > 0);
             if s == 0 || only.is_some_and(|k| k != key) {

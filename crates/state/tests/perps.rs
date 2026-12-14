@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use merkle::Blinding;
 use state::snapshot::{Image, rebuild_state, restore};
 use state::*;
-use types::account::{AccountOp, AccountOpBody, RegisterAccount, TriggerDirection, TriggerOrder};
+use types::account::{AccountOp, AccountOpBody, RegisterAccount, TriggerDirection, TriggerOrder, TwapOrder};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
     AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
@@ -643,7 +643,7 @@ fn inconsistent_perps_images_are_refused() {
     let ns = |n: merkle::Namespace| n as u8;
     let tamper = |f: &dyn Fn(&mut state::snapshot::ImageLeaf) -> bool| {
         let mut img = good.clone();
-        assert!(img.leaves.iter_mut().any(|l| f(l)), "nothing tampered");
+        assert!(img.leaves.iter_mut().any(f), "nothing tampered");
         rebuild_state(&img).is_err()
     };
     // Account 0's long grows by one lot: open interest no longer matches.
@@ -1580,5 +1580,143 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
         "account 2's ask, cancelled by its own trigger"
     );
     assert!(t.s.triggers_of(0).is_empty() && t.s.triggers_of(2).is_empty());
+    t.check_replay();
+}
+
+fn twap(side: Side, total_lots: u64, slices: u16, interval_blocks: u16) -> TwapOrder {
+    TwapOrder {
+        market: PERP,
+        side_kind: SideKind::new(side, OrderKind::Market, Stp::CancelMaker),
+        limit_ticks: if side == Side::Bid { 1_100 } else { 900 },
+        total_lots,
+        slices,
+        interval_blocks,
+    }
+}
+
+/// The TWAP effects in the last block.
+fn twap_effects(t: &T) -> Vec<Effect> {
+    let (_, out, _) = t.log.last().unwrap();
+    out.outcomes
+        .iter()
+        .flat_map(|o| o.effects.iter().copied())
+        .filter(|e| matches!(e, Effect::TwapSlice { .. } | Effect::TwapEnded { .. }))
+        .collect()
+}
+
+/// A TWAP (P5): account 0 buys 30 lots in 3 slices, every 2 blocks.
+/// Children run at the start of the block after it's placed, then 2 and 4
+/// blocks later, and in no other block. The first finds only 5 lots of
+/// asks, so the next ones catch up: ⌈25 / 2⌉ = 13, then 12. Replayed through
+/// a restore at every height, so the schedule survives snapshots.
+#[test]
+fn a_twap_emits_its_children_at_their_scheduled_heights() {
+    let mut t = T::new();
+    let id = t.next_nonce(0);
+    let place = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 30, 3, 2)));
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 5);
+    assert_eq!(t.block(vec![place, ask]), [OK, OK]);
+    let start = t.h;
+    let slice = |n, qty, filled| Effect::TwapSlice {
+        market: PERP,
+        account: 0,
+        twap: id,
+        slice: n,
+        qty_lots: qty,
+        filled_lots: filled,
+        status: OK,
+    };
+    // Block start + 1: the first child, 10 lots, 5 filled.
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(twap_effects(&t), [slice(1, 10, 5)]);
+    // More asks; block start + 2 has no child.
+    let ask = t.place(1, PERP, Side::Ask, OrderKind::Limit, 1_000, 50);
+    assert_eq!(t.block(vec![ask]), [OK]);
+    assert_eq!(twap_effects(&t), []);
+    assert_eq!(t.h, start + 2);
+    // Block start + 3: 13 lots; start + 4: none; start + 5: the last 12.
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(twap_effects(&t), [slice(2, 13, 13)]);
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(twap_effects(&t), []);
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(
+        twap_effects(&t),
+        [
+            slice(3, 12, 12),
+            Effect::TwapEnded {
+                market: PERP,
+                account: 0,
+                twap: id,
+                end: TwapEnd::Completed,
+            },
+        ]
+    );
+    assert_eq!(t.s.position(0, PERP).0, 30);
+    assert!(t.s.twaps_of(0).is_empty());
+    t.check_replay();
+}
+
+/// A TWAP ends after three children fill nothing; by its owner; by a
+/// cancel-all in its market; and by its owner's liquidation. Malformed
+/// ones are refused.
+#[test]
+fn twaps_end_on_failures_cancels_and_liquidation() {
+    let mut t = T::new();
+    let refused = Status::Rejected(Code::Twap);
+    let mut limit = twap(Side::Bid, 10, 2, 1);
+    limit.side_kind = SideKind::new(Side::Bid, OrderKind::Limit, Stp::CancelMaker);
+    let limit = t.op(0, AccountOpBody::PlaceTwap(limit));
+    let no_slices = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 10, 0, 1)));
+    let unknown = t.op(0, AccountOpBody::CancelTwap { twap: 999 });
+    assert_eq!(t.block(vec![limit, no_slices, unknown]), [refused; 3]);
+
+    // No asks at all: three children in a row fill nothing.
+    let starved = t.next_nonce(0);
+    let place = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 10, 5, 1)));
+    assert_eq!(t.block(vec![place]), [OK]);
+    for _ in 0..3 {
+        t.block(vec![]);
+    }
+    assert_eq!(
+        twap_effects(&t).last(),
+        Some(&Effect::TwapEnded {
+            market: PERP,
+            account: 0,
+            twap: starved,
+            end: TwapEnd::Failed,
+        })
+    );
+
+    // Cancelled by its owner, and by a cancel-all.
+    let a = t.next_nonce(0);
+    let first = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 10, 5, 50)));
+    let cancel = t.op(0, AccountOpBody::CancelTwap { twap: a });
+    let b = t.next_nonce(0);
+    let second = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 10, 5, 50)));
+    let all = t.order(0, OrderBody::CancelAll { market: PERP });
+    assert_eq!(t.block(vec![first, cancel, second, all]), [OK; 4]);
+    let ends: Vec<(u64, TwapEnd)> = twap_effects(&t)
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::TwapEnded { twap, end, .. } => Some((twap, end)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [(a, TwapEnd::Cancelled), (b, TwapEnd::CancelAll)]);
+
+    // Liquidation ends the account's TWAPs.
+    long_90(&mut t);
+    let c = t.next_nonce(0);
+    let more = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 5, 5, 50)));
+    assert_eq!(t.block(vec![more]), [OK]);
+    assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
+    assert!(t.liquidation().contains(&Effect::TwapEnded {
+        market: PERP,
+        account: 0,
+        twap: c,
+        end: TwapEnd::Liquidated,
+    }));
+    assert!(t.s.twaps_of(0).is_empty());
     t.check_replay();
 }

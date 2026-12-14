@@ -33,6 +33,8 @@ pub enum Namespace {
     Funding = 12,
     /// `(account, trigger id)`: a resting stop or take-profit trigger.
     Trigger = 13,
+    /// `(account, twap id)`: a live TWAP and its progress.
+    Twap = 14,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

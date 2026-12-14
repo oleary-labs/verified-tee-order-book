@@ -615,7 +615,7 @@ fn funding() {
         for _ in 0..10 {
             let (secs, _) = t.block(Vec::new());
             // Blocks at even seconds cross a boundary.
-            if t.h % 2 == 0 {
+            if t.h.is_multiple_of(2) {
                 tick += secs;
                 nt += 1;
             } else {

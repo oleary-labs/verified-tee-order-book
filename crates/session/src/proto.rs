@@ -57,6 +57,8 @@ pub enum Request {
     Positions,
     /// The account's resting stop and take-profit triggers.
     Triggers,
+    /// The account's live TWAPs and their progress.
+    Twaps,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,19 @@ pub struct TriggerRow {
     /// The nonce of the operation that placed it.
     pub trigger: u64,
     pub order: types::account::TriggerOrder,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TwapRow {
+    /// The nonce of the operation that started it.
+    pub twap: u64,
+    pub order: types::account::TwapOrder,
+    /// Children run so far, lots filled, and children that failed.
+    pub done: u16,
+    pub filled_lots: u64,
+    pub failures: u16,
+    /// The chain height its next child runs at (state height − 1).
+    pub next_height: Height,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +175,10 @@ pub enum Response {
     Triggers {
         height: Height,
         rows: Vec<TriggerRow>,
+    },
+    Twaps {
+        height: Height,
+        rows: Vec<TwapRow>,
     },
     /// The replica hasn't caught up to the latest certified height.
     NotCaughtUp {

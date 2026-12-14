@@ -37,8 +37,7 @@ impl RefOracle {
     /// Whether a quote is accepted at block time `now`; records it if so.
     pub fn quote(&mut self, source: u16, price: u64, time: u64, now: u64) -> bool {
         let ok = self.config.sources.contains(&source)
-            && price >= 1
-            && price <= MAX_PERP_PRICE_TICKS
+            && (1..=MAX_PERP_PRICE_TICKS).contains(&price)
             && (time as u128) <= now as u128 + self.config.future_tolerance_ns as u128
             && self.quotes.get(&source).is_none_or(|q| time > q.1);
         if ok {
@@ -54,7 +53,7 @@ impl RefOracle {
         let mut fresh: Vec<u64> = Vec::new();
         if let Some(newest) = newest {
             for &(p, t) in self.quotes.values() {
-                let age = if now > t { now - t } else { 0 };
+                let age = now.saturating_sub(t);
                 if age <= self.config.max_age_ns && newest - t <= self.config.max_lag_ns {
                     fresh.push(p);
                 }

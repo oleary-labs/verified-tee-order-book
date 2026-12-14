@@ -589,7 +589,7 @@ impl Gateway {
                             }
                             Response::OpenOrders { orders, .. } => v.orders = orders,
                             // The UI doesn't show triggers yet.
-                            Response::Triggers { .. } => {}
+                            Response::Triggers { .. } | Response::Twaps { .. } => {}
                             Response::Positions {
                                 rows,
                                 equity,

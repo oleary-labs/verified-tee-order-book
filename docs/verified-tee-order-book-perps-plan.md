@@ -267,7 +267,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P5: Order features and ordering
 
-**Status: steps 1–2 of 5 done (Dec 13, 2026).** Self-trade prevention defaults to cancel-maker; reduce-only and stop and take-profit triggers are built. TWAP, the speed bump and measurements remain. [Progress](../bench/results/perps-p5/results.md).
+**Status: steps 1–3 of 5 done (Dec 13, 2026).** Self-trade prevention defaults to cancel-maker; reduce-only, stop and take-profit triggers, and TWAP orders are built. The speed bump and measurements remain. [Progress](../bench/results/perps-p5/results.md).
 
 **Decisions (Dec 13, 2026).**
 

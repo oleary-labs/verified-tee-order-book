@@ -68,7 +68,7 @@ fn channel_order(r: &mut Rng) -> ChannelOrder {
 }
 
 fn account_op(r: &mut Rng) -> AccountOp {
-    let body = match r.below(6) {
+    let body = match r.below(8) {
         0 => AccountOpBody::OpenChannel {
             ingress_pk: arr(r),
             expires_at: r.next_u64() as u32,
@@ -97,7 +97,16 @@ fn account_op(r: &mut Rng) -> AccountOp {
             limit_ticks: r.next_u64(),
             qty_lots: r.next_u64(),
         }),
-        _ => AccountOpBody::CancelTrigger { trigger: r.next_u64() },
+        5 => AccountOpBody::CancelTrigger { trigger: r.next_u64() },
+        6 => AccountOpBody::PlaceTwap(types::account::TwapOrder {
+            market: r.next_u64() as u16,
+            side_kind: side_kind(r),
+            limit_ticks: r.next_u64(),
+            total_lots: r.next_u64(),
+            slices: r.next_u64() as u16,
+            interval_blocks: r.next_u64() as u16,
+        }),
+        _ => AccountOpBody::CancelTwap { twap: r.next_u64() },
     };
     AccountOp {
         account: r.next_u64() as u32,
