@@ -1,6 +1,11 @@
-# Perps P5 progress: order features and ordering
+# Perps P5 results: order features and ordering
 
-Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
+Dec 2026. All five steps are done; one decision is open: whether to cap the triggers and TWAP children one block runs (see Measurements). Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
+
+**In short:**
+- **Waiting costs nothing measurable:** a block that fires nothing takes the same 0.2–0.3 µs with 1M triggers resting as with none, and TWAPs that aren't due add nothing.
+- **Firing costs about 1.5–1.9 µs each,** for a trigger or a TWAP child, and **nothing limits how many one block runs.** 100,000 triggers at one price take about 150 ms, over the 100 ms budget before the liquidation scan is counted.
+- **A 2-block speed bump** costs ordinary flow 12–16% more `apply` time per input and 22% more changed leaves.
 
 | Step | What | Status |
 | --- | --- | --- |
@@ -8,7 +13,7 @@ Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P5](.
 | 2 | Triggers: stop and take-profit orders fired by the mark | **Done** |
 | 3 | TWAP: parent orders that emit one child per scheduled block | **Done** |
 | 4 | Speed bump: taker orders wait `N` blocks in a committed queue | **Done** |
-| 5 | Measurements: the trigger scan per mark move, TWAP scheduling, block composition under the speed bump | Next |
+| 5 | Measurements: the trigger scan per mark move, TWAP scheduling, block composition under the speed bump | **Done** |
 
 ## What step 1 built
 
@@ -60,6 +65,56 @@ The code is in `crates/state/src/speed.rs`; its module comment describes the rul
 - **State encoding:** a `Queued` leaf per queued order under `orders_root`. Restore re-establishes each reservation (a perp order's lots, a spot order's lock, recomputed from the order) and checks each is due after the image's height and doesn't clash with a resting order. The audit counts queued reservations alongside resting orders.
 - **Outputs:** account events `OrderQueued` and `OrderReleased`; the devnet's activity text.
 
+### Fixed after step 4
+
+**Cancelling a TWAP's queued child stranded the TWAP.** The child shares the TWAP's ID, so a plain `Cancel` by that ID took the child out of the queue but left the TWAP waiting for it: it was rescheduled every block and never traded again. Cancelling the child now clears the wait, and the slice is retried at the TWAP's next block; `CancelTwap` is still what ends the TWAP. Found by re-reading the code for step 5, not by a test; `cancelling_a_queued_twap_child_does_not_strand_the_twap` failed before the fix. Restore now also refuses a snapshot where a TWAP's wait and the queue disagree.
+
+## Measurements
+
+`cargo run --release -p state --example liquidation_bench triggers twaps bump`. Apple M4, one thread, release with overflow checks, not on TDX. The machine had background load (load average 2–4); ranges are over three runs. The liquidation pass is off, so each step shows on its own: at 3M positions, add about 50 ms for the scan.
+
+### Triggers
+
+A block with one quote that crosses nothing takes 0.2–0.3 µs with 0, 10,000, 100,000 or 1,000,000 triggers resting: the book is a range query. When the mark crosses many at once (each a one-lot buy that fills, with 100,000 more resting):
+
+| Crossed in one block | Fire at once | Each | With a 2-block bump: queueing | With the bump: running |
+| --- | --- | --- | --- | --- |
+| 1,000 | 1.4–1.6 ms | 1.4–1.6 µs | 0.8 ms | 1.4–1.5 ms |
+| 10,000 | 17–19 ms | 1.7–1.9 µs | 10 ms | 18–19 ms |
+| 100,000 | 146–155 ms | 1.5 µs | 105–118 ms | 142–144 ms |
+| 400,000 | 571–580 ms | 1.4 µs | 490–513 ms | 553–587 ms |
+
+### TWAP
+
+| Live | Block with none due | All due in one block | Each |
+| --- | --- | --- | --- |
+| 1,000 | 0.1 µs | 1.5–1.7 ms | 1.5–1.7 µs |
+| 10,000 | 0.1 µs | 19 ms | 1.9 µs |
+| 100,000 | 0.1 µs | 164–165 ms | 1.6 µs |
+
+### Block composition under the speed bump
+
+Synthetic flow in one perp: 5,000 inputs a block (60% post-only quotes, 25% cancels, 15% IOC), every tenth block a burst of 25,000.
+
+| Bump | Median block | Largest block | Per input | Leaves per input | Delayed orders run per block, median / largest |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 11–12 ms | 55–59 ms | 2.1–2.2 µs | 1.94 | – |
+| 1 | 12–13 ms | 45–49 ms | 2.3–2.5 µs | 2.37 | 756 / 3,859 |
+| 2 | 13–14 ms | 46–49 ms | 2.4–2.5 µs | 2.37 | 756 / 3,859 |
+| 5 | 13 ms | 48–60 ms | 2.4–2.5 µs | 2.33 | 753 / 3,859 |
+
+- **The delay shifts a burst, it doesn't pile bursts up:** orders queued in one block run together `N` blocks later, so a block's delayed orders are the takers of one earlier block.
+- **The extra cost** is queueing, the second check, and a queue leaf written twice.
+- **A clump coming due with 5,000 ordinary inputs:** 6–7 ms for 1,000 orders, 24–26 ms for 10,000, 177–208 ms for 100,000.
+
+### What this says
+
+Inputs are bounded by block size, but triggers and TWAP children aren't. The per-account limits (64 triggers, 16 TWAPs) don't help: the 100,000-trigger case is 25,000 accounts with four each, and stops cluster at round prices. With about 50 ms of scan at 3M positions, a block has room for roughly 30,000 of them. Closing this needs a per-block cap, like liquidation's, and a rule for what waits: an open question in the plan.
+
+### Not measured
+
+TDX; the commit cost of the extra leaves; a trigger cascade and a liquidation shock in the same block; P6's workloads.
+
 ## Checks
 
 | Check | Result |
@@ -79,4 +134,6 @@ The code is in `crates/state/src/speed.rs`; its module comment describes the rul
 | TWAP with a speed bump | **Pass.** `a_twap_waits_for_its_queued_child`: a 2-block bump and a 1-block interval give children emitted at + 1, + 3, + 5, each resolving 2 blocks after, 10 lots each, then completed at 30: never more than one in flight, never overfilled. |
 | Snapshots | All three replay through a restore at every height, including heights with orders queued. |
 | Queue events | **Pass.** A unit test in `td_node::events`. |
+| Cancelling a queued TWAP child | **Pass** after the fix above: the TWAP goes on and fills its 30 lots. Replayed through restores. |
+| Fuzzing | `state_apply` ran for 60 s on the nightly toolchain: 5.1M runs, no crash. (Earlier results pages say it couldn't run here; nightly was installed, but not on the PATH.) |
 | Everything else | Every state test passes unchanged (no shock golden change: nothing there uses reduce-only); the workspace builds without warnings; determinism lint; fuzz targets build. |

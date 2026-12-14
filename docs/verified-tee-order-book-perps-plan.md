@@ -267,7 +267,7 @@ P4 and P5 can proceed in parallel once P2 lands. P6's workload profiles should s
 
 ## Chunk P5: Order features and ordering
 
-**Status: steps 1–4 of 5 done (Dec 13, 2026).** Self-trade prevention defaults to cancel-maker; reduce-only, stop and take-profit triggers, TWAP orders and the speed bump are built. Measurements remain. [Progress](../bench/results/perps-p5/results.md).
+**Status: all five steps done (Dec 13, 2026), one decision open.** Self-trade prevention defaults to cancel-maker; reduce-only, stop and take-profit triggers, TWAP orders and the speed bump are built and measured. Triggers and TWAPs cost nothing while they wait and about 1.5–1.9 µs each when they run, but nothing caps how many one block runs: 100,000 triggers at one price take about 150 ms, over budget (see Open questions). [Results](../bench/results/perps-p5/results.md).
 
 **Decisions (Dec 13, 2026).**
 
@@ -463,8 +463,9 @@ When these chunks land, update the [design](verified-tee-order-book-design.md):
 - [x] An account the book can't close used to place an unfilled closing order in each market every block, each counting against the cap; step 5 showed that could stall the pass. Resolved (Dec 13, 2026): a closing order is placed only when the book holds something within its limit (see Liquidation, above). Rejected: a backoff per account and market (new committed state, and it delays a close once liquidity returns) and a separate budget for unfilled orders (still wasted work and effects every block). A stuck solvent account still waits indefinitely; whether to hand it to a backstop sooner stays with the backstop question above.
 - [ ] The worst ADL block (120 ms at 1M accounts) and the scan at 10M positions (171 ms) miss the budget on one thread. The next remedy in P6's order is the parallel read-only pre-pass: the scan on 4 threads takes 13 ms at 3M positions and 46 ms at 10M. Scoring for ADL could run in the same pre-pass, keyed to the block's marks.
 - [ ] A block past the cap records a `Cap` deferral for every account still waiting: about 196,000 effects per block at 20% liquidatable. Whether to record only the first deferral, or a count, is open.
+- [ ] A per-block cap on fired triggers and TWAP children, and what happens to the rest. Uncapped, 100,000 at once take about 150 ms (P5, step 5). A trigger left for the next block could either stay in the book, and not fire if the mark has moved back, or be marked as fired and run regardless.
 - [ ] Speed bump default *N* per market, and whether it varies with block interval.
-- [ ] Whether fired stop and take-profit triggers and TWAP children should bypass the speed bump. Their timing is already fixed by the mark or the parent, but they are taker flow.
+- [x] Fired stop and take-profit triggers and TWAP children wait out the speed bump (P5, decision 6). Their timing is already fixed by the mark or the parent, but they are taker flow.
 - [ ] Whether the feed flags liquidation fills, as many venues do, or shows them as ordinary trades.
 - [ ] If the at-risk index is built: whether to allocate budgets by `|s_k|·p_k·σ_k` or something simpler, such as notional alone.
 - [ ] If the at-risk index is built: the hot-list threshold ε, as a fixed fraction of the maintenance requirement or tied to each market's σ per block.

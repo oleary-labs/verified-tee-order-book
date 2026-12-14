@@ -21,6 +21,12 @@
 //! 6. `funding` (P4): the funding step per block, with and without a tick,
 //!    as positions grow, against a deep book (the worst case for premium
 //!    sampling); and the cost of settling funding on fills.
+//! 7. `triggers` (P5): the trigger step as resting triggers grow, and when
+//!    a mark move crosses many of them at once.
+//! 8. `twaps` (P5): the TWAP step with many live and none due, and with all
+//!    due in one block.
+//! 9. `bump` (P5): the same flow with and without a speed bump, and a clump
+//!    of queued orders coming due together.
 //!
 //! The example builds with the state crate's dev-dependencies, so it can
 //! apply blocks without the liquidation pass (`skip_liquidation`).
@@ -29,8 +35,8 @@ use std::time::Instant;
 
 use detrand::Rng;
 use state::{Effect, INSURANCE_ACCOUNT, Input, InputBlock, State};
-use types::account::RegisterAccount;
-use types::order::{Order, OrderBody, OrderKind, Side, SideKind, Stp};
+use types::account::{AccountOp, AccountOpBody, RegisterAccount, TriggerDirection, TriggerOrder, TwapOrder};
+use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
     AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
     OracleConfig, OracleUpdate, PerpRisk, RiskTier,
@@ -130,6 +136,43 @@ impl Bench {
                 qty_lots: qty,
             },
         })
+    }
+
+    fn op(&mut self, account: u32, body: AccountOpBody) -> Input {
+        let n = &mut self.nonce[account as usize];
+        *n += 1;
+        Input::AccountOp {
+            op: AccountOp {
+                account,
+                nonce: *n,
+                body,
+                sig: [0; 64],
+            },
+            channel_key: None,
+        }
+    }
+
+    /// Applies one block without the liquidation pass: seconds in `apply`,
+    /// leaves changed, and how many effects `count` picks.
+    fn timed(&mut self, inputs: Vec<Input>, count: impl Fn(&Effect) -> bool) -> (f64, usize, usize) {
+        self.h += 1;
+        let block = InputBlock {
+            height: self.h,
+            time_ns: self.h * 1_000_000_000,
+            inputs,
+        };
+        self.s.skip_liquidation(true);
+        let t = Instant::now();
+        let out = self.s.apply(&block).expect("next height");
+        let secs = t.elapsed().as_secs_f64();
+        self.s.skip_liquidation(false);
+        let n = out
+            .outcomes
+            .iter()
+            .flat_map(|o| &o.effects)
+            .filter(|e| count(e))
+            .count();
+        (secs, out.changes.len(), n)
     }
 
     /// Applies one block: seconds in `apply` and its liquidation effects.
@@ -724,6 +767,246 @@ fn funding() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7-9. Order features (P5)
+
+/// Accounts with ample USDC in one perp, and one huge ask from account 0 at
+/// `MID + 100`. No positions yet.
+fn funded(accounts: u32) -> Bench {
+    let mut t = Bench::genesis(accounts, 1);
+    let mut g: Vec<Input> = (0..accounts).map(|a| t.deposit(a, USDC, 1 << 40)).collect();
+    g.push(t.place(0, 0, Side::Ask, OrderKind::PostOnly, MID + 100, 1 << 24));
+    t.feed(g);
+    t
+}
+
+fn set_bump(t: &mut Bench, blocks: u8) {
+    let i = t.admin(AdminAction::SpeedBump { market: 0, blocks });
+    t.block(vec![i]);
+}
+
+/// A buy of one lot, up to `MID + 300`, once the mark reaches `at`.
+fn buy_trigger(t: &mut Bench, account: u32, at: u64) -> Input {
+    let order = TriggerOrder {
+        market: 0,
+        direction: TriggerDirection::Above,
+        trigger_ticks: at,
+        side_kind: SideKind::new(Side::Bid, OrderKind::Ioc, Stp::CancelMaker),
+        limit_ticks: MID + 300,
+        qty_lots: 1,
+    };
+    t.op(account, AccountOpBody::PlaceTrigger(order))
+}
+
+/// `resting` triggers far above the mark and `near` at the next price up,
+/// spread over 25,000 accounts (64 each at most).
+fn with_triggers(resting: u32, near: u32) -> Bench {
+    let accounts = 25_001u32;
+    let mut t = funded(accounts);
+    let g: Vec<Input> = (0..resting + near)
+        .map(|i| {
+            let at = if i < near {
+                MID + 1
+            } else {
+                MID + 1_000 + (i % 5_000) as u64
+            };
+            buy_trigger(&mut t, 1 + i % (accounts - 1), at)
+        })
+        .collect();
+    t.feed(g);
+    t
+}
+
+const MS: f64 = 1e3;
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn triggers() {
+    println!("\n7. Triggers, liquidation pass off. A block with one quote that crosses none:");
+    for resting in [0u32, 10_000, 100_000, 1_000_000] {
+        let mut t = with_triggers(resting, 0);
+        let us = median(
+            (0..101)
+                .map(|i| {
+                    let q = t.quote(0, MID - 1 - i % 2);
+                    let (secs, _, n) = t.timed(vec![q], |e| matches!(e, Effect::TriggerFired { .. }));
+                    assert_eq!(n, 0);
+                    secs * 1e6
+                })
+                .collect(),
+        );
+        println!("   {resting:>9} resting: {us:>8.1} us");
+    }
+    println!("   The mark crosses many at once (100k more resting):");
+    println!(
+        "   {:>9} {:>12} {:>12} {:>14} {:>16}",
+        "crossed", "ms", "us each", "ms, bump 2", "ms when they run"
+    );
+    for near in [1_000u32, 10_000, 100_000, 400_000] {
+        let fired = |e: &Effect| matches!(e, Effect::TriggerFired { .. });
+        let mut t = with_triggers(100_000, near);
+        let q = t.quote(0, MID + 1);
+        let (secs, _, n) = t.timed(vec![q], fired);
+        assert_eq!(n, near as usize);
+        let mut t = with_triggers(100_000, near);
+        set_bump(&mut t, 2);
+        let q = t.quote(0, MID + 1);
+        let (queue, _, n) = t.timed(vec![q], fired);
+        assert_eq!(n, near as usize);
+        t.timed(vec![], fired);
+        let (run, _, n) = t.timed(vec![], |e| matches!(e, Effect::QueuedReleased { .. }));
+        assert_eq!(n, near as usize);
+        println!(
+            "   {near:>9} {:>12.1} {:>12.2} {:>14.1} {:>16.1}",
+            secs * MS,
+            secs * 1e6 / near as f64,
+            queue * MS,
+            run * MS
+        );
+    }
+}
+
+fn twaps() {
+    println!("\n8. TWAPs, liquidation pass off:");
+    println!(
+        "   {:>9} {:>16} {:>14} {:>12}",
+        "live", "none due, us", "all due, ms", "us each"
+    );
+    for live in [0u32, 1_000, 10_000, 100_000] {
+        let accounts = 25_001u32;
+        let mut t = funded(accounts);
+        let order = TwapOrder {
+            market: 0,
+            side_kind: SideKind::new(Side::Bid, OrderKind::Ioc, Stp::CancelMaker),
+            limit_ticks: MID + 300,
+            total_lots: 100,
+            slices: 100,
+            interval_blocks: 10_000,
+        };
+        let g: Vec<Input> = (0..live)
+            .map(|i| t.op(1 + i % (accounts - 1), AccountOpBody::PlaceTwap(order)))
+            .collect();
+        // One block, so every first child is due in the next.
+        t.block(g);
+        let (due, _, n) = t.timed(vec![], |e| matches!(e, Effect::TwapSlice { .. }));
+        assert_eq!(n, live as usize);
+        let us = median(
+            (0..101)
+                .map(|_| t.timed(vec![], |e| matches!(e, Effect::TwapSlice { .. })))
+                .map(|(secs, _, n)| {
+                    assert_eq!(n, 0);
+                    secs * 1e6
+                })
+                .collect(),
+        );
+        println!(
+            "   {live:>9} {us:>16.1} {:>14.1} {:>12.2}",
+            due * MS,
+            if live > 0 { due * 1e6 / live as f64 } else { 0.0 }
+        );
+    }
+}
+
+/// `n` inputs: 60% post-only quotes away from the touch, 25% cancels of the
+/// sender's last quote, 15% IOC orders across it.
+fn flow(t: &mut Bench, rng: &mut Rng, last: &mut [u64], n: usize) -> Vec<Input> {
+    (0..n)
+        .map(|_| {
+            let a = rng.range(1, last.len() as u64 - 1) as u32;
+            let (bid, roll) = (rng.below(2) == 0, rng.below(100));
+            let side = if bid { Side::Bid } else { Side::Ask };
+            if roll < 60 {
+                let off = 1 + rng.below(50);
+                let price = if bid { MID - off } else { MID + off };
+                let i = t.place(a, 0, side, OrderKind::PostOnly, price, 1 + rng.below(10));
+                last[a as usize] = t.nonce[a as usize];
+                i
+            } else if roll < 85 {
+                let n = &mut t.nonce[a as usize];
+                *n += 1;
+                Input::Order(Order {
+                    account: a,
+                    nonce: *n,
+                    expiry_height: u32::MAX,
+                    body: OrderBody::Cancel {
+                        target: OrderId::Nonce(last[a as usize]),
+                    },
+                })
+            } else {
+                let price = if bid { MID + 60 } else { MID - 60 };
+                t.place(a, 0, side, OrderKind::Ioc, price, 1 + rng.below(10))
+            }
+        })
+        .collect()
+}
+
+fn bump() {
+    println!("\n9. Speed bump, liquidation pass off. Blocks of 5,000 inputs (15% takers), every 10th a 25,000 burst:");
+    println!(
+        "   {:<8} {:>10} {:>10} {:>10} {:>12} {:>24}",
+        "bump", "median ms", "max ms", "us/input", "leaves/input", "run per block, med / max"
+    );
+    for blocks in [0u8, 1, 2, 5] {
+        let accounts = 10_001u32;
+        let mut t = funded(accounts);
+        let (mut rng, mut last) = (Rng::new(3), vec![0u64; accounts as usize]);
+        for _ in 0..20 {
+            let i = flow(&mut t, &mut rng, &mut last, 5_000);
+            t.block(i);
+        }
+        set_bump(&mut t, blocks);
+        let (mut ms, mut released, mut leaves, mut inputs) = (Vec::new(), Vec::new(), 0, 0);
+        for b in 0..100 {
+            let n = if b % 10 == 5 { 25_000 } else { 5_000 };
+            let i = flow(&mut t, &mut rng, &mut last, n);
+            let (secs, l, r) = t.timed(i, |e| matches!(e, Effect::QueuedReleased { .. }));
+            ms.push(secs * MS);
+            released.push(r as f64);
+            leaves += l;
+            inputs += n;
+        }
+        let (total, worst) = (ms.iter().sum::<f64>(), ms.iter().copied().fold(0.0, f64::max));
+        let most = released.iter().copied().fold(0.0, f64::max);
+        println!(
+            "   {blocks:<8} {:>10.1} {worst:>10.1} {:>10.2} {:>12.2} {:>24}",
+            median(ms),
+            total * 1e3 / inputs as f64,
+            leaves as f64 / inputs as f64,
+            format!("{:.0} / {most:.0}", median(released))
+        );
+    }
+    println!("   A clump of takers queued in one block, coming due with 5,000 ordinary inputs:");
+    println!("   {:>9} {:>14} {:>14}", "clump", "queueing, ms", "running, ms");
+    for clump in [1_000usize, 10_000, 100_000] {
+        let accounts = 25_001u32;
+        let mut t = funded(accounts);
+        let (mut rng, mut last) = (Rng::new(4), vec![0u64; accounts as usize]);
+        set_bump(&mut t, 2);
+        let takers: Vec<Input> = (0..clump)
+            .map(|i| {
+                t.place(
+                    1 + i as u32 % (accounts - 1),
+                    0,
+                    Side::Bid,
+                    OrderKind::Ioc,
+                    MID + 300,
+                    1,
+                )
+            })
+            .collect();
+        let (queueing, _, n) = t.timed(takers, |e| matches!(e, Effect::Queued { .. }));
+        assert_eq!(n, clump);
+        t.timed(vec![], |_| false);
+        let i = flow(&mut t, &mut rng, &mut last, 5_000);
+        let (running, _, n) = t.timed(i, |e| matches!(e, Effect::QueuedReleased { .. }));
+        assert_eq!(n, clump);
+        println!("   {clump:>9} {:>14.1} {:>14.1}", queueing * MS, running * MS);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let run = |s: &str| args.is_empty() || args.iter().any(|a| a == s);
@@ -744,5 +1027,14 @@ fn main() {
     }
     if run("funding") {
         funding();
+    }
+    if run("triggers") {
+        triggers();
+    }
+    if run("twaps") {
+        twaps();
+    }
+    if run("bump") {
+        bump();
     }
 }
