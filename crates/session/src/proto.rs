@@ -55,6 +55,8 @@ pub enum Request {
     },
     /// Open perp positions and the account's margin at current marks.
     Positions,
+    /// The account's resting stop and take-profit triggers.
+    Triggers,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +65,13 @@ pub struct ActivityRow {
     pub seq: u64,
     pub height: Height,
     pub event: td_node::Event,
+}
+
+#[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerRow {
+    /// The nonce of the operation that placed it.
+    pub trigger: u64,
+    pub order: types::account::TriggerOrder,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +156,10 @@ pub enum Response {
         equity: i128,
         initial: u128,
         maintenance: u128,
+    },
+    Triggers {
+        height: Height,
+        rows: Vec<TriggerRow>,
     },
     /// The replica hasn't caught up to the latest certified height.
     NotCaughtUp {

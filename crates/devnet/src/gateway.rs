@@ -588,6 +588,8 @@ impl Gateway {
                                 v.balances = rows.iter().map(|b| (b.asset, b.free, b.locked)).collect();
                             }
                             Response::OpenOrders { orders, .. } => v.orders = orders,
+                            // The UI doesn't show triggers yet.
+                            Response::Triggers { .. } => {}
                             Response::Positions {
                                 rows,
                                 equity,

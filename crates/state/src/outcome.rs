@@ -34,6 +34,10 @@ pub enum Code {
     /// spot market, or of a kind that could rest (only IOC and market
     /// orders may be reduce-only).
     ReduceOnly,
+    /// A trigger that would fire at once, isn't an IOC or market order, is
+    /// out of range or past the account's limit; or a cancel naming a
+    /// trigger the account doesn't have.
+    Trigger,
 }
 
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +242,30 @@ pub enum Effect {
     },
     FundingConfigured {
         market: MarketId,
+    },
+    /// A stop or take-profit trigger now rests, named by its operation's
+    /// nonce.
+    TriggerPlaced {
+        market: MarketId,
+        account: AccountId,
+        trigger: u64,
+    },
+    /// A trigger left without firing: by its owner, or by a cancel-all in
+    /// its market.
+    TriggerCancelled {
+        market: MarketId,
+        account: AccountId,
+        trigger: u64,
+        cancel_all: bool,
+    },
+    /// The mark crossed a trigger, and its order was placed, as order
+    /// `OrderId::Nonce(trigger)`: its fills precede this. A refused order
+    /// (no margin, nothing to reduce) still uses the trigger up.
+    TriggerFired {
+        market: MarketId,
+        account: AccountId,
+        trigger: u64,
+        status: Status,
     },
 }
 

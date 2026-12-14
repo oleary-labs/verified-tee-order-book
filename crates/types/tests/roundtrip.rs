@@ -68,7 +68,7 @@ fn channel_order(r: &mut Rng) -> ChannelOrder {
 }
 
 fn account_op(r: &mut Rng) -> AccountOp {
-    let body = match r.below(4) {
+    let body = match r.below(6) {
         0 => AccountOpBody::OpenChannel {
             ingress_pk: arr(r),
             expires_at: r.next_u64() as u32,
@@ -80,11 +80,24 @@ fn account_op(r: &mut Rng) -> AccountOp {
             new_pubkey: arr(r),
             possession: arr(r),
         },
-        _ => AccountOpBody::Withdraw {
+        3 => AccountOpBody::Withdraw {
             asset: r.next_u64() as u16,
             amount: r.next_u64(),
             destination: arr(r),
         },
+        4 => AccountOpBody::PlaceTrigger(types::account::TriggerOrder {
+            market: r.next_u64() as u16,
+            direction: if r.below(2) == 0 {
+                types::account::TriggerDirection::Above
+            } else {
+                types::account::TriggerDirection::Below
+            },
+            trigger_ticks: r.next_u64(),
+            side_kind: side_kind(r),
+            limit_ticks: r.next_u64(),
+            qty_lots: r.next_u64(),
+        }),
+        _ => AccountOpBody::CancelTrigger { trigger: r.next_u64() },
     };
     AccountOp {
         account: r.next_u64() as u32,

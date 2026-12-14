@@ -24,6 +24,7 @@ mod oracle;
 pub mod outcome;
 mod perp;
 pub mod snapshot;
+mod trigger;
 mod window;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,6 +137,7 @@ enum Leaf {
     Collateral(AssetId),
     Oracle(MarketId),
     Funding(MarketId),
+    Trigger(AccountId, u64),
 }
 
 /// What one block did.
@@ -193,6 +195,10 @@ pub struct State {
     slots: BTreeMap<(AccountId, MarketId), Slot>,
     /// Perps cash: never positive (see [`perp`]); absent when zero.
     cash: BTreeMap<AccountId, i128>,
+    /// Resting stop and take-profit triggers by (account, trigger ID), and
+    /// the trigger book: (market, direction, trigger price, account, ID).
+    triggers: BTreeMap<(AccountId, u64), types::account::TriggerOrder>,
+    trigger_book: BTreeSet<(MarketId, types::account::TriggerDirection, u64, AccountId, u64)>,
     /// Side and remaining lots of every resting perp order: what its
     /// account's slot counts. Derived from the books.
     perp_orders: BTreeMap<OrderKey, (Side, u64)>,
@@ -251,6 +257,8 @@ impl State {
             settlement: None,
             slots: BTreeMap::new(),
             cash: BTreeMap::new(),
+            triggers: BTreeMap::new(),
+            trigger_book: BTreeSet::new(),
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
@@ -465,6 +473,16 @@ impl State {
             });
         }
         self.aggregate_oracles(block.time_ns);
+        // Triggers fire on the new mark, before funding and liquidation.
+        let mut fired = Vec::new();
+        self.fire_triggers(h, &mut fired);
+        if !fired.is_empty() {
+            outcomes.push(OutcomeRecord {
+                index: BLOCK_LEVEL,
+                status: Status::Accepted,
+                effects: fired,
+            });
+        }
         let mut funding = Vec::new();
         self.fund(block.time_ns, &mut funding);
         if !funding.is_empty() {
@@ -563,7 +581,7 @@ impl State {
             }
             Input::AccountOp { op, channel_key } => {
                 self.use_nonce(op.account, op.nonce)?;
-                self.apply_account_op(h, op.account, op.body, *channel_key, fx)
+                self.apply_account_op(h, op.account, op.nonce, op.body, *channel_key, fx)
             }
             Input::RegisterAccount(RegisterAccount { pubkey, .. }) => {
                 let id = self.accounts.len() as AccountId;
@@ -644,6 +662,60 @@ impl State {
         Ok(())
     }
 
+    /// Places an order: an input's, or a fired trigger's. Reduce-only
+    /// orders are clipped first; perp orders are checked for margin, spot
+    /// orders lock what they could spend.
+    #[allow(clippy::too_many_arguments)]
+    fn place_order(
+        &mut self,
+        h: Height,
+        me: OrderKey,
+        market: MarketId,
+        side_kind: SideKind,
+        price_ticks: u64,
+        mut qty_lots: u64,
+        expiry: u32,
+        fx: &mut Vec<Effect>,
+    ) -> Result<(), Code> {
+        let (account, id) = (me.account, me.id);
+        let m = self.markets.get(&market).ok_or(Code::Context)?;
+        if m.config.status != MarketStatus::Active {
+            return Err(Code::Context);
+        }
+        if self.resting.contains_key(&me) {
+            return Err(Code::Book);
+        }
+        let side = side_kind.side();
+        if side_kind.is_reduce_only() {
+            qty_lots = self.reduce_only_qty(account, market, side_kind, qty_lots)?;
+        }
+        if m.perp.is_some() {
+            self.check_perp_order(account, market, side, price_ticks, qty_lots)?;
+        } else {
+            let cfg = m.config;
+            self.lock_spot(account, &cfg, side, price_ticks, qty_lots, me)?;
+        }
+        let order = NewOrder {
+            account,
+            id,
+            side,
+            kind: side_kind.kind(),
+            stp: side_kind.stp(),
+            price_ticks,
+            qty_lots,
+            expiry_height: expiry,
+        };
+        let mut events = Vec::new();
+        self.markets
+            .get_mut(&market)
+            .expect("checked")
+            .book
+            .place(order, h, &mut events);
+        let rejected = events.iter().any(|e| matches!(e, Event::Rejected { .. }));
+        self.settle(market, &events, Some(me), fx);
+        if rejected { Err(Code::Book) } else { Ok(()) }
+    }
+
     fn apply_order(
         &mut self,
         h: Height,
@@ -662,45 +734,8 @@ impl State {
                 market,
                 side_kind,
                 price_ticks,
-                mut qty_lots,
-            } => {
-                let m = self.markets.get(&market).ok_or(Code::Context)?;
-                if m.config.status != MarketStatus::Active {
-                    return Err(Code::Context);
-                }
-                if self.resting.contains_key(&me) {
-                    return Err(Code::Book);
-                }
-                let side = side_kind.side();
-                if side_kind.is_reduce_only() {
-                    qty_lots = self.reduce_only_qty(account, market, side_kind, qty_lots)?;
-                }
-                if m.perp.is_some() {
-                    self.check_perp_order(account, market, side, price_ticks, qty_lots)?;
-                } else {
-                    let cfg = m.config;
-                    self.lock_spot(account, &cfg, side, price_ticks, qty_lots, me)?;
-                }
-                let order = NewOrder {
-                    account,
-                    id,
-                    side,
-                    kind: side_kind.kind(),
-                    stp: side_kind.stp(),
-                    price_ticks,
-                    qty_lots,
-                    expiry_height: expiry,
-                };
-                let mut events = Vec::new();
-                self.markets
-                    .get_mut(&market)
-                    .expect("checked")
-                    .book
-                    .place(order, h, &mut events);
-                let rejected = events.iter().any(|e| matches!(e, Event::Rejected { .. }));
-                self.settle(market, &events, Some(me), fx);
-                if rejected { Err(Code::Book) } else { Ok(()) }
-            }
+                qty_lots,
+            } => self.place_order(h, me, market, side_kind, price_ticks, qty_lots, expiry, fx),
             OrderBody::Cancel { target } => {
                 let target = OrderKey { account, id: target };
                 let market = *self.resting.get(&target).ok_or(Code::Book)?;
@@ -725,6 +760,7 @@ impl State {
                 let mut events = Vec::new();
                 m.book.cancel_all(account, &mut events);
                 self.settle(market, &events, None, fx);
+                self.cancel_triggers_in(account, market, fx);
                 Ok(())
             }
         }
@@ -1199,6 +1235,7 @@ impl State {
         &mut self,
         h: Height,
         account: AccountId,
+        nonce: u64,
         body: AccountOpBody,
         channel_key: Option<[u8; 32]>,
         fx: &mut Vec<Effect>,
@@ -1289,6 +1326,8 @@ impl State {
                 });
                 Ok(())
             }
+            AccountOpBody::PlaceTrigger(t) => self.place_trigger(account, nonce, t, fx),
+            AccountOpBody::CancelTrigger { trigger } => self.cancel_trigger(account, trigger, fx),
         }
     }
 
@@ -1613,6 +1652,11 @@ impl State {
                 (Namespace::Global, Vec::new(), Some(v))
             }
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
+            Leaf::Trigger(a, id) => (
+                Namespace::Trigger,
+                enc(&(a, id)),
+                self.triggers.get(&(a, id)).map(enc),
+            ),
             Leaf::Funding(m) => {
                 let f = self.markets[&m]
                     .perp

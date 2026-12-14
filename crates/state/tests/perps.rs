@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use merkle::Blinding;
 use state::snapshot::{Image, rebuild_state, restore};
 use state::*;
-use types::account::{AccountOp, AccountOpBody, RegisterAccount};
+use types::account::{AccountOp, AccountOpBody, RegisterAccount, TriggerDirection, TriggerOrder};
 use types::order::{Order, OrderBody, OrderId, OrderKind, Side, SideKind, Stp};
 use types::system::{
     AdminAction, AdminTx, CollateralConfig, CollateralPrice, Deposit, FundingConfig, MarketConfig, MarketStatus,
@@ -168,6 +168,25 @@ impl T {
             deposit_id: self.deposit,
             attestations: vec![],
         })
+    }
+
+    fn op(&mut self, account: u32, body: AccountOpBody) -> Input {
+        let n = self.nonce.entry(account).or_insert(0);
+        *n += 1;
+        Input::AccountOp {
+            op: AccountOp {
+                account,
+                nonce: *n,
+                body,
+                sig: [0; 64],
+            },
+            channel_key: None,
+        }
+    }
+
+    /// The nonce the account's next order or operation will use.
+    fn next_nonce(&self, account: u32) -> u64 {
+        self.nonce.get(&account).copied().unwrap_or(0) + 1
     }
 
     fn withdraw(&mut self, account: u32, asset: u16, amount: u64) -> Input {
@@ -1332,5 +1351,139 @@ fn cancel_maker_removes_the_stale_resting_order() {
     assert_eq!(reasons, [CancelReason::SelfTrade, CancelReason::Unfilled]);
     assert!(t.s.orders_of(0).is_empty());
     assert_eq!(t.s.position(0, PERP).0, 0);
+    t.check_replay();
+}
+
+fn trigger(
+    direction: TriggerDirection,
+    trigger_ticks: u64,
+    side: Side,
+    limit_ticks: u64,
+    qty_lots: u64,
+) -> TriggerOrder {
+    TriggerOrder {
+        market: PERP,
+        direction,
+        trigger_ticks,
+        side_kind: SideKind::new(side, OrderKind::Market, Stp::CancelMaker),
+        limit_ticks,
+        qty_lots,
+    }
+}
+
+/// A stop-loss (P5): account 0, long 90 at 1,000, rests a reduce-only stop
+/// to sell 200 (so all of it) once the mark is at or below 950, no worse
+/// than 900, and a take-profit above at 1,100. At 960 neither fires; at 945
+/// the stop fires once, its order clipped to 90 and filled at 940 against
+/// account 1's bid; the take-profit keeps resting, through a restore.
+#[test]
+fn a_stop_fires_once_when_the_mark_crosses_it() {
+    let mut t = T::new();
+    long_90(&mut t);
+    let stop_id = t.next_nonce(0);
+    let mut stop = trigger(TriggerDirection::Below, 950, Side::Ask, 900, 200);
+    stop.side_kind = stop.side_kind.reduce_only();
+    let stop = t.op(0, AccountOpBody::PlaceTrigger(stop));
+    let take_id = t.next_nonce(0);
+    let take = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_100, Side::Ask, 1_050, 10)));
+    let bid = t.place(1, PERP, Side::Bid, OrderKind::Limit, 940, 90);
+    assert_eq!(t.block(vec![stop, take, bid]), [OK, OK, OK]);
+    assert_eq!(t.s.triggers_of(0).len(), 2);
+    // Not crossed: nothing fires.
+    assert_eq!(t.block(vec![oracle(PERP, 960)]), [OK]);
+    assert_eq!(t.liquidation(), []);
+    assert_eq!(t.s.position(0, PERP).0, 90);
+    // Crossed: the stop fires, once.
+    assert_eq!(t.block(vec![oracle(PERP, 945)]), [OK]);
+    let fx = t.liquidation();
+    assert_eq!(fx.last(), Some(&Effect::TriggerFired {
+        market: PERP,
+        account: 0,
+        trigger: stop_id,
+        status: OK,
+    }));
+    let filled: Vec<(u64, u64)> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Fill {
+                taker,
+                price_ticks,
+                qty_lots,
+                ..
+            } if taker.account == 0 && taker.id == OrderId::Nonce(stop_id) => Some((*price_ticks, *qty_lots)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(filled, [(940, 90)]);
+    assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (0, 0));
+    assert_eq!(t.s.triggers_of(0).iter().map(|(id, _)| *id).collect::<Vec<_>>(), [take_id]);
+    // Further down, nothing fires again.
+    assert_eq!(t.block(vec![oracle(PERP, 930)]), [OK]);
+    assert!(!t.liquidation().iter().any(|e| matches!(e, Effect::TriggerFired { .. })));
+    t.check_replay();
+}
+
+/// Triggers refused, cancelled by their owner or a cancel-all, fired in
+/// order of trigger price, and used up even when their order is refused.
+#[test]
+fn triggers_are_checked_cancelled_ordered_and_used_up() {
+    let mut t = T::new();
+    long_90(&mut t);
+    let refused = Status::Rejected(Code::Trigger);
+    // Would fire at once (the mark is 1,000), not an IOC or market order, a
+    // spot market, and a cancel of a trigger account 0 doesn't have.
+    let at_once = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Above, 1_000, Side::Ask, 990, 1)));
+    let mut limit = trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1);
+    limit.side_kind = SideKind::new(Side::Ask, OrderKind::Limit, Stp::CancelMaker);
+    let limit = t.op(0, AccountOpBody::PlaceTrigger(limit));
+    let mut spot = trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1);
+    spot.market = SPOT;
+    let spot = t.op(0, AccountOpBody::PlaceTrigger(spot));
+    let unknown = t.op(0, AccountOpBody::CancelTrigger { trigger: 999 });
+    assert_eq!(
+        t.block(vec![at_once, limit, spot, unknown]),
+        [refused, refused, Status::Rejected(Code::Context), refused]
+    );
+
+    // Cancelled by the owner, and by a cancel-all in the market.
+    let a = t.next_nonce(0);
+    let first = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)));
+    let cancel = t.op(0, AccountOpBody::CancelTrigger { trigger: a });
+    let second = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 900, Side::Ask, 890, 1)));
+    let all = t.order(0, OrderBody::CancelAll { market: PERP });
+    assert_eq!(t.block(vec![first, cancel, second, all]), [OK; 4]);
+    assert!(t.s.triggers_of(0).is_empty());
+
+    // Three triggers crossed in one block fire by trigger price: account
+    // 1's at 950 (a reduce-only buy closing 10 of its short, into account
+    // 2's ask); account 0's at 955, a buy of 5 more it can't margin at a
+    // mark of 940 (4,600 of equity against 8,930), refused and used up all
+    // the same; account 2's at 990, whose buy cancels account 2's own ask
+    // (cancel-maker) and finds nothing else.
+    let ask = t.place(2, PERP, Side::Ask, OrderKind::Limit, 1_200, 20);
+    let mut cover = trigger(TriggerDirection::Below, 950, Side::Bid, 1_300, 10);
+    cover.side_kind = cover.side_kind.reduce_only();
+    let id1 = t.next_nonce(1);
+    let cover = t.op(1, AccountOpBody::PlaceTrigger(cover));
+    let id0 = t.next_nonce(0);
+    let more = t.op(0, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 955, Side::Bid, 1_300, 5)));
+    let id2 = t.next_nonce(2);
+    let big = t.op(2, AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 990, Side::Bid, 1_300, 100)));
+    assert_eq!(t.block(vec![ask, cover, more, big]), [OK; 4]);
+    assert_eq!(t.block(vec![oracle(PERP, 940)]), [OK]);
+    let fired: Vec<(u32, u64, Status)> = t
+        .liquidation()
+        .iter()
+        .filter_map(|e| match *e {
+            Effect::TriggerFired {
+                account, trigger, status, ..
+            } => Some((account, trigger, status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fired, [(1, id1, OK), (0, id0, Status::Rejected(Code::Funds)), (2, id2, OK)]);
+    assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (90, -80));
+    assert!(t.s.orders_of(2).is_empty(), "account 2's ask, cancelled by its own trigger");
+    assert!(t.s.triggers_of(0).is_empty() && t.s.triggers_of(2).is_empty());
     t.check_replay();
 }

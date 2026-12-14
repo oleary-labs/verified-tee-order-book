@@ -99,6 +99,14 @@ pub enum Event {
     /// Funding owed (negative) or due on a position was paid, as the
     /// position changed: before a fill, a liquidation close or ADL.
     FundingSettled { market: MarketId, amount: i128 },
+    /// The mark crossed one of the account's triggers: its order was placed
+    /// (its fills are among the account's fills, as order
+    /// `OrderId::Nonce(trigger)`), or refused with `status`.
+    TriggerFired { market: MarketId, trigger: u64, status: Status },
+    /// One of the account's triggers was cancelled by a cancel-all in its
+    /// market. (A trigger cancelled by its own operation is that
+    /// operation's outcome.)
+    TriggerCancelled { market: MarketId, trigger: u64 },
 }
 
 /// Every account event in a block, in the order of the outcome records:
@@ -126,14 +134,27 @@ pub fn account_events(block: &InputBlock, outcomes: &[OutcomeRecord]) -> Vec<Acc
     v
 }
 
+/// Effects that can name an account in any record: funding settled, and
+/// triggers fired or cancelled by a cancel-all.
 fn funding_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
     for e in effects {
-        if let Effect::FundingSettled { market, account, amount } = *e {
-            v.push(AccountEvent {
+        let (account, event) = match *e {
+            Effect::FundingSettled { market, account, amount } => (account, Event::FundingSettled { market, amount }),
+            Effect::TriggerFired {
+                market,
                 account,
-                event: Event::FundingSettled { market, amount },
-            });
-        }
+                trigger,
+                status,
+            } => (account, Event::TriggerFired { market, trigger, status }),
+            Effect::TriggerCancelled {
+                market,
+                account,
+                trigger,
+                cancel_all: true,
+            } => (account, Event::TriggerCancelled { market, trigger }),
+            _ => continue,
+        };
+        v.push(AccountEvent { account, event });
     }
 }
 
@@ -491,6 +512,50 @@ mod tests {
             (4, Event::FundingSettled { market: PERP, amount: -14 }),
             (9, Event::FundingSettled { market: PERP, amount: 13 }),
             (1, Event::FundingSettled { market: PERP, amount: 5 }),
+        ]);
+    }
+
+    /// A fired trigger reaches its owner; so does one cancelled by a
+    /// cancel-all. One cancelled by its own operation is that operation's
+    /// outcome, not a separate event.
+    #[test]
+    fn trigger_events_reach_their_owner() {
+        let block = InputBlock {
+            height: 3,
+            time_ns: 0,
+            inputs: vec![place(4, 1)],
+        };
+        let cancelled = |trigger, cancel_all| Effect::TriggerCancelled {
+            market: PERP,
+            account: 4,
+            trigger,
+            cancel_all,
+        };
+        let outcomes = vec![
+            OutcomeRecord {
+                index: 0,
+                status: Status::Accepted,
+                effects: vec![cancelled(7, true), cancelled(8, false)],
+            },
+            block_level(vec![Effect::TriggerFired {
+                market: PERP,
+                account: 9,
+                trigger: 3,
+                status: Status::Rejected(state::Code::Funds),
+            }]),
+        ];
+        let got: Vec<(AccountId, Event)> = account_events(&block, &outcomes)
+            .into_iter()
+            .filter(|e| !matches!(e.event, Event::Order(_)))
+            .map(|e| (e.account, e.event))
+            .collect();
+        assert_eq!(got, [
+            (4, Event::TriggerCancelled { market: PERP, trigger: 7 }),
+            (9, Event::TriggerFired {
+                market: PERP,
+                trigger: 3,
+                status: Status::Rejected(state::Code::Funds),
+            }),
         ]);
     }
 

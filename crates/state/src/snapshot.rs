@@ -231,7 +231,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=12).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=13).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -608,6 +608,24 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             },
         );
     }
+    for l in by_ns(Namespace::Trigger) {
+        let (account, id): (AccountId, u64) = de(&l.id, "trigger ID")?;
+        let t: types::account::TriggerOrder = de(&l.value, "trigger leaf")?;
+        let perp = s.markets.get(&t.market).is_some_and(|m| m.perp.is_some());
+        let ok_kind = matches!(t.side_kind.kind(), types::order::OrderKind::Ioc | types::order::OrderKind::Market);
+        if !perp || !ok_kind || account as usize >= s.accounts.len() || t.qty_lots == 0 || t.qty_lots > MAX_PERP_LOTS {
+            return Err(malformed("trigger for an unknown account or market, or malformed"));
+        }
+        s.triggers.insert((account, id), t);
+        s.trigger_book.insert((t.market, t.direction, t.trigger_ticks, account, id));
+    }
+    let owners: Vec<AccountId> = s.triggers.keys().map(|k| k.0).collect();
+    if owners
+        .chunk_by(|a, b| a == b)
+        .any(|c| c.len() > crate::trigger::MAX_TRIGGERS_PER_ACCOUNT)
+    {
+        return Err(malformed("an account past its trigger limit"));
+    }
     for l in by_ns(Namespace::Margin) {
         let account: AccountId = de(&l.id, "margin ID")?;
         let cash: i128 = de(&l.value, "margin leaf")?;
@@ -749,6 +767,7 @@ impl State {
         all.extend(self.deposits.iter().map(|d| Leaf::Deposit(*d)));
         all.extend(self.slots.keys().map(|(a, m)| Leaf::Position(*a, *m)));
         all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
+        all.extend(self.triggers.keys().map(|(a, id)| Leaf::Trigger(*a, *id)));
         all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
         all.extend(
             self.markets

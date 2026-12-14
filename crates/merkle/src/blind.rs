@@ -31,6 +31,8 @@ pub enum Namespace {
     Oracle = 11,
     /// `market`: funding config, cumulative index, premium samples, last tick.
     Funding = 12,
+    /// `(account, trigger id)`: a resting stop or take-profit trigger.
+    Trigger = 13,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

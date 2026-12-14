@@ -314,8 +314,18 @@ fn describe(e: &td_node::Event) -> String {
         Event::InsurancePayout { amount } => format!("insurance fund covered {amount}"),
         Event::Waiting { reason } => format!("below maintenance, waiting: {reason:?}"),
         Event::ChannelClosed { channel, end } => format!("channel {channel} closed ({end:?})"),
+        Event::TriggerFired { market, trigger, status } => match status {
+            state::Status::Accepted => format!("trigger {trigger} in market {market} fired"),
+            state::Status::Rejected(c) => {
+                format!("trigger {trigger} in market {market} fired, its order refused: {c:?}")
+            }
+        },
+        Event::TriggerCancelled { market, trigger } => {
+            format!("trigger {trigger} in market {market} cancelled by cancel-all")
+        }
         Event::FundingSettled { market, amount } => {
-            format!("funding in market {market}: {} {}", if amount < 0 { "paid" } else { "received" }, amount.unsigned_abs())
+            let verb = if amount < 0 { "paid" } else { "received" };
+            format!("funding in market {market}: {verb} {}", amount.unsigned_abs())
         }
     }
 }
