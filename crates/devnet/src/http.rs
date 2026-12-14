@@ -343,6 +343,15 @@ fn describe(e: &td_node::Event) -> String {
             ..
         } => format!("TWAP {twap} in market {market}: slice {slice}, {filled_lots} of {qty_lots} filled"),
         Event::TwapEnded { market, twap, end } => format!("TWAP {twap} in market {market} ended: {end:?}"),
+        Event::OrderQueued { market, id, until } => {
+            format!("order {id:?} in market {market} waits out the speed bump until height {until}")
+        }
+        Event::OrderReleased { market, id, status } => match status {
+            state::Status::Accepted => format!("order {id:?} in market {market} ran after the speed bump"),
+            state::Status::Rejected(c) => {
+                format!("order {id:?} in market {market} refused after the speed bump: {c:?}")
+            }
+        },
         Event::FundingSettled { market, amount } => {
             let verb = if amount < 0 { "paid" } else { "received" };
             format!("funding in market {market}: {verb} {}", amount.unsigned_abs())

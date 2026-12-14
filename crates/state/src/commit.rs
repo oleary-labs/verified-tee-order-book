@@ -70,7 +70,7 @@ pub(crate) fn subtree(ns: u8) -> usize {
         {
             0
         }
-        n if n == Namespace::Order as u8 => 1,
+        n if n == Namespace::Order as u8 || n == Namespace::Queued as u8 => 1,
         n if n == Namespace::Market as u8
             || n == Namespace::Global as u8
             || n == Namespace::Collateral as u8
@@ -144,6 +144,7 @@ pub(crate) fn namespace(ns: u8) -> Namespace {
         12 => Namespace::Funding,
         13 => Namespace::Trigger,
         14 => Namespace::Twap,
+        15 => Namespace::Queued,
         _ => unreachable!("unknown namespace {ns}"),
     }
 }

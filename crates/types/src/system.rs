@@ -265,6 +265,12 @@ pub enum AdminAction {
     LiquidationCap(u32),
     /// Sets or replaces a perp market's funding.
     FundingConfig(FundingConfig),
+    /// Sets a market's speed bump (perps plan, P5): orders that can match
+    /// on arrival wait this many blocks before they execute. 0 turns it off.
+    SpeedBump {
+        market: MarketId,
+        blocks: u8,
+    },
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`

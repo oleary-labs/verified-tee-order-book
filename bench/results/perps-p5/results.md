@@ -1,14 +1,14 @@
 # Perps P5 progress: order features and ordering
 
-Dec 2026. In progress: steps 1–3 of 5 are done. Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
+Dec 2026. In progress: steps 1–4 of 5 are done. Plan: [perps plan, chunk P5](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p5-order-features-and-ordering), where the eight decisions are recorded.
 
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Self-trade prevention defaults to cancel-maker; reduce-only | **Done** |
 | 2 | Triggers: stop and take-profit orders fired by the mark | **Done** |
 | 3 | TWAP: parent orders that emit one child per scheduled block | **Done** |
-| 4 | Speed bump: taker orders wait `N` blocks in a committed queue | Next |
-| 5 | Measurements: the trigger scan per mark move, TWAP scheduling, block composition under the speed bump | |
+| 4 | Speed bump: taker orders wait `N` blocks in a committed queue | **Done** |
+| 5 | Measurements: the trigger scan per mark move, TWAP scheduling, block composition under the speed bump | Next |
 
 ## What step 1 built
 
@@ -46,6 +46,20 @@ The code is in `crates/state/src/twap.rs`; its module comment describes the rule
 - **Outputs:** effects `TwapPlaced`, `TwapSlice` (quantity, lots filled, status) and `TwapEnded`; account events for slices and endings (a cancel by the TWAP's own operation is that operation's outcome); a `Twaps` session request with each TWAP's progress and next height; the devnet's activity text. The devnet UI doesn't place or list TWAPs yet.
 - **Also in this step:** `rustfmt` and clippy are now installed, and clippy's warnings in the crates this work touched are fixed (style only: type aliases for three complex types, a collapsed `if`, `is_multiple_of`, a range check, a saturating subtraction, a redundant closure, an index loop).
 
+## What step 4 built
+
+The code is in `crates/state/src/speed.rs`; its module comment describes the rules.
+
+- **Configuration:** `AdminAction::SpeedBump { market, blocks }`, 0 to 20 blocks, per market, default 0. The market leaf carries it only when nonzero, so markets without one encode as before. The devnet's perps get 2 blocks (400 ms).
+- **What waits:** a limit, IOC or market order, from an input or a channel, from a fired trigger, or a TWAP child. Post-only orders and cancels apply at once; liquidation closes never wait (they don't go through order placement).
+- **On arrival:** the order is checked and reserves what a resting order would, through the same structures: a perp order's lots on its side (in the open-order index and the slot's resting lots, so the margin check, the liquidation scan and the bankruptcy price all count it), a spot order's lock. A reduce-only order must be valid then, and is clipped when it runs. It waits in a committed queue keyed by (target height, height queued, position in that block); the position counts from 0 each block, so it needn't be committed. `Effect::Queued` records the height it runs at.
+- **At the start of block `h + N`,** after channel collection and before the TWAP step, each due order releases its reservation and is placed through the ordinary path (`State::place_order`), checked again against that block's state; expired by then, or failing, it's refused (`Effect::QueuedReleased` with its status), never executed.
+- **Cancelling a queued order:** by its ID (a `Cancel` checks the queue first), by a cancel-all in its market, or by its owner's liquidation; the reservation is released.
+- **Triggers** fired in a market with a speed bump queue their order (`TriggerFired` records the queueing; `QueuedReleased` the result).
+- **TWAP** keeps at most one child in flight: a child due while the last is still queued waits a block, so the next child's size counts the last one's fill. Ending a TWAP cancels its queued child. (`Twap` gains an `in_flight` flag.)
+- **State encoding:** a `Queued` leaf per queued order under `orders_root`. Restore re-establishes each reservation (a perp order's lots, a spot order's lock, recomputed from the order) and checks each is due after the image's height and doesn't clash with a resting order. The audit counts queued reservations alongside resting orders.
+- **Outputs:** account events `OrderQueued` and `OrderReleased`; the devnet's activity text.
+
 ## Checks
 
 | Check | Result |
@@ -60,4 +74,9 @@ The code is in `crates/state/src/twap.rs`; its module comment describes the rule
 | TWAP children at their scheduled heights | **Pass.** `a_twap_emits_its_children_at_their_scheduled_heights`: 30 lots in 3 slices every 2 blocks emit children at exactly start + 1, + 3 and + 5, and in no block between; the first finds 5 lots, so the next are ⌈25 / 2⌉ = 13, then 12; then it completes, the position 30. Replayed through a restore at every height, so the schedule survives snapshots. |
 | TWAP endings | **Pass.** `twaps_end_on_failures_cancels_and_liquidation`: refused as a limit kind, with zero slices, and cancelling one the account doesn't have; three children in a row with nothing to fill end it (`Failed`); cancelled by its owner and by a cancel-all; and liquidation ends a live one (`Liquidated`). Replayed through restores. |
 | TWAP events | **Pass.** A unit test in `td_node::events`: slices and endings reach the owner; a cancel by its own operation doesn't repeat as an event. |
+| Takers wait, cancels don't | **Pass.** `the_speed_bump_delays_takers_but_not_cancels`, 2 blocks: an IOC buy at `h` is queued until `h + 2`; the maker's cancel-all at `h + 1` pulls the stale ask, so at `h + 2` the buy finds nothing. A queued 90-lot buy reserves its 9,000 of initial margin, so a 20-lot buy in the same block is refused (`Funds`); the mark then rises to 1,200, and the 90-lot buy is refused when it runs (it would need 10,800), never executed. A queued order cancelled by its ID releases its reservation and never runs. A liquidation close fills in the block the mark falls. |
+| Locks and triggers | **Pass.** `queued_orders_hold_their_locks_and_fired_triggers_wait`: a queued spot sell holds its 10-BTC lock for its block, then releases it; a reduce-only stop fires at 945, its order queued, and the position closes two blocks later, not before. |
+| TWAP with a speed bump | **Pass.** `a_twap_waits_for_its_queued_child`: a 2-block bump and a 1-block interval give children emitted at + 1, + 3, + 5, each resolving 2 blocks after, 10 lots each, then completed at 30: never more than one in flight, never overfilled. |
+| Snapshots | All three replay through a restore at every height, including heights with orders queued. |
+| Queue events | **Pass.** A unit test in `td_node::events`. |
 | Everything else | Every state test passes unchanged (no shock golden change: nothing there uses reduce-only); the workspace builds without warnings; determinism lint; fuzz targets build. |

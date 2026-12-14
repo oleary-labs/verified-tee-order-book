@@ -78,6 +78,9 @@ pub const INSURANCE_SEED: u64 = 10_000_000;
 pub const ORACLE_MAX_AGE_NS: u64 = 10_000_000_000;
 /// Perps fund every minute, so it shows in the UI (venues use 8 hours).
 pub const FUNDING_INTERVAL_NS: u64 = 60_000_000_000;
+/// Taker orders on the perps wait 2 blocks (400 ms); post-only and cancels
+/// don't.
+pub const PERP_SPEED_BUMP: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct Devnet {
@@ -591,6 +594,10 @@ impl Devnet {
                 cap_ppb: 3_000_000,
                 impact_notional: 20 * self.start_mid(m) as u128,
             })));
+            v.push(admin(AdminAction::SpeedBump {
+                market: m,
+                blocks: PERP_SPEED_BUMP,
+            }));
         }
         v.push(admin(AdminAction::ChannelPolicy(ChannelPolicy {
             max_lifetime_blocks: 172_800,

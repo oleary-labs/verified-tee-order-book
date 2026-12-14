@@ -1720,3 +1720,226 @@ fn twaps_end_on_failures_cancels_and_liquidation() {
     assert!(t.s.twaps_of(0).is_empty());
     t.check_replay();
 }
+
+/// Effects of `kind` in the last block, by any record.
+fn last_effects(t: &T, keep: impl Fn(&Effect) -> bool) -> Vec<Effect> {
+    let (_, out, _) = t.log.last().unwrap();
+    out.outcomes
+        .iter()
+        .flat_map(|o| o.effects.iter().copied())
+        .filter(|e| keep(e))
+        .collect()
+}
+
+fn post(t: &mut T, account: u32, side: Side, price: u64, qty: u64) -> Input {
+    t.place(account, PERP, side, OrderKind::PostOnly, price, qty)
+}
+
+/// The speed bump (P5), 2 blocks on the perp: a taker's order waits, while
+/// a maker's cancel the next block pulls the stale quote first, so the
+/// taker finds nothing. Queued orders reserve margin, are checked again
+/// when they run (and refused if they no longer pass), and can be
+/// cancelled. Liquidation closes never wait.
+#[test]
+fn the_speed_bump_delays_takers_but_not_cancels() {
+    let mut t = T::new();
+    let bump = t.admin(AdminAction::SpeedBump {
+        market: PERP,
+        blocks: 2,
+    });
+    assert_eq!(t.block(vec![bump]), [OK]);
+    let fills = |t: &T| last_effects(t, |e| matches!(e, Effect::Fill { .. })).len();
+
+    // Block h: account 1 quotes (post-only: at once); account 0's IOC buy
+    // waits until h + 2.
+    let ask = post(&mut t, 1, Side::Ask, 1_000, 10);
+    let buy_id = t.next_nonce(0);
+    let buy = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 10);
+    assert_eq!(t.block(vec![ask, buy]), [OK, OK]);
+    let h = t.h;
+    let taker = OrderKey {
+        account: 0,
+        id: OrderId::Nonce(buy_id),
+    };
+    assert_eq!(
+        last_effects(&t, |e| matches!(e, Effect::Queued { .. })),
+        [Effect::Queued {
+            market: PERP,
+            order: taker,
+            until: h + 2,
+        }]
+    );
+    assert_eq!(fills(&t), 0);
+    // h + 1: account 1 pulls its stale quote and re-quotes higher.
+    let pull = t.order(1, OrderBody::CancelAll { market: PERP });
+    let requote = post(&mut t, 1, Side::Ask, 1_010, 10);
+    assert_eq!(t.block(vec![pull, requote]), [OK, OK]);
+    // h + 2: the taker runs, and finds nothing at 1,000.
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(fills(&t), 0);
+    assert!(last_effects(&t, |e| matches!(e, Effect::QueuedReleased { status: OK, .. })).len() == 1);
+    assert_eq!(t.s.position(0, PERP).0, 0);
+
+    // Reservation: a queued buy of 90 (9,000 of initial margin) leaves no
+    // room for another 20 in the same block.
+    let id90 = t.next_nonce(0);
+    let b90 = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_020, 90);
+    let b20 = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_020, 20);
+    assert_eq!(t.block(vec![b90, b20]), [OK, Status::Rejected(Code::Funds)]);
+    // The mark rises to 1,200 before it runs: 90 lots now need 10,800 of
+    // initial margin, so it's refused when it runs, never executed.
+    assert_eq!(t.block(vec![oracle(PERP, 1_200)]), [OK]);
+    assert_eq!(t.block(vec![]), Vec::<Status>::new());
+    assert_eq!(
+        last_effects(&t, |e| matches!(e, Effect::QueuedReleased { .. })),
+        [Effect::QueuedReleased {
+            market: PERP,
+            order: OrderKey {
+                account: 0,
+                id: OrderId::Nonce(id90),
+            },
+            status: Status::Rejected(Code::Funds),
+        }]
+    );
+    assert_eq!((fills(&t), t.s.position(0, PERP).0), (0, 0));
+
+    // A queued order cancelled by its ID releases its reservation.
+    let back = t.block(vec![oracle(PERP, 1_000)]);
+    assert_eq!(back, [OK]);
+    let id = t.next_nonce(0);
+    let b = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_010, 90);
+    assert_eq!(t.block(vec![b]), [OK]);
+    let cancel = t.order(
+        0,
+        OrderBody::Cancel {
+            target: OrderId::Nonce(id),
+        },
+    );
+    assert_eq!(t.block(vec![cancel]), [OK]);
+    assert_eq!(
+        last_effects(&t, |e| matches!(e, Effect::Cancelled { .. })),
+        [Effect::Cancelled {
+            market: PERP,
+            order: OrderKey {
+                account: 0,
+                id: OrderId::Nonce(id),
+            },
+            qty_lots: 90,
+            reason: CancelReason::User,
+        }]
+    );
+    assert!(t.s.queued_of(0).is_empty());
+    t.block(vec![]);
+    assert_eq!(fills(&t), 0, "nothing ran at its height");
+
+    // Liquidation closes never wait: account 0 goes long 90 (its buy
+    // waiting out the bump), the mark falls, and the close fills in that
+    // same block.
+    let ask = post(&mut t, 1, Side::Ask, 1_000, 90);
+    let buy = t.place(0, PERP, Side::Bid, OrderKind::Ioc, 1_000, 90);
+    assert_eq!(t.block(vec![ask, buy]), [OK, OK]);
+    t.block(vec![]);
+    t.block(vec![]);
+    assert_eq!(t.s.position(0, PERP).0, 90);
+    let bid = post(&mut t, 2, Side::Bid, 900, 50);
+    assert_eq!(t.block(vec![bid, oracle(PERP, 900)]), [OK, OK]);
+    assert!(
+        t.liquidation()
+            .iter()
+            .any(|e| matches!(e, Effect::Liquidation { account: 0, filled_lots, .. } if *filled_lots > 0)),
+        "{:?}",
+        t.liquidation()
+    );
+    t.check_replay();
+}
+
+/// A queued spot order holds its lock while it waits, and releases it when
+/// it runs; a fired stop waits out the bump like any order.
+#[test]
+fn queued_orders_hold_their_locks_and_fired_triggers_wait() {
+    let mut t = T::new();
+    long_90(&mut t);
+    let bumps = vec![
+        t.admin(AdminAction::SpeedBump {
+            market: SPOT,
+            blocks: 1,
+        }),
+        t.admin(AdminAction::SpeedBump {
+            market: PERP,
+            blocks: 2,
+        }),
+    ];
+    assert_eq!(t.block(bumps), [OK, OK]);
+    // Account 2 sells 10 BTC (IOC, nothing to match): locked for a block.
+    let sell = t.place(2, SPOT, Side::Ask, OrderKind::Ioc, 1, 10);
+    assert_eq!(t.block(vec![sell]), [OK]);
+    assert_eq!(t.s.balance(2, BTC).locked, 10);
+    t.block(vec![]);
+    assert_eq!((t.s.balance(2, BTC).free, t.s.balance(2, BTC).locked), (100, 0));
+
+    // A reduce-only stop below 950 fires at 945, and its order waits two
+    // blocks before selling into account 1's bid.
+    let mut stop = trigger(TriggerDirection::Below, 950, Side::Ask, 900, 90);
+    stop.side_kind = stop.side_kind.reduce_only();
+    let stop = t.op(0, AccountOpBody::PlaceTrigger(stop));
+    let bid = post(&mut t, 1, Side::Bid, 940, 90);
+    assert_eq!(t.block(vec![stop, bid]), [OK, OK]);
+    assert_eq!(t.block(vec![oracle(PERP, 945)]), [OK]);
+    assert!(
+        t.liquidation()
+            .iter()
+            .any(|e| matches!(e, Effect::TriggerFired { status: OK, .. }))
+    );
+    assert!(t.liquidation().iter().any(|e| matches!(e, Effect::Queued { .. })));
+    assert_eq!(t.s.position(0, PERP).0, 90);
+    t.block(vec![]);
+    assert_eq!(t.s.position(0, PERP).0, 90);
+    t.block(vec![]);
+    assert_eq!(t.s.position(0, PERP).0, 0);
+    t.check_replay();
+}
+
+/// A TWAP in a market with a speed bump keeps one child in flight: with a
+/// 2-block bump and a 1-block interval, a child is emitted every 2 blocks,
+/// each resolving as the next is emitted, and the total never overfills.
+#[test]
+fn a_twap_waits_for_its_queued_child() {
+    let mut t = T::new();
+    let bump = t.admin(AdminAction::SpeedBump {
+        market: PERP,
+        blocks: 2,
+    });
+    let ask = post(&mut t, 1, Side::Ask, 1_000, 100);
+    assert_eq!(t.block(vec![bump, ask]), [OK, OK]);
+    let place = t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 30, 3, 1)));
+    assert_eq!(t.block(vec![place]), [OK]);
+    let start = t.h;
+    let mut slices = Vec::new();
+    for _ in 0..8 {
+        t.block(vec![]);
+        for e in last_effects(&t, |e| matches!(e, Effect::TwapSlice { .. } | Effect::TwapEnded { .. })) {
+            slices.push((t.h - start, e));
+        }
+    }
+    let heights: Vec<(u64, u16, u64)> = slices
+        .iter()
+        .filter_map(|(dh, e)| match *e {
+            Effect::TwapSlice { slice, filled_lots, .. } => Some((*dh, slice, filled_lots)),
+            _ => None,
+        })
+        .collect();
+    // Emitted at +1, +3, +5; each resolves 2 blocks later.
+    assert_eq!(heights, [(3, 1, 10), (5, 2, 10), (7, 3, 10)]);
+    assert!(matches!(
+        slices.last(),
+        Some((
+            7,
+            Effect::TwapEnded {
+                end: TwapEnd::Completed,
+                ..
+            }
+        ))
+    ));
+    assert_eq!(t.s.position(0, PERP).0, 30);
+    t.check_replay();
+}

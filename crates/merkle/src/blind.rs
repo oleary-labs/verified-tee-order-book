@@ -35,6 +35,9 @@ pub enum Namespace {
     Trigger = 13,
     /// `(account, twap id)`: a live TWAP and its progress.
     Twap = 14,
+    /// `(target height, queued at, position)`: an order waiting out a speed
+    /// bump, and what it reserves.
+    Queued = 15,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

@@ -233,7 +233,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=14).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=15).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -416,31 +416,54 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
     let mut next_seqs = BTreeMap::new();
     for l in by_ns(Namespace::Market) {
         let id: MarketId = de(&l.id, "market ID")?;
-        // A spot market's leaf, or a perp market's with its risk state appended.
-        let (config, oracle_price, next_seq, perp) =
-            match borsh::from_slice::<(MarketConfig, Option<u64>, u64)>(&l.value) {
-                Ok((c, o, n)) => (c, o, n, None),
+        // A spot market's leaf, or a perp market's with its risk state
+        // appended; either with its speed bump last, once it's nonzero.
+        type Spot = (MarketConfig, Option<u64>, u64);
+        type PerpLeaf = (MarketConfig, Option<u64>, u64, PerpRisk, u64);
+        let (spot, bump): (Option<Spot>, u8) = match borsh::from_slice::<Spot>(&l.value) {
+            Ok(v) => (Some(v), 0),
+            Err(_) => match borsh::from_slice::<(MarketConfig, Option<u64>, u64, u8)>(&l.value) {
+                Ok((c, o, n, b)) if b > 0 => (Some((c, o, n)), b),
+                _ => (None, 0),
+            },
+        };
+        let (perp_leaf, bump) = match spot {
+            Some(_) => (None, bump),
+            None => match borsh::from_slice::<PerpLeaf>(&l.value) {
+                Ok(v) => (Some(v), 0),
                 Err(_) => {
-                    let (c, o, n, risk, open_interest): (MarketConfig, Option<u64>, u64, PerpRisk, u64) =
+                    let (c, o, n, r, oi, b): (MarketConfig, Option<u64>, u64, PerpRisk, u64, u8) =
                         de(&l.value, "market leaf")?;
-                    risk.validate().map_err(malformed)?;
-                    if Some(c.quote_asset) != s.settlement
-                        || o.is_some_and(|p| !(1..=MAX_PERP_PRICE_TICKS).contains(&p))
-                    {
-                        return Err(malformed("perp market off the settlement asset, or mark out of range"));
+                    if b == 0 {
+                        return Err(malformed("market leaf with a zero speed bump"));
                     }
-                    (
-                        c,
-                        o,
-                        n,
-                        Some(Perp {
-                            risk,
-                            open_interest,
-                            funding: None,
-                        }),
-                    )
+                    (Some((c, o, n, r, oi)), b)
                 }
-            };
+            },
+        };
+        if bump > crate::speed::MAX_SPEED_BUMP {
+            return Err(malformed("speed bump out of range"));
+        }
+        let (config, oracle_price, next_seq, perp) = match (spot, perp_leaf) {
+            (Some((c, o, n)), _) => (c, o, n, None),
+            (None, leaf) => {
+                let (c, o, n, risk, open_interest) = leaf.expect("decoded");
+                risk.validate().map_err(malformed)?;
+                if Some(c.quote_asset) != s.settlement || o.is_some_and(|p| !(1..=MAX_PERP_PRICE_TICKS).contains(&p)) {
+                    return Err(malformed("perp market off the settlement asset, or mark out of range"));
+                }
+                (
+                    c,
+                    o,
+                    n,
+                    Some(Perp {
+                        risk,
+                        open_interest,
+                        funding: None,
+                    }),
+                )
+            }
+        };
         if config.market != id {
             return Err(malformed("market leaf under the wrong ID"));
         }
@@ -458,6 +481,7 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                 oracle_price,
                 perp,
                 oracle: None,
+                speed_bump: bump,
             },
         );
     }
@@ -705,6 +729,33 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
                 .ok_or(malformed("resting perp lots overflow"))?;
         }
     }
+    // Orders waiting out a speed bump, and what each reserves: a perp
+    // order's lots as if resting, a spot order's lock.
+    for l in by_ns(Namespace::Queued) {
+        let pos: crate::speed::QueuePos = de(&l.id, "queue position")?;
+        let q: crate::speed::Queued = de(&l.value, "queued order")?;
+        let known = s.markets.contains_key(&q.market) && (q.key.account as usize) < s.accounts.len();
+        if !known
+            || pos.0 <= img.height
+            || pos.1 > img.height
+            || s.resting.contains_key(&q.key)
+            || s.queued.insert(q.key, pos).is_some()
+        {
+            return Err(malformed("queued order unknown, due already, or duplicated"));
+        }
+        if s.markets[&q.market].perp.is_some() {
+            s.perp_orders.insert(q.key, (q.side_kind.side(), q.qty_lots));
+            let slot = s.slots.entry((q.key.account, q.market)).or_default();
+            let open = open_lots(slot, q.side_kind.side());
+            *open = open
+                .checked_add(q.qty_lots)
+                .ok_or(malformed("queued perp lots overflow"))?;
+        } else {
+            let lock = s.queued_lock(&q).ok_or(malformed("queued spot order out of range"))?;
+            s.locks.insert(q.key, lock);
+        }
+        s.queue.insert(pos, q);
+    }
     // Open interest as recorded: long lots, which must equal short lots.
     for (&id, m) in &s.markets {
         let Some(p) = &m.perp else { continue };
@@ -805,6 +856,7 @@ impl State {
         all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
         all.extend(self.triggers.keys().map(|(a, id)| Leaf::Trigger(*a, *id)));
         all.extend(self.twaps.keys().map(|(a, id)| Leaf::Twap(*a, *id)));
+        all.extend(self.queue.keys().map(|&(t, q, p)| Leaf::Queued(t, q, p)));
         all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
         all.extend(
             self.markets

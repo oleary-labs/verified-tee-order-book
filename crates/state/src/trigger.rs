@@ -143,7 +143,24 @@ impl State {
                 account,
                 id: OrderId::Nonce(id),
             };
-            let status = match self.place_order(h, me, t.market, t.side_kind, t.limit_ticks, t.qty_lots, u32::MAX, fx) {
+            // In a market with a speed bump, the order waits like any other.
+            let placed = if self.delayed(t.market, t.side_kind.kind()) {
+                let source = crate::speed::Source::Trigger;
+                self.enqueue(
+                    h,
+                    me,
+                    t.market,
+                    t.side_kind,
+                    t.limit_ticks,
+                    t.qty_lots,
+                    u32::MAX,
+                    source,
+                    fx,
+                )
+            } else {
+                self.place_order(h, me, t.market, t.side_kind, t.limit_ticks, t.qty_lots, u32::MAX, fx)
+            };
+            let status = match placed {
                 Ok(()) => Status::Accepted,
                 Err(code) => Status::Rejected(code),
             };

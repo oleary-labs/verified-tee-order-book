@@ -39,6 +39,8 @@ pub(crate) struct Twap {
     pub done: u16,
     pub filled: u64,
     pub failures: u16,
+    /// A child is waiting out a speed bump: the next waits for it.
+    pub in_flight: bool,
 }
 
 impl Twap {
@@ -76,6 +78,7 @@ impl State {
             done: 0,
             filled: 0,
             failures: 0,
+            in_flight: false,
         };
         self.twaps.insert((account, id), t);
         self.twap_schedule.insert((t.next, account, id));
@@ -93,6 +96,13 @@ impl State {
             return false;
         };
         self.twap_schedule.remove(&(t.next, account, id));
+        if t.in_flight {
+            let child = OrderKey {
+                account,
+                id: OrderId::Nonce(id),
+            };
+            self.cancel_queued(child, crate::outcome::CancelReason::User, fx);
+        }
         self.dirty.insert(Leaf::Twap(account, id));
         fx.push(Effect::TwapEnded {
             market: t.order.market,
@@ -132,6 +142,9 @@ impl State {
     }
 
     /// The start-of-block TWAP step: every TWAP due at `h` emits one child.
+    /// In a market with a speed bump the child is queued, and the TWAP
+    /// waits for it: a child due while the last is still queued waits a
+    /// block.
     pub(crate) fn run_twaps(&mut self, h: Height, fx: &mut Vec<Effect>) {
         let due: Vec<(AccountId, u64)> = self
             .twap_schedule
@@ -141,6 +154,10 @@ impl State {
         for (account, id) in due {
             let mut t = self.twaps[&(account, id)];
             self.twap_schedule.remove(&(t.next, account, id));
+            if t.in_flight {
+                self.reschedule_twap(account, id, h + 1);
+                continue;
+            }
             let o = t.order;
             let left = (o.slices - t.done) as u64;
             let qty = (o.total_lots - t.filled).div_ceil(left);
@@ -148,6 +165,28 @@ impl State {
                 account,
                 id: OrderId::Nonce(id),
             };
+            if self.delayed(o.market, o.side_kind.kind()) {
+                let queued = self.enqueue(
+                    h,
+                    me,
+                    o.market,
+                    o.side_kind,
+                    o.limit_ticks,
+                    qty,
+                    u32::MAX,
+                    crate::speed::Source::Twap,
+                    fx,
+                );
+                match queued {
+                    Ok(()) => {
+                        t.in_flight = true;
+                        self.twaps.insert((account, id), t);
+                        self.reschedule_twap(account, id, h + o.interval_blocks as Height);
+                    }
+                    Err(code) => self.resolve_twap_child(h, account, id, qty, Status::Rejected(code), 0, fx),
+                }
+                continue;
+            }
             let from = fx.len();
             let status = match self.place_order(h, me, o.market, o.side_kind, o.limit_ticks, qty, u32::MAX, fx) {
                 Ok(()) => Status::Accepted,
@@ -160,39 +199,67 @@ impl State {
                     _ => 0,
                 })
                 .sum();
-            t.done += 1;
-            t.filled += filled;
-            if status != Status::Accepted || filled == 0 {
-                t.failures += 1;
+            self.resolve_twap_child(h, account, id, qty, status, filled, fx);
+        }
+    }
+
+    fn reschedule_twap(&mut self, account: AccountId, id: u64, next: Height) {
+        let t = self.twaps.get_mut(&(account, id)).expect("live");
+        t.next = next;
+        self.twap_schedule.insert((next, account, id));
+        self.dirty.insert(Leaf::Twap(account, id));
+    }
+
+    /// Records a child's result: at once, or when a queued child executes.
+    /// Then the TWAP ends, or waits for its next child.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_twap_child(
+        &mut self,
+        h: Height,
+        account: AccountId,
+        id: u64,
+        qty: u64,
+        status: Status,
+        filled: u64,
+        fx: &mut Vec<Effect>,
+    ) {
+        let Some(mut t) = self.twaps.get(&(account, id)).copied() else {
+            return;
+        };
+        let o = t.order;
+        t.in_flight = false;
+        t.done += 1;
+        t.filled += filled;
+        if status != Status::Accepted || filled == 0 {
+            t.failures += 1;
+        }
+        fx.push(Effect::TwapSlice {
+            market: o.market,
+            account,
+            twap: id,
+            slice: t.done,
+            qty_lots: qty,
+            filled_lots: filled,
+            status,
+        });
+        self.twaps.insert((account, id), t);
+        self.dirty.insert(Leaf::Twap(account, id));
+        let end = if t.failures >= TWAP_MAX_FAILURES {
+            Some(TwapEnd::Failed)
+        } else if t.done == o.slices || t.filled == o.total_lots {
+            Some(TwapEnd::Completed)
+        } else {
+            None
+        };
+        match end {
+            Some(end) => {
+                self.end_twap(account, id, end, fx);
             }
-            fx.push(Effect::TwapSlice {
-                market: o.market,
-                account,
-                twap: id,
-                slice: t.done,
-                qty_lots: qty,
-                filled_lots: filled,
-                status,
-            });
-            self.twaps.insert((account, id), t);
-            self.dirty.insert(Leaf::Twap(account, id));
-            let end = if t.failures >= TWAP_MAX_FAILURES {
-                Some(TwapEnd::Failed)
-            } else if t.done == o.slices || t.filled == o.total_lots {
-                Some(TwapEnd::Completed)
-            } else {
-                None
-            };
-            match end {
-                Some(end) => {
-                    self.end_twap(account, id, end, fx);
-                }
-                None => {
-                    let next = h + o.interval_blocks as Height;
-                    self.twaps.get_mut(&(account, id)).expect("live").next = next;
-                    self.twap_schedule.insert((next, account, id));
-                }
+            // A queued child's TWAP is already scheduled.
+            None if !self.twap_schedule.contains(&(t.next, account, id)) => {
+                self.reschedule_twap(account, id, h + o.interval_blocks as Height);
             }
+            None => {}
         }
     }
 

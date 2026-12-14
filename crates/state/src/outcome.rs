@@ -4,7 +4,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use types::hash::Hash32;
 use types::merkle::{OUTCOMES, leaf_hash, root};
 use types::order::OrderId;
-use types::{AccountId, AssetId, ChannelId, KeyEpoch, MarketId, PublicKey};
+use types::{AccountId, AssetId, ChannelId, Height, KeyEpoch, MarketId, PublicKey};
 
 /// Rejection codes. Replicas must agree on the code at every position.
 #[derive(BorshSerialize, BorshDeserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -309,6 +309,25 @@ pub enum Effect {
         account: AccountId,
         twap: u64,
         end: TwapEnd,
+    },
+    /// An order that can match on arrival, in a market with a speed bump:
+    /// checked and its margin (or lock) reserved now, it executes at the
+    /// start of block `until`.
+    Queued {
+        market: MarketId,
+        order: OrderKey,
+        until: Height,
+    },
+    /// A queued order reached its block: its reservation released, it was
+    /// placed (its fills precede this) or refused with `status`.
+    QueuedReleased {
+        market: MarketId,
+        order: OrderKey,
+        status: Status,
+    },
+    SpeedBumpSet {
+        market: MarketId,
+        blocks: u8,
     },
 }
 

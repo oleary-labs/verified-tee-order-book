@@ -314,6 +314,7 @@ impl State {
     /// trading for it.
     fn cancel_orders(&mut self, account: AccountId, fx: &mut Vec<Effect>) {
         self.cancel_twaps(account, None, crate::outcome::TwapEnd::Liquidated, fx);
+        self.cancel_queued_for(account, None, crate::outcome::CancelReason::Liquidation, fx);
         let lo = OrderKey {
             account,
             id: OrderId::Nonce(0),

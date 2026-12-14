@@ -24,6 +24,7 @@ mod oracle;
 pub mod outcome;
 mod perp;
 pub mod snapshot;
+mod speed;
 mod trigger;
 mod twap;
 mod window;
@@ -87,6 +88,8 @@ struct Market {
     perp: Option<Perp>,
     /// Oracle aggregation, if configured. Perp markets need one to trade.
     oracle: Option<Oracle>,
+    /// Blocks an order that can match on arrival waits (P5); 0 for none.
+    speed_bump: u8,
 }
 
 impl Market {
@@ -141,6 +144,7 @@ enum Leaf {
     Funding(MarketId),
     Trigger(AccountId, u64),
     Twap(AccountId, u64),
+    Queued(Height, Height, u32),
 }
 
 /// What one block did.
@@ -206,6 +210,12 @@ pub struct State {
     /// account, ID).
     twaps: BTreeMap<(AccountId, u64), twap::Twap>,
     twap_schedule: BTreeSet<(Height, AccountId, u64)>,
+    /// Orders waiting out a speed bump, by (target height, height queued,
+    /// position), and where each order is. The position counts from 0 in
+    /// each block, so it needn't be committed.
+    queue: BTreeMap<speed::QueuePos, speed::Queued>,
+    queued: BTreeMap<OrderKey, speed::QueuePos>,
+    queue_next: u32,
     /// Side and remaining lots of every resting perp order: what its
     /// account's slot counts. Derived from the books.
     perp_orders: BTreeMap<OrderKey, (Side, u64)>,
@@ -268,6 +278,9 @@ impl State {
             trigger_book: BTreeSet::new(),
             twaps: BTreeMap::new(),
             twap_schedule: BTreeSet::new(),
+            queue: BTreeMap::new(),
+            queued: BTreeMap::new(),
+            queue_next: 0,
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
@@ -456,6 +469,7 @@ impl State {
         }
         let h = block.height;
         self.height = h;
+        self.queue_next = 0;
         let mut outcomes = Vec::with_capacity(block.inputs.len() + 1);
         let mut block_effects = Vec::new();
         self.collect_channels(h, &mut block_effects);
@@ -466,7 +480,17 @@ impl State {
                 effects: block_effects,
             });
         }
-        // TWAP children due this block, before its inputs.
+        // Orders that waited out a speed bump, then TWAP children due this
+        // block, before its inputs.
+        let mut released = Vec::new();
+        self.release_queued(h, &mut released);
+        if !released.is_empty() {
+            outcomes.push(OutcomeRecord {
+                index: BLOCK_LEVEL,
+                status: Status::Accepted,
+                effects: released,
+            });
+        }
         let mut twaps = Vec::new();
         self.run_twaps(h, &mut twaps);
         if !twaps.is_empty() {
@@ -751,9 +775,28 @@ impl State {
                 side_kind,
                 price_ticks,
                 qty_lots,
+            } if self.delayed(market, side_kind.kind()) => self.enqueue(
+                h,
+                me,
+                market,
+                side_kind,
+                price_ticks,
+                qty_lots,
+                expiry,
+                speed::Source::Input,
+                fx,
+            ),
+            OrderBody::Place {
+                market,
+                side_kind,
+                price_ticks,
+                qty_lots,
             } => self.place_order(h, me, market, side_kind, price_ticks, qty_lots, expiry, fx),
             OrderBody::Cancel { target } => {
                 let target = OrderKey { account, id: target };
+                if self.cancel_queued(target, CancelReason::User, fx) {
+                    return Ok(());
+                }
                 let market = *self.resting.get(&target).ok_or(Code::Book)?;
                 if self.markets[&market].config.status == MarketStatus::Halted {
                     return Err(Code::Context);
@@ -777,6 +820,7 @@ impl State {
                 m.book.cancel_all(account, &mut events);
                 self.settle(market, &events, None, fx);
                 self.cancel_triggers_in(account, market, fx);
+                self.cancel_queued_for(account, Some(market), CancelReason::CancelAll, fx);
                 self.cancel_twaps(account, Some(market), outcome::TwapEnd::CancelAll, fx);
                 Ok(())
             }
@@ -1398,6 +1442,7 @@ impl State {
                                 oracle_price: None,
                                 perp: None,
                                 oracle: None,
+                                speed_bump: 0,
                             },
                         );
                     }
@@ -1432,6 +1477,7 @@ impl State {
                             funding: None,
                         }),
                         oracle: None,
+                        speed_bump: 0,
                     },
                 );
                 self.dirty.insert(Leaf::Market(config.market));
@@ -1495,6 +1541,18 @@ impl State {
                 }
                 self.dirty.insert(Leaf::Funding(c.market));
                 fx.push(Effect::FundingConfigured { market: c.market });
+            }
+            AdminAction::SpeedBump { market, blocks } => {
+                let m = self.markets.get_mut(market).ok_or(Code::Invalid)?;
+                if *blocks > speed::MAX_SPEED_BUMP {
+                    return Err(Code::Invalid);
+                }
+                m.speed_bump = *blocks;
+                self.dirty.insert(Leaf::Market(*market));
+                fx.push(Effect::SpeedBumpSet {
+                    market: *market,
+                    blocks: *blocks,
+                });
             }
             AdminAction::LiquidationCap(cap) => {
                 if *cap == 0 {
@@ -1614,9 +1672,21 @@ impl State {
             }
             Leaf::Market(m) => {
                 let mk = &self.markets[&m];
-                let v = match &mk.perp {
-                    None => enc(&(mk.config, mk.oracle_price, mk.book.next_seq())),
-                    Some(p) => enc(&(mk.config, mk.oracle_price, mk.book.next_seq(), &p.risk, p.open_interest)),
+                // The speed bump joins once it's nonzero, so markets without
+                // one encode as before.
+                let bump = (mk.speed_bump > 0).then_some(mk.speed_bump);
+                let v = match (&mk.perp, bump) {
+                    (None, None) => enc(&(mk.config, mk.oracle_price, mk.book.next_seq())),
+                    (None, Some(b)) => enc(&(mk.config, mk.oracle_price, mk.book.next_seq(), b)),
+                    (Some(p), None) => enc(&(mk.config, mk.oracle_price, mk.book.next_seq(), &p.risk, p.open_interest)),
+                    (Some(p), Some(b)) => enc(&(
+                        mk.config,
+                        mk.oracle_price,
+                        mk.book.next_seq(),
+                        &p.risk,
+                        p.open_interest,
+                        b,
+                    )),
                 };
                 (Namespace::Market, enc(&m), Some(v))
             }
@@ -1682,6 +1752,7 @@ impl State {
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
             Leaf::Trigger(a, id) => (Namespace::Trigger, enc(&(a, id)), self.triggers.get(&(a, id)).map(enc)),
             Leaf::Twap(a, id) => (Namespace::Twap, enc(&(a, id)), self.twaps.get(&(a, id)).map(enc)),
+            Leaf::Queued(t, q, p) => (Namespace::Queued, enc(&(t, q, p)), self.queue.get(&(t, q, p)).map(enc)),
             Leaf::Funding(m) => {
                 let f = self.markets[&m]
                     .perp
@@ -1720,6 +1791,12 @@ impl State {
                 let e = expected.entry((r.order.account, id)).or_default();
                 *open_lots(e, r.side) += r.qty_lots;
                 orders.insert(key(&r.order), (r.side, r.qty_lots));
+            }
+            // A queued order reserves its lots as if it rested.
+            for q in self.queue.values().filter(|q| q.market == id) {
+                let e = expected.entry((q.key.account, id)).or_default();
+                *open_lots(e, q.side_kind.side()) += q.qty_lots;
+                orders.insert(q.key, (q.side_kind.side(), q.qty_lots));
             }
             let (mut long, mut short) = (0u128, 0u128);
             for (&(a, mid), s) in &self.slots {
@@ -1795,7 +1872,10 @@ impl State {
         );
         let mut locked_by_orders: BTreeMap<(AccountId, AssetId), u128> = BTreeMap::new();
         for (k, l) in &self.locks {
-            assert!(self.resting.contains_key(k), "lock held by an order that isn't resting");
+            assert!(
+                self.resting.contains_key(k) || self.queued.contains_key(k),
+                "lock held by an order that isn't resting or queued"
+            );
             if l.amount > 0 {
                 *locked_by_orders.entry((k.account, l.asset)).or_default() += l.amount;
             }

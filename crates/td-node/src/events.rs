@@ -126,6 +126,20 @@ pub enum Event {
     /// One of the account's TWAPs ended. (One cancelled by its own
     /// operation is that operation's outcome.)
     TwapEnded { market: MarketId, twap: u64, end: TwapEnd },
+    /// One of the account's orders is waiting out the market's speed bump,
+    /// until the start of `until` (state height).
+    OrderQueued {
+        market: MarketId,
+        id: OrderId,
+        until: types::Height,
+    },
+    /// A queued order ran: placed (its fills are among the account's
+    /// fills), or refused with `status`.
+    OrderReleased {
+        market: MarketId,
+        id: OrderId,
+        status: Status,
+    },
 }
 
 /// Every account event in a block, in the order of the outcome records:
@@ -207,6 +221,22 @@ fn funding_events(effects: &[Effect], v: &mut Vec<AccountEvent>) {
                 twap,
                 end,
             } if end != TwapEnd::Cancelled => (account, Event::TwapEnded { market, twap, end }),
+            Effect::Queued { market, order, until } => (
+                order.account,
+                Event::OrderQueued {
+                    market,
+                    id: order.id,
+                    until,
+                },
+            ),
+            Effect::QueuedReleased { market, order, status } => (
+                order.account,
+                Event::OrderReleased {
+                    market,
+                    id: order.id,
+                    status,
+                },
+            ),
             _ => continue,
         };
         v.push(AccountEvent { account, event });
@@ -728,6 +758,59 @@ mod tests {
                     twap: 3,
                     end: TwapEnd::Liquidated,
                 },
+            ]
+        );
+    }
+
+    /// A queued order and its release reach the order's owner.
+    #[test]
+    fn queued_orders_reach_their_owner() {
+        let block = InputBlock {
+            height: 3,
+            time_ns: 0,
+            inputs: vec![place(4, 1)],
+        };
+        let order = key(4, OrderId::Nonce(1));
+        let outcomes = vec![
+            block_level(vec![Effect::QueuedReleased {
+                market: PERP,
+                order: key(6, OrderId::Nonce(2)),
+                status: Status::Rejected(state::Code::Funds),
+            }]),
+            OutcomeRecord {
+                index: 0,
+                status: Status::Accepted,
+                effects: vec![Effect::Queued {
+                    market: PERP,
+                    order,
+                    until: 5,
+                }],
+            },
+        ];
+        let got: Vec<(AccountId, Event)> = account_events(&block, &outcomes)
+            .into_iter()
+            .filter(|e| !matches!(e.event, Event::Order(_)))
+            .map(|e| (e.account, e.event))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    6,
+                    Event::OrderReleased {
+                        market: PERP,
+                        id: OrderId::Nonce(2),
+                        status: Status::Rejected(state::Code::Funds),
+                    }
+                ),
+                (
+                    4,
+                    Event::OrderQueued {
+                        market: PERP,
+                        id: OrderId::Nonce(1),
+                        until: 5,
+                    }
+                ),
             ]
         );
     }
