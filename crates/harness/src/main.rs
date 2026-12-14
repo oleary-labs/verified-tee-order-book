@@ -7,6 +7,7 @@ use std::time::Instant;
 use clap::{Parser, Subcommand, ValueEnum};
 
 mod feedbench;
+mod perpsbench;
 mod recovery;
 use faults::{FaultPlan, FaultyWriter, Injector};
 use loadgen::{MockConfig, MockTarget, NullTarget, RunOptions, Schedule, Stall};
@@ -47,24 +48,8 @@ enum Cmd {
     },
     /// Generate a perps workload log.
     GenPerps {
-        #[arg(long, default_value = "realistic")]
-        profile: PerpsProfile,
-        /// Overrides the profile's parameters: one `name = value` a line.
-        #[arg(long)]
-        profile_file: Option<PathBuf>,
-        #[arg(long, default_value_t = 1)]
-        seed: u64,
-        #[arg(long, default_value_t = 5_000)]
-        duration_ms: u64,
-        /// Arrivals per second, oracle quotes aside.
-        #[arg(long, default_value_t = 20_000)]
-        rate: u64,
-        #[arg(long, default_value_t = 8)]
-        perps: u16,
-        #[arg(long, default_value_t = 2)]
-        spots: u16,
-        #[arg(long, default_value_t = 10_000)]
-        accounts: u32,
+        #[command(flatten)]
+        perps: PerpsArgs,
         #[arg(short, long)]
         out: PathBuf,
     },
@@ -145,6 +130,22 @@ enum Cmd {
         #[arg(long, default_value_t = 500)]
         block_ms: u64,
     },
+    /// Time each stage of `apply` per block on a perps workload.
+    PerpsBench {
+        #[command(flatten)]
+        perps: PerpsArgs,
+        #[arg(long, default_value_t = 200)]
+        block_ms: u64,
+        /// Replays of the whole workload; each block reports its medians.
+        #[arg(long, default_value_t = 3)]
+        runs: usize,
+        /// Also time a snapshot restore, on this many threads.
+        #[arg(long)]
+        restore: Option<usize>,
+        /// Print every timed block.
+        #[arg(long)]
+        blocks: bool,
+    },
     /// Replay a workload profile through the matching core, timing every operation.
     BookBench {
         #[arg(long, default_value = "mixed")]
@@ -200,6 +201,55 @@ enum Cmd {
         #[arg(long, default_value_t = 10_000_000)]
         events: u64,
     },
+}
+
+/// What a perps workload is generated from.
+#[derive(clap::Args)]
+struct PerpsArgs {
+    #[arg(long, default_value = "realistic")]
+    profile: PerpsProfile,
+    /// Overrides the profile's parameters: one `name = value` a line.
+    #[arg(long)]
+    profile_file: Option<PathBuf>,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    #[arg(long, default_value_t = 5_000)]
+    duration_ms: u64,
+    /// Arrivals per second, oracle quotes aside.
+    #[arg(long, default_value_t = 20_000)]
+    rate: u64,
+    #[arg(long, default_value_t = 8)]
+    perps: u16,
+    #[arg(long, default_value_t = 2)]
+    spots: u16,
+    #[arg(long, default_value_t = 10_000)]
+    accounts: u32,
+    /// Overrides one parameter, as `name=value`; repeatable, after the file.
+    #[arg(long = "set")]
+    set: Vec<String>,
+}
+
+impl PerpsArgs {
+    fn config(&self) -> Result<PerpsConfig> {
+        let mut params = self.profile.params();
+        if let Some(path) = &self.profile_file {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            params.apply_file(&text)?;
+        }
+        for s in &self.set {
+            params.apply_file(s).map_err(|e| format!("--set {s}: {e}"))?;
+        }
+        Ok(PerpsConfig {
+            profile: self.profile,
+            seed: self.seed,
+            duration_ms: self.duration_ms,
+            rate_per_sec: self.rate,
+            spots: self.spots,
+            perps: self.perps,
+            accounts: self.accounts,
+            params,
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -277,32 +327,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             println!("header {}", hex(&digests.header));
             println!("log    {}", hex(&digests.log));
         }
-        Cmd::GenPerps {
-            profile,
-            profile_file,
-            seed,
-            duration_ms,
-            rate,
-            perps,
-            spots,
-            accounts,
-            out,
-        } => {
-            let mut params = profile.params();
-            if let Some(path) = profile_file {
-                let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                params.apply_file(&text)?;
-            }
-            let cfg = PerpsConfig {
-                profile,
-                seed,
-                duration_ms,
-                rate_per_sec: rate,
-                spots,
-                perps,
-                accounts,
-                params,
-            };
+        Cmd::GenPerps { perps, out } => {
+            let cfg = perps.config()?;
             let started = Instant::now();
             let w = generate_perps(&cfg)?;
             println!("generated in {:.2?}", started.elapsed());
@@ -470,6 +496,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 accounts: 1_000,
             };
             state_bench(&cfg, block_ms)?;
+        }
+        Cmd::PerpsBench {
+            perps,
+            block_ms,
+            runs,
+            restore,
+            blocks,
+        } => {
+            let o = perpsbench::Options {
+                block_ms,
+                runs,
+                restore,
+                blocks,
+            };
+            perpsbench::bench(&perps.config()?, &o)?;
         }
         Cmd::MerkleBench { large } => {
             merkle_bench::<types::hash::Sha256>(large);
