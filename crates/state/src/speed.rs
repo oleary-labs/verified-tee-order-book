@@ -67,7 +67,7 @@ impl State {
         market: MarketId,
         side_kind: SideKind,
         price_ticks: u64,
-        qty_lots: u64,
+        mut qty_lots: u64,
         expiry: u32,
         source: Source,
         fx: &mut Vec<Effect>,
@@ -79,11 +79,16 @@ impl State {
         if self.resting.contains_key(&key) || self.queued.contains_key(&key) {
             return Err(Code::Book);
         }
+        // What the book would refuse as malformed never waits.
+        if !(1..=book::MAX_QTY_LOTS).contains(&qty_lots) || !(1..=book::MAX_PRICE_TICKS).contains(&price_ticks) {
+            return Err(Code::Book);
+        }
         let (bump, cfg, perp) = (m.speed_bump, m.config, m.perp.is_some());
         let side = side_kind.side();
         if side_kind.is_reduce_only() {
-            // Valid now; clipped to the position when it executes.
-            self.reduce_only_qty(key.account, market, side_kind, qty_lots)?;
+            // Clipped to the position now, so it reserves no more than
+            // that, and again when it executes.
+            qty_lots = self.reduce_only_qty(key.account, market, side_kind, qty_lots)?;
         }
         if perp {
             self.check_perp_order(key.account, market, side, price_ticks, qty_lots)?;

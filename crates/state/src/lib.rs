@@ -53,6 +53,7 @@ pub use outcome::{
     outcomes_root,
 };
 pub use perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Margin};
+pub use trigger::DEFAULT_SCHEDULED_CAP;
 pub use window::Window;
 
 use perp::{Perp, Rate, Slot, collateral_value, requirement};
@@ -145,6 +146,7 @@ enum Leaf {
     Trigger(AccountId, u64),
     Twap(AccountId, u64),
     Queued(Height, Height, u32),
+    TriggerDue(MarketId, types::account::TriggerDirection),
 }
 
 /// What one block did.
@@ -205,7 +207,10 @@ pub struct State {
     /// Resting stop and take-profit triggers by (account, trigger ID), and
     /// the trigger book: (market, direction, trigger price, account, ID).
     triggers: BTreeMap<(AccountId, u64), types::account::TriggerOrder>,
-    trigger_book: BTreeSet<(MarketId, types::account::TriggerDirection, u64, AccountId, u64)>,
+    trigger_book: BTreeSet<trigger::BookKey>,
+    /// Where the per-block cap left fired triggers waiting: how far the mark
+    /// reached, as a rank (see [`trigger::rank`]).
+    trigger_due: BTreeMap<(MarketId, types::account::TriggerDirection), u64>,
     /// Live TWAPs by (account, TWAP ID), and when each next runs: (height,
     /// account, ID).
     twaps: BTreeMap<(AccountId, u64), twap::Twap>,
@@ -227,6 +232,8 @@ pub struct State {
     net_deposits: BTreeMap<AssetId, u128>,
     /// Most liquidation orders a block may place.
     liquidation_cap: u32,
+    /// Fired triggers and TWAP children one block may run.
+    scheduled_cap: u32,
     /// Tests only: leave out the liquidation pass, to see the state it starts from.
     #[cfg(feature = "test-hooks")]
     skip_liquidation: bool,
@@ -276,6 +283,7 @@ impl State {
             cash: BTreeMap::new(),
             triggers: BTreeMap::new(),
             trigger_book: BTreeSet::new(),
+            trigger_due: BTreeMap::new(),
             twaps: BTreeMap::new(),
             twap_schedule: BTreeSet::new(),
             queue: BTreeMap::new(),
@@ -284,6 +292,7 @@ impl State {
             perp_orders: BTreeMap::new(),
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
+            scheduled_cap: DEFAULT_SCHEDULED_CAP,
             #[cfg(feature = "test-hooks")]
             skip_liquidation: false,
         }
@@ -434,6 +443,11 @@ impl State {
         self.liquidation_cap
     }
 
+    /// Fired triggers and TWAP children one block may run.
+    pub fn scheduled_cap(&self) -> u32 {
+        self.scheduled_cap
+    }
+
     pub fn settlement_asset(&self) -> Option<AssetId> {
         self.settlement
     }
@@ -492,7 +506,10 @@ impl State {
             });
         }
         let mut twaps = Vec::new();
-        self.run_twaps(h, &mut twaps);
+        // Fired triggers and TWAP children share a cap. TWAPs run first, so
+        // they get at most half: they can't hold back a stop.
+        let scheduled = self.scheduled_cap as usize;
+        let children = self.run_twaps(h, scheduled / 2, &mut twaps);
         if !twaps.is_empty() {
             outcomes.push(OutcomeRecord {
                 index: BLOCK_LEVEL,
@@ -515,7 +532,7 @@ impl State {
         self.aggregate_oracles(block.time_ns);
         // Triggers fire on the new mark, before funding and liquidation.
         let mut fired = Vec::new();
-        self.fire_triggers(h, &mut fired);
+        self.fire_triggers(h, scheduled - children, &mut fired);
         if !fired.is_empty() {
             outcomes.push(OutcomeRecord {
                 index: BLOCK_LEVEL,
@@ -1554,6 +1571,13 @@ impl State {
                     blocks: *blocks,
                 });
             }
+            AdminAction::ScheduledCap(cap) => {
+                if *cap < 2 {
+                    return Err(Code::Invalid);
+                }
+                self.scheduled_cap = *cap;
+                fx.push(Effect::ScheduledCapSet { cap: *cap });
+            }
             AdminAction::LiquidationCap(cap) => {
                 if *cap == 0 {
                     return Err(Code::Invalid);
@@ -1735,10 +1759,16 @@ impl State {
             Leaf::Global => {
                 let notary_hash = self.notary_set.as_ref().map(|n| n.set_hash());
                 // The schedule's hash joins the leaf only once there is one,
-                // and the liquidation cap only once it differs from the
-                // default, so earlier chains encode as before.
+                // and each cap only once it differs from its default, so
+                // earlier chains encode as before.
                 let schedule = self.key_schedule.as_ref().map(|k| k.hash());
                 let v = match (schedule, self.liquidation_cap) {
+                    (k, cap) if self.scheduled_cap != DEFAULT_SCHEDULED_CAP => enc(&(
+                        (self.admin_seq, self.next_channel, self.policy, notary_hash),
+                        k,
+                        cap,
+                        self.scheduled_cap,
+                    )),
                     (None, DEFAULT_LIQUIDATION_CAP) => {
                         enc(&(self.admin_seq, self.next_channel, self.policy, notary_hash))
                     }
@@ -1752,6 +1782,11 @@ impl State {
             Leaf::Deposit(id) => (Namespace::Deposit, enc(&id), Some(Vec::new())),
             Leaf::Trigger(a, id) => (Namespace::Trigger, enc(&(a, id)), self.triggers.get(&(a, id)).map(enc)),
             Leaf::Twap(a, id) => (Namespace::Twap, enc(&(a, id)), self.twaps.get(&(a, id)).map(enc)),
+            Leaf::TriggerDue(m, d) => (
+                Namespace::TriggerDue,
+                enc(&(m, d)),
+                self.trigger_due.get(&(m, d)).map(enc),
+            ),
             Leaf::Queued(t, q, p) => (Namespace::Queued, enc(&(t, q, p)), self.queue.get(&(t, q, p)).map(enc)),
             Leaf::Funding(m) => {
                 let f = self.markets[&m]
@@ -1822,6 +1857,18 @@ impl State {
             assert_eq!(long, short, "market {id}: long and short open interest differ");
             assert_eq!(long, p.open_interest as u128, "market {id}: open interest out of date");
         }
+        let book: BTreeSet<trigger::BookKey> = self
+            .triggers
+            .iter()
+            .map(|(&(account, id), t)| trigger::book_key(t, account, id))
+            .collect();
+        assert_eq!(self.trigger_book, book, "trigger book out of sync with the triggers");
+        let schedule: BTreeSet<(Height, AccountId, u64)> =
+            self.twaps.iter().map(|(&(a, id), t)| (t.next, a, id)).collect();
+        assert_eq!(self.twap_schedule, schedule, "TWAP schedule out of sync with the TWAPs");
+        let queued: BTreeMap<OrderKey, speed::QueuePos> = self.queue.iter().map(|(&p, q)| (q.key, p)).collect();
+        assert_eq!(self.queued, queued, "queue index out of sync with the queue");
+        assert_eq!(queued.len(), self.queue.len(), "an order queued twice");
         assert_eq!(self.slots, expected, "slots out of sync with books and positions");
         assert_eq!(self.perp_orders, orders, "perp order index out of sync with the books");
     }

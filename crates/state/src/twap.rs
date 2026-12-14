@@ -6,7 +6,9 @@
 //!   [`MAX_TWAPS_PER_ACCOUNT`].
 //! - **Children:** at the start of each scheduled block, after channel
 //!   collection and before the inputs, every TWAP due emits one child, in
-//!   order of account and ID: what's still unfilled over the slices left,
+//!   order of scheduled height, account and ID, up to half the block's
+//!   `scheduled_cap` (the rest is kept for triggers; children held back run
+//!   in the next blocks): what's still unfilled over the slices left,
 //!   rounded up, placed through the ordinary path as order
 //!   `OrderId::Nonce(twap)`. The first child comes the block after the
 //!   TWAP is placed. A child refused, or filling nothing, is a failure.
@@ -141,23 +143,22 @@ impl State {
         }
     }
 
-    /// The start-of-block TWAP step: every TWAP due at `h` emits one child.
-    /// In a market with a speed bump the child is queued, and the TWAP
-    /// waits for it: a child due while the last is still queued waits a
-    /// block.
-    pub(crate) fn run_twaps(&mut self, h: Height, fx: &mut Vec<Effect>) {
+    /// The start-of-block TWAP step: every TWAP due by `h` emits one child,
+    /// up to `cap` of them, longest overdue first; the rest stay due. In a
+    /// market with a speed bump the child is queued, and the TWAP's next
+    /// child comes no sooner than that one runs. Returns the children
+    /// emitted.
+    pub(crate) fn run_twaps(&mut self, h: Height, cap: usize, fx: &mut Vec<Effect>) -> usize {
         let due: Vec<(AccountId, u64)> = self
             .twap_schedule
             .range(..=(h, AccountId::MAX, u64::MAX))
+            .take(cap)
             .map(|&(_, a, id)| (a, id))
             .collect();
+        let ran = due.len();
         for (account, id) in due {
             let mut t = self.twaps[&(account, id)];
             self.twap_schedule.remove(&(t.next, account, id));
-            if t.in_flight {
-                self.reschedule_twap(account, id, h + 1);
-                continue;
-            }
             let o = t.order;
             let left = (o.slices - t.done) as u64;
             let qty = (o.total_lots - t.filled).div_ceil(left);
@@ -181,7 +182,10 @@ impl State {
                     Ok(()) => {
                         t.in_flight = true;
                         self.twaps.insert((account, id), t);
-                        self.reschedule_twap(account, id, h + o.interval_blocks as Height);
+                        // Queued orders run before this step, so by then
+                        // the child has its result.
+                        let runs = self.queued[&me].0;
+                        self.reschedule_twap(account, id, runs.max(h + o.interval_blocks as Height));
                     }
                     Err(code) => self.resolve_twap_child(h, account, id, qty, Status::Rejected(code), 0, fx),
                 }
@@ -201,6 +205,7 @@ impl State {
                 .sum();
             self.resolve_twap_child(h, account, id, qty, status, filled, fx);
         }
+        ran
     }
 
     fn reschedule_twap(&mut self, account: AccountId, id: u64, next: Height) {

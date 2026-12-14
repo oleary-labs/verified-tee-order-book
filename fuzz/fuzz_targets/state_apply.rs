@@ -61,6 +61,9 @@ fn genesis() -> (State, BTreeMap<u16, i128>) {
         AdminAction::PerpMarket { config: config(3), risk: PerpRisk { tiers, liquidation_fee_bps: 100 } },
         AdminAction::OracleConfig(oracle(2)),
         AdminAction::OracleConfig(oracle(3)),
+        // Small enough that a few triggers or TWAPs reach them.
+        AdminAction::ScheduledCap(2),
+        AdminAction::SpeedBump { market: 3, blocks: 2 },
     ];
     for (i, action) in actions.into_iter().enumerate() {
         inputs.push(Input::Admin(AdminTx { seq: i as u64 + 1, action, sig: [0; 64] }));

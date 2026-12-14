@@ -7,11 +7,19 @@
 //! - **Waiting:** in a per-market trigger book ordered by direction and
 //!   price. Nothing is reserved: margin is checked when it fires.
 //! - **Firing:** once per block, after the oracle step and before funding
-//!   and liquidation, against the new mark, if it's fresh. Every trigger it
-//!   crossed fires, in order of trigger price, then account and trigger ID,
-//!   each placing its order (reduce-only orders clipped then) through the
+//!   and liquidation, in each market whose mark is fresh. Every trigger the
+//!   mark reached fires, in the order the mark reached it (rising prices
+//!   for `Above`, falling for `Below`), then account and trigger ID, each
+//!   placing its order (reduce-only orders clipped then) through the
 //!   ordinary path, as order `OrderId::Nonce(trigger)`. A fired trigger is
 //!   gone, whether its order was accepted or refused.
+//! - **The cap:** a block runs at most `scheduled_cap` triggers and TWAP
+//!   children together. Triggers left over have still fired: the market
+//!   records how far the mark got ([`State::trigger_due`]), and they run in
+//!   the next blocks, in the same order, wherever the mark goes. Recording
+//!   the price, not each trigger, keeps that constant work. Until they've
+//!   run, a new trigger within that range is refused. Markets take turns to
+//!   go first, so one with a long backlog can't hold back the others.
 //! - **Cancelling:** by the account, or by a cancel-all in its market.
 
 use types::account::{TriggerDirection, TriggerOrder};
@@ -21,6 +29,28 @@ use types::{AccountId, Height, MarketId};
 use crate::outcome::{Code, Effect, OrderKey, Status};
 use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS};
 use crate::{Leaf, State};
+
+/// Where a price sits in the order the mark reaches triggers: rising for
+/// `Above`, falling for `Below`. A mark fires every trigger ranked at or
+/// below its own price.
+pub(crate) fn rank(direction: TriggerDirection, price: u64) -> u64 {
+    match direction {
+        TriggerDirection::Above => price,
+        TriggerDirection::Below => u64::MAX - price,
+    }
+}
+
+/// A trigger's place in the trigger book: (market, direction, rank of its
+/// price, account, ID).
+pub(crate) type BookKey = (MarketId, TriggerDirection, u64, AccountId, u64);
+
+pub(crate) fn book_key(t: &TriggerOrder, account: AccountId, id: u64) -> BookKey {
+    (t.market, t.direction, rank(t.direction, t.trigger_ticks), account, id)
+}
+
+/// Fired triggers and TWAP children a block may run unless an admin sets
+/// otherwise.
+pub const DEFAULT_SCHEDULED_CAP: u32 = 8_192;
 
 /// Resting triggers one account may hold.
 pub const MAX_TRIGGERS_PER_ACCOUNT: usize = 64;
@@ -48,18 +78,16 @@ impl State {
         {
             return Err(Code::Trigger);
         }
-        // On the far side of the mark: one that would fire at once is refused.
-        let waits = match t.direction {
-            TriggerDirection::Above => t.trigger_ticks > mark,
-            TriggerDirection::Below => t.trigger_ticks < mark,
-        };
+        // On the far side of the mark, and of any it already fired that
+        // still wait their turn: one that would fire at once is refused.
+        let reached = self.trigger_due.get(&(t.market, t.direction)).copied().unwrap_or(0);
+        let waits = rank(t.direction, t.trigger_ticks) > rank(t.direction, mark).max(reached);
         let held = self.triggers.range((account, 0)..=(account, u64::MAX)).count();
         if !waits || held >= MAX_TRIGGERS_PER_ACCOUNT {
             return Err(Code::Trigger);
         }
         self.triggers.insert((account, id), t);
-        self.trigger_book
-            .insert((t.market, t.direction, t.trigger_ticks, account, id));
+        self.trigger_book.insert(book_key(&t, account, id));
         self.dirty.insert(Leaf::Trigger(account, id));
         fx.push(Effect::TriggerPlaced {
             market: t.market,
@@ -74,8 +102,7 @@ impl State {
         let Some(t) = self.triggers.remove(&(account, id)) else {
             return false;
         };
-        self.trigger_book
-            .remove(&(t.market, t.direction, t.trigger_ticks, account, id));
+        self.trigger_book.remove(&book_key(&t, account, id));
         self.dirty.insert(Leaf::Trigger(account, id));
         fx.push(Effect::TriggerCancelled {
             market: t.market,
@@ -107,11 +134,11 @@ impl State {
         }
     }
 
-    /// The end-of-block trigger step: every trigger its market's fresh mark
-    /// crossed fires, by trigger price, then account and ID.
-    pub(crate) fn fire_triggers(&mut self, h: Height, fx: &mut Vec<Effect>) {
-        let mut due: Vec<(u64, AccountId, u64)> = Vec::new();
-        let perps: Vec<(MarketId, u64)> = self
+    /// The end-of-block trigger step: runs up to `cap` of the triggers
+    /// fresh marks have reached, in this block or before.
+    pub(crate) fn fire_triggers(&mut self, h: Height, cap: usize, fx: &mut Vec<Effect>) {
+        use TriggerDirection::{Above, Below};
+        let mut books: Vec<(MarketId, TriggerDirection, u64)> = self
             .markets
             .iter()
             .filter_map(|(&id, m)| {
@@ -119,25 +146,36 @@ impl State {
                 let o = m.oracle.as_ref().filter(|o| !o.stale)?;
                 Some((id, o.mark?))
             })
+            .flat_map(|(id, mark)| [Above, Below].map(|d| (id, d, rank(d, mark))))
             .collect();
-        for (market, mark) in perps {
-            use TriggerDirection::{Above, Below};
-            let last = (AccountId::MAX, u64::MAX);
-            let above = self
-                .trigger_book
-                .range((market, Above, 0, 0, 0)..=(market, Above, mark, last.0, last.1));
-            let below = self
-                .trigger_book
-                .range((market, Below, mark, 0, 0)..=(market, Below, u64::MAX, last.0, last.1));
-            let mut crossed: Vec<(u64, AccountId, u64)> =
-                above.chain(below).map(|&(_, _, p, a, id)| (p, a, id)).collect();
-            crossed.sort_unstable();
-            due.extend(crossed);
+        if books.is_empty() {
+            return;
         }
-        for (_, account, id) in due {
+        // Each market goes first in turn.
+        let n = books.len();
+        books.rotate_left(h as usize % n);
+        let mut due: Vec<(AccountId, u64)> = Vec::new();
+        for (market, direction, mark) in books {
+            let was = self.trigger_due.get(&(market, direction)).copied();
+            let reached = mark.max(was.unwrap_or(0));
+            let mut crossed = self
+                .trigger_book
+                .range((market, direction, 0, 0, 0)..=(market, direction, reached, AccountId::MAX, u64::MAX))
+                .map(|&(_, _, _, account, id)| (account, id));
+            due.extend(crossed.by_ref().take(cap - due.len()));
+            // What's left over has fired all the same, and waits its turn.
+            let now = crossed.next().map(|_| reached);
+            if now != was {
+                match now {
+                    Some(r) => self.trigger_due.insert((market, direction), r),
+                    None => self.trigger_due.remove(&(market, direction)),
+                };
+                self.dirty.insert(Leaf::TriggerDue(market, direction));
+            }
+        }
+        for (account, id) in due {
             let t = self.triggers.remove(&(account, id)).expect("indexed trigger");
-            self.trigger_book
-                .remove(&(t.market, t.direction, t.trigger_ticks, account, id));
+            self.trigger_book.remove(&book_key(&t, account, id));
             self.dirty.insert(Leaf::Trigger(account, id));
             let me = OrderKey {
                 account,

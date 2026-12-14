@@ -31,7 +31,8 @@ use crate::commit::{Committer, StateChanges, namespace, subtree};
 use crate::oracle::Oracle;
 use crate::perp::{MAX_PERP_LOTS, MAX_PERP_PRICE_TICKS, Perp, Slot};
 use crate::{
-    Account, Balance, Channel, DEFAULT_LIQUIDATION_CAP, Leaf, Lock, Market, OrderKey, State, Window, open_lots,
+    Account, Balance, Channel, DEFAULT_LIQUIDATION_CAP, DEFAULT_SCHEDULED_CAP, Leaf, Lock, Market, OrderKey, State,
+    Window, open_lots,
 };
 
 /// One committed leaf.
@@ -233,7 +234,7 @@ pub fn check_shape(img: &StateImage) -> Result<(), RestoreError> {
     {
         return Err(malformed("leaves not sorted or not unique"));
     }
-    if img.leaves.iter().any(|l| !(1..=15).contains(&l.ns)) {
+    if img.leaves.iter().any(|l| !(1..=16).contains(&l.ns)) {
         return Err(malformed("unknown namespace"));
     }
     if img.leaves.iter().any(|l| l.version == 0 || l.version > img.height) {
@@ -339,12 +340,23 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         if !l.id.is_empty() {
             return Err(malformed("global leaf with an ID"));
         }
-        // Three encodings, told apart by length: without a key schedule, with
-        // one, and with a liquidation cap other than the default.
+        // Four encodings, told apart by length: without a key schedule, with
+        // one, with a liquidation cap other than the default, and with a
+        // scheduled-order cap other than the default.
         type Global = (u64, ChannelId, ChannelPolicy, Option<Hash32>);
         type WithCap = (u64, ChannelId, ChannelPolicy, Option<Hash32>, Option<Hash32>, u32);
+        if let Ok((_, _, cap, scheduled)) = borsh::from_slice::<(Global, Option<Hash32>, u32, u32)>(&l.value) {
+            if scheduled < 2 || scheduled == DEFAULT_SCHEDULED_CAP || cap == 0 {
+                return Err(malformed(
+                    "scheduled-order cap encoded without need, or a cap out of range",
+                ));
+            }
+            s.scheduled_cap = scheduled;
+        }
         let ((admin_seq, next_channel, policy, notary_hash), schedule_hash, cap): (Global, Option<Hash32>, u32) =
-            if let Ok((a, b, c, d, k, cap)) = borsh::from_slice::<WithCap>(&l.value) {
+            if let Ok((g, k, cap, _)) = borsh::from_slice::<(Global, Option<Hash32>, u32, u32)>(&l.value) {
+                (g, k, cap)
+            } else if let Ok((a, b, c, d, k, cap)) = borsh::from_slice::<WithCap>(&l.value) {
                 if cap == DEFAULT_LIQUIDATION_CAP || cap == 0 {
                     return Err(malformed("liquidation cap encoded without need"));
                 }
@@ -649,8 +661,15 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             return Err(malformed("trigger for an unknown account or market, or malformed"));
         }
         s.triggers.insert((account, id), t);
-        s.trigger_book
-            .insert((t.market, t.direction, t.trigger_ticks, account, id));
+        s.trigger_book.insert(crate::trigger::book_key(&t, account, id));
+    }
+    for l in by_ns(Namespace::TriggerDue) {
+        let k: (MarketId, types::account::TriggerDirection) = de(&l.id, "trigger backlog ID")?;
+        let reached: u64 = de(&l.value, "trigger backlog")?;
+        if s.markets.get(&k.0).is_none_or(|m| m.perp.is_none()) {
+            return Err(malformed("trigger backlog outside a perp market"));
+        }
+        s.trigger_due.insert(k, reached);
     }
     let owners: Vec<AccountId> = s.triggers.keys().map(|k| k.0).collect();
     if owners
@@ -663,10 +682,7 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
         let (account, id): (AccountId, u64) = de(&l.id, "TWAP ID")?;
         let t: crate::twap::Twap = de(&l.value, "TWAP leaf")?;
         let o = &t.order;
-        let in_progress = t.done < o.slices
-            && t.filled < o.total_lots
-            && t.failures < crate::twap::TWAP_MAX_FAILURES
-            && t.next > img.height;
+        let in_progress = t.done < o.slices && t.filled < o.total_lots && t.failures < crate::twap::TWAP_MAX_FAILURES;
         if !s.markets.contains_key(&o.market)
             || account as usize >= s.accounts.len()
             || !crate::twap::Twap::valid(o)
@@ -772,7 +788,14 @@ pub fn rebuild_state(img: &StateImage) -> Result<State, RestoreError> {
             id: OrderId::Nonce(id),
         })
         .collect();
-    if children != waiting {
+    let resolved_in_time = s.twaps.iter().filter(|(_, t)| t.in_flight).all(|(&(account, id), t)| {
+        let child = OrderKey {
+            account,
+            id: OrderId::Nonce(id),
+        };
+        s.queued.get(&child).is_some_and(|p| t.next >= p.0)
+    });
+    if children != waiting || !resolved_in_time {
         return Err(malformed("a TWAP and its queued child disagree"));
     }
     // Open interest as recorded: long lots, which must equal short lots.
@@ -875,6 +898,7 @@ impl State {
         all.extend(self.cash.keys().map(|a| Leaf::Margin(*a)));
         all.extend(self.triggers.keys().map(|(a, id)| Leaf::Trigger(*a, *id)));
         all.extend(self.twaps.keys().map(|(a, id)| Leaf::Twap(*a, *id)));
+        all.extend(self.trigger_due.keys().map(|&(m, d)| Leaf::TriggerDue(m, d)));
         all.extend(self.queue.keys().map(|&(t, q, p)| Leaf::Queued(t, q, p)));
         all.extend(self.collateral.keys().map(|a| Leaf::Collateral(*a)));
         all.extend(

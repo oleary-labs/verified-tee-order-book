@@ -38,6 +38,9 @@ pub enum Namespace {
     /// `(target height, queued at, position)`: an order waiting out a speed
     /// bump, and what it reserves.
     Queued = 15,
+    /// `(market, direction)`: how far the mark has fired triggers that the
+    /// per-block cap still holds back.
+    TriggerDue = 16,
 }
 
 /// The tree key for an entity: `H(state-key, namespace || id)`. `id` is the

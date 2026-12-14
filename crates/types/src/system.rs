@@ -271,6 +271,9 @@ pub enum AdminAction {
         market: MarketId,
         blocks: u8,
     },
+    /// Sets the most fired triggers and TWAP children one block may run;
+    /// the rest run in the next blocks, in order. At least 2.
+    ScheduledCap(u32),
 }
 
 /// A configuration change signed by the admin key pinned at genesis. `seq`

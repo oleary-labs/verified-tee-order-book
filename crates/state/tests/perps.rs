@@ -1534,12 +1534,12 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
     assert_eq!(t.block(vec![first, cancel, second, all]), [OK; 4]);
     assert!(t.s.triggers_of(0).is_empty());
 
-    // Three triggers crossed in one block fire by trigger price: account
-    // 1's at 950 (a reduce-only buy closing 10 of its short, into account
-    // 2's ask); account 0's at 955, a buy of 5 more it can't margin at a
-    // mark of 940 (4,600 of equity against 8,930), refused and used up all
-    // the same; account 2's at 990, whose buy cancels account 2's own ask
-    // (cancel-maker) and finds nothing else.
+    // Three triggers crossed in one block fire in the order the falling
+    // mark reached them: account 2's at 990, a buy of 100 it can't margin
+    // (9,400 against 9,000 of collateral), refused and used up all the
+    // same; account 0's at 955, a buy of 5 more, refused too (4,600 of
+    // equity against 8,930); account 1's at 950, a reduce-only buy closing
+    // 10 of its short into account 2's ask.
     let ask = t.place(2, PERP, Side::Ask, OrderKind::Limit, 1_200, 20);
     let mut cover = trigger(TriggerDirection::Below, 950, Side::Bid, 1_300, 10);
     cover.side_kind = cover.side_kind.reduce_only();
@@ -1572,13 +1572,13 @@ fn triggers_are_checked_cancelled_ordered_and_used_up() {
         .collect();
     assert_eq!(
         fired,
-        [(1, id1, OK), (0, id0, Status::Rejected(Code::Funds)), (2, id2, OK)]
+        [
+            (2, id2, Status::Rejected(Code::Funds)),
+            (0, id0, Status::Rejected(Code::Funds)),
+            (1, id1, OK)
+        ]
     );
     assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (90, -80));
-    assert!(
-        t.s.orders_of(2).is_empty(),
-        "account 2's ask, cancelled by its own trigger"
-    );
     assert!(t.s.triggers_of(0).is_empty() && t.s.triggers_of(2).is_empty());
     t.check_replay();
 }
@@ -1975,5 +1975,156 @@ fn cancelling_a_queued_twap_child_does_not_strand_the_twap() {
     }
     assert_eq!(t.s.position(0, PERP).0, 30);
     assert!(t.s.twaps_of(0).is_empty());
+    t.check_replay();
+}
+
+/// The triggers fired in the last block, by ID.
+fn fired(t: &T) -> Vec<u64> {
+    last_effects(t, |e| matches!(e, Effect::TriggerFired { .. }))
+        .iter()
+        .map(|e| match *e {
+            Effect::TriggerFired { trigger, .. } => trigger,
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// The per-block cap, at 2: a fall to 900 reaches five stops. Two run at
+/// once, and the rest have fired all the same: they run two at a time in the
+/// order the mark reached them, though it's back at 1,000. Until they've
+/// run, a new stop inside that range is refused; one below it isn't, and
+/// doesn't fire.
+#[test]
+fn stops_past_the_cap_run_in_later_blocks_in_order() {
+    let mut t = T::new();
+    let cap = t.admin(AdminAction::ScheduledCap(2));
+    let too_low = t.admin(AdminAction::ScheduledCap(1));
+    assert_eq!(t.block(vec![cap, too_low]), [OK, Status::Rejected(Code::Invalid)]);
+    t.admin -= 1; // The refused action didn't use its sequence number.
+    let mut ids = BTreeMap::new();
+    let mut inputs = Vec::new();
+    for at in [920, 960, 940, 980, 950] {
+        ids.insert(at, t.next_nonce(0));
+        let stop = trigger(TriggerDirection::Below, at, Side::Ask, 800, 1);
+        inputs.push(t.op(0, AccountOpBody::PlaceTrigger(stop)));
+    }
+    assert_eq!(t.block(inputs), [OK; 5]);
+    assert_eq!(t.block(vec![oracle(PERP, 900)]), [OK]);
+    assert_eq!(fired(&t), [ids[&980], ids[&960]]);
+    // Back up: what's left still runs. 930 is inside the range being worked
+    // through; 890 is past it.
+    let inside = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 930, Side::Ask, 800, 1)),
+    );
+    let past = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 890, Side::Ask, 800, 1)),
+    );
+    assert_eq!(
+        t.block(vec![oracle(PERP, 1_000), inside, past]),
+        [OK, Status::Rejected(Code::Trigger), OK]
+    );
+    assert_eq!(fired(&t), [ids[&950], ids[&940]]);
+    t.block(vec![]);
+    assert_eq!(fired(&t), [ids[&920]]);
+    // All run: the range is open again, and only the stop at 890 rests.
+    let again = t.op(
+        0,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 930, Side::Ask, 800, 1)),
+    );
+    assert_eq!(t.block(vec![again]), [OK]);
+    assert!(fired(&t).is_empty());
+    assert_eq!(t.s.triggers_of(0).len(), 2);
+    t.check_replay();
+}
+
+/// TWAPs run first in a block but get at most half the cap: three due every
+/// block, at a cap of 2, run one child a block in turn, and a stop still
+/// fires in the block the mark reaches it.
+#[test]
+fn twaps_take_at_most_half_the_cap() {
+    let mut t = T::new();
+    let cap = t.admin(AdminAction::ScheduledCap(2));
+    let ask = post(&mut t, 1, Side::Ask, 1_000, 50);
+    assert_eq!(t.block(vec![cap, ask]), [OK, OK]);
+    let mut twaps = Vec::new();
+    let mut inputs = Vec::new();
+    for _ in 0..3 {
+        twaps.push(t.next_nonce(0));
+        inputs.push(t.op(0, AccountOpBody::PlaceTwap(twap(Side::Bid, 2, 2, 1))));
+    }
+    let stop = t.next_nonce(2);
+    inputs.push(t.op(
+        2,
+        AccountOpBody::PlaceTrigger(trigger(TriggerDirection::Below, 990, Side::Ask, 900, 1)),
+    ));
+    assert_eq!(t.block(inputs), [OK; 4]);
+    let mut ran = Vec::new();
+    for i in 0..6 {
+        t.block(if i == 1 { vec![oracle(PERP, 985)] } else { vec![] });
+        let slices: Vec<u64> = last_effects(&t, |e| matches!(e, Effect::TwapSlice { .. }))
+            .iter()
+            .map(|e| match *e {
+                Effect::TwapSlice { twap, .. } => twap,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(slices.len(), 1, "one child a block");
+        ran.extend(slices);
+        assert_eq!(fired(&t), if i == 1 { vec![stop] } else { vec![] });
+    }
+    // Longest overdue first, so each gets its turn.
+    let [a, b, c] = twaps[..] else { unreachable!() };
+    assert_eq!(ran[..3], [a, b, c]);
+    let mut last = ran[3..].to_vec();
+    last.sort_unstable();
+    assert_eq!(last, [a, b, c]);
+    assert!(t.s.twaps_of(0).is_empty());
+    assert_eq!(t.s.position(0, PERP).0, 6);
+    t.check_replay();
+}
+
+/// What the book would refuse is refused on arrival, not queued: no lots,
+/// no price, or either out of range, in a perp or a spot market.
+#[test]
+fn malformed_orders_are_refused_before_the_speed_bump() {
+    let mut t = T::new();
+    let bumps = [PERP, SPOT].map(|market| t.admin(AdminAction::SpeedBump { market, blocks: 2 }));
+    assert_eq!(t.block(bumps.to_vec()), [OK, OK]);
+    for market in [PERP, SPOT] {
+        for (price, qty) in [(1_000, 0), (0, 10), (u64::MAX, 1), (1, u64::MAX)] {
+            for side in [Side::Bid, Side::Ask] {
+                let order = t.place(0, market, side, OrderKind::Ioc, price, qty);
+                assert_eq!(t.block(vec![order]), [Status::Rejected(Code::Book)], "{price} × {qty}");
+            }
+        }
+    }
+    assert!(t.s.queued_of(0).is_empty());
+    t.check_replay();
+}
+
+/// A reduce-only order larger than the position is clipped when it's queued
+/// too, so it reserves nothing beyond the position: a stop to sell 200
+/// closes a long of 90 whose owner couldn't margin a short of 110.
+#[test]
+fn a_queued_reduce_only_order_reserves_only_the_position() {
+    let mut t = T::new();
+    long_90(&mut t);
+    let bump = t.admin(AdminAction::SpeedBump {
+        market: PERP,
+        blocks: 2,
+    });
+    let mut stop = trigger(TriggerDirection::Below, 950, Side::Ask, 900, 200);
+    stop.side_kind = stop.side_kind.reduce_only();
+    let stop = t.op(0, AccountOpBody::PlaceTrigger(stop));
+    let bid = post(&mut t, 1, Side::Bid, 940, 90);
+    assert_eq!(t.block(vec![bump, stop, bid]), [OK; 3]);
+    assert_eq!(t.block(vec![oracle(PERP, 945)]), [OK]);
+    assert_eq!(last_effects(&t, |e| matches!(e, Effect::TriggerFired { .. })).len(), 1);
+    assert_eq!(t.s.queued_of(0).iter().map(|q| q.2).collect::<Vec<_>>(), [90]);
+    t.block(vec![]);
+    t.block(vec![]);
+    assert_eq!((t.s.position(0, PERP).0, t.s.position(1, PERP).0), (0, 0));
     t.check_replay();
 }

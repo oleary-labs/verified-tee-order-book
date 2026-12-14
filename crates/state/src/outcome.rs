@@ -329,6 +329,9 @@ pub enum Effect {
         market: MarketId,
         blocks: u8,
     },
+    ScheduledCapSet {
+        cap: u32,
+    },
 }
 
 /// The outcome of one input, or (with `index == u32::MAX`) of block-level

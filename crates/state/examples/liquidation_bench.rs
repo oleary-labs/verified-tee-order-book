@@ -771,11 +771,12 @@ fn funding() {
 // 7-9. Order features (P5)
 
 /// Accounts with ample USDC in one perp, and one huge ask from account 0 at
-/// `MID + 100`. No positions yet.
+/// `MID + 100`. No positions yet, and no cap on triggers and TWAP children.
 fn funded(accounts: u32) -> Bench {
     let mut t = Bench::genesis(accounts, 1);
     let mut g: Vec<Input> = (0..accounts).map(|a| t.deposit(a, USDC, 1 << 40)).collect();
     g.push(t.place(0, 0, Side::Ask, OrderKind::PostOnly, MID + 100, 1 << 24));
+    g.push(t.admin(AdminAction::ScheduledCap(u32::MAX)));
     t.feed(g);
     t
 }
@@ -866,6 +867,31 @@ fn triggers() {
             queue * MS,
             run * MS
         );
+    }
+}
+
+/// The same crossings under the default cap: the costliest block, and how
+/// many it takes to run them all.
+fn capped() {
+    println!("   At the default cap ({}):", state::DEFAULT_SCHEDULED_CAP);
+    println!(
+        "   {:>9} {:>14} {:>14} {:>8}",
+        "crossed", "first block ms", "worst block ms", "blocks"
+    );
+    for near in [10_000u32, 100_000, 400_000] {
+        let mut t = with_triggers(100_000, near);
+        let cap = t.admin(AdminAction::ScheduledCap(state::DEFAULT_SCHEDULED_CAP));
+        t.block(vec![cap]);
+        let (mut left, mut ms) = (near as usize, Vec::new());
+        while left > 0 {
+            let q = t.quote(0, if ms.is_empty() { MID + 1 } else { MID });
+            let (secs, _, n) = t.timed(vec![q], |e| matches!(e, Effect::TriggerFired { .. }));
+            assert_eq!(n, left.min(state::DEFAULT_SCHEDULED_CAP as usize));
+            left -= n;
+            ms.push(secs * MS);
+        }
+        let worst = ms.iter().copied().fold(0.0, f64::max);
+        println!("   {near:>9} {:>14.1} {worst:>14.1} {:>8}", ms[0], ms.len());
     }
 }
 
@@ -1030,6 +1056,7 @@ fn main() {
     }
     if run("triggers") {
         triggers();
+        capped();
     }
     if run("twaps") {
         twaps();
