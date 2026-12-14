@@ -55,16 +55,20 @@ struct Run {
     /// across the perps.
     depth: f64,
     restore: Option<Restore>,
+    /// The last block's state root: the same on every machine, and at every
+    /// thread count.
+    root: String,
 }
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-fn run(w: &PerpsWorkload, block_ms: u64, restore_threads: Option<usize>) -> Result<Run> {
+fn run(w: &PerpsWorkload, block_ms: u64, walk_threads: usize, restore_threads: Option<usize>) -> Result<Run> {
     let cfg = &w.config;
     let blinding = || Blinding::new([7; 32]);
     let mut state = State::new();
+    state.set_walk_threads(walk_threads);
     let mut committer: Committer = Committer::new(blinding());
     let mut image = restore_threads.map(|_| Image::new());
     let mut out_run = Run {
@@ -74,6 +78,7 @@ fn run(w: &PerpsWorkload, block_ms: u64, restore_threads: Option<usize>) -> Resu
         holders: 0,
         depth: 0.0,
         restore: None,
+        root: String::new(),
     };
     let started = Instant::now();
     let mut blocks = Blocks::new(w, block_ms, vec![]);
@@ -142,6 +147,9 @@ fn run(w: &PerpsWorkload, block_ms: u64, restore_threads: Option<usize>) -> Resu
         row.liquidatable = hit.len();
         out_run.rows.push(row);
     }
+    if let Some(root) = &root {
+        out_run.root = workload::log::hex(&root.state_root);
+    }
     if let (Some(threads), Some(image), Some(root)) = (restore_threads, image, root) {
         let image = image.to_state_image();
         // The original goes first: a restoring machine doesn't hold both.
@@ -195,6 +203,8 @@ type Column<'a> = &'a dyn Fn(&Row) -> f64;
 pub struct Options {
     pub block_ms: u64,
     pub runs: usize,
+    /// Threads for the liquidation pass's walks over every account.
+    pub walk_threads: usize,
     /// Restore from a snapshot at the end, on this many threads.
     pub restore: Option<usize>,
     /// Print every block.
@@ -204,7 +214,7 @@ pub struct Options {
 pub fn bench(cfg: &PerpsConfig, o: &Options) -> Result<()> {
     let w = generate_perps(cfg)?;
     let mut runs = (0..o.runs.max(1))
-        .map(|i| run(&w, o.block_ms, o.restore.filter(|_| i == 0)))
+        .map(|i| run(&w, o.block_ms, o.walk_threads, o.restore.filter(|_| i == 0)))
         .collect::<Result<Vec<_>>>()?;
     let mut rows = runs[0].rows.clone();
     for (i, r) in rows.iter_mut().enumerate() {
@@ -219,7 +229,7 @@ pub fn bench(cfg: &PerpsConfig, o: &Options) -> Result<()> {
     }
 
     println!(
-        "== {}: {} accounts, {} holding {} positions, {} perps, {} sources, {}/s, {} ms blocks, {} runs (setup {:.1} s)",
+        "== {}: {} accounts, {} holding {} positions, {} perps, {} sources, {}/s, {} ms blocks, {} walk threads, {} runs (setup {:.1} s)",
         cfg.profile,
         cfg.accounts,
         first.holders,
@@ -228,6 +238,7 @@ pub fn bench(cfg: &PerpsConfig, o: &Options) -> Result<()> {
         cfg.params.sources,
         cfg.rate_per_sec,
         o.block_ms,
+        o.walk_threads,
         o.runs.max(1),
         first.setup_secs
     );
@@ -301,6 +312,7 @@ pub fn bench(cfg: &PerpsConfig, o: &Options) -> Result<()> {
             );
         }
     }
+    println!("   final state root {}", first.root);
     if let Some(r) = first.restore {
         println!("   restore: {} leaves in {:.2} s", r.leaves, r.secs);
     }

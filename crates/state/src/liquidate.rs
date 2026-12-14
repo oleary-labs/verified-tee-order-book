@@ -34,10 +34,15 @@
 //!   account is found.
 //!
 //! Every account's outcome is recorded: its closing orders, or why it waits.
+//!
+//! The two walks over every account, the scan and the ADL scores, run on
+//! several threads. They only read, and their parts are joined in account
+//! order, so the thread count changes nothing but the time.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use book::{Event, NewOrder, OrderRef};
 use types::order::{OrderId, OrderKind, Side, Stp};
@@ -55,6 +60,31 @@ pub const INSURANCE_ACCOUNT: AccountId = AccountId::MAX - 1;
 pub const DEFAULT_LIQUIDATION_CAP: u32 = 4_096;
 const BPS: u128 = 10_000;
 
+/// How the walks over every account are run. None of it is state: replicas
+/// may differ in it and still agree.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Walks {
+    pub threads: usize,
+    /// With fewer accounts than this, one thread is faster.
+    pub min_accounts: usize,
+    /// ADL queue entries sorted at a time.
+    pub adl_batch: usize,
+}
+
+impl Default for Walks {
+    fn default() -> Self {
+        Walks {
+            threads: 4,
+            min_accounts: 10_000,
+            adl_batch: 4_096,
+        }
+    }
+}
+
+/// Parts per thread. Accounts hold different numbers of positions and cores
+/// differ in speed, so threads take small parts as they go.
+const PARTS_PER_THREAD: usize = 8;
+
 /// The block's remaining liquidation work.
 struct Budget {
     left: u32,
@@ -68,13 +98,48 @@ type Scores = BTreeMap<(MarketId, bool), Vec<(u128, AccountId)>>;
 
 /// The pass's ADL queues, per market and side held (long = `true`). The
 /// first time the pass needs one, every position in every market is scored
-/// in one walk; each queue is sorted the first time it's used. A queue
-/// that runs out is rebuilt from the positions as they are then.
+/// in one walk. A queue that runs out is rebuilt from the positions as they
+/// are then.
 #[derive(Default)]
 struct AdlQueues {
-    /// Scores not yet sorted into a queue: `None` until the first walk.
-    scored: Option<Scores>,
-    queues: BTreeMap<(MarketId, bool), VecDeque<AccountId>>,
+    /// Scores not yet made into a queue, in the walk's parts: `None` until
+    /// the first walk.
+    scored: Option<Vec<Scores>>,
+    queues: BTreeMap<(MarketId, bool), AdlQueue>,
+}
+
+/// One queue: highest score first, then lowest account. A block takes a few
+/// thousand entries of what may be millions, so they're sorted a batch at a
+/// time.
+#[derive(Default)]
+struct AdlQueue {
+    next: VecDeque<AccountId>,
+    /// Everything after `next`, unsorted.
+    rest: Vec<(u128, AccountId)>,
+}
+
+impl AdlQueue {
+    fn new(scores: Vec<(u128, AccountId)>, batch: usize) -> Self {
+        let mut q = AdlQueue {
+            next: VecDeque::new(),
+            rest: scores,
+        };
+        q.refill(batch);
+        q
+    }
+
+    /// Moves the best `batch` of the rest into `next`, in order.
+    fn refill(&mut self, batch: usize) {
+        // Best last, so taking them off doesn't move the others.
+        let worst_first = |x: &(u128, AccountId), y: &(u128, AccountId)| x.0.cmp(&y.0).then(y.1.cmp(&x.1));
+        let from = self.rest.len().saturating_sub(batch.max(1));
+        if from > 0 {
+            self.rest.select_nth_unstable_by(from, worst_first);
+        }
+        let mut best = self.rest.split_off(from);
+        best.sort_unstable_by(worst_first);
+        self.next.extend(best.into_iter().rev().map(|(_, a)| a));
+    }
 }
 
 /// A closing order to place.
@@ -105,7 +170,7 @@ impl State {
             adl: AdlQueues::default(),
         };
         let mut seen: BTreeSet<AccountId> = BTreeSet::new();
-        let mut queue = ranked(self.below_maintenance(0..=AccountId::MAX));
+        let mut queue = ranked(self.walk_parts(|accounts| self.below_maintenance(accounts)).concat());
         while !queue.is_empty() {
             let mut touched = BTreeSet::new();
             for (i, &account) in queue.iter().enumerate() {
@@ -127,10 +192,51 @@ impl State {
         }
     }
 
+    /// Runs `walk` over every account, split into ranges over the threads.
+    /// The results come back in account order, whatever ran where.
+    fn walk_parts<T: Send>(&self, walk: impl Fn(RangeInclusive<AccountId>) -> T + Sync) -> Vec<T> {
+        let accounts = self.accounts.len();
+        let threads = self.walks.threads;
+        if threads <= 1 || accounts < self.walks.min_accounts.max(1) {
+            return vec![walk(0..=AccountId::MAX)];
+        }
+        let parts = (threads * PARTS_PER_THREAD).min(accounts);
+        let start = |i: usize| (i * accounts / parts) as AccountId;
+        // The last part takes in the reserved accounts at the top.
+        let range = |i: usize| {
+            let end = if i + 1 == parts {
+                AccountId::MAX
+            } else {
+                start(i + 1) - 1
+            };
+            start(i)..=end
+        };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                if i >= parts {
+                    return done;
+                }
+                done.push((i, walk(range(i))));
+            }
+        };
+        let mut done = std::thread::scope(|s| {
+            let others: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
+            let mut done = work();
+            for t in others {
+                done.extend(t.join().expect("walk thread"));
+            }
+            done
+        });
+        done.sort_unstable_by_key(|&(i, _)| i);
+        done.into_iter().map(|(_, t)| t).collect()
+    }
+
     /// Every account below maintenance, with its margin. The accounts that
     /// can be are those with a position or a debt (without either, equity
-    /// is collateral and nothing is required). Only reads, so disjoint
-    /// ranges of accounts could be scanned in parallel.
+    /// is collateral and nothing is required).
     pub(crate) fn below_maintenance(&self, accounts: RangeInclusive<AccountId>) -> Vec<(Margin, AccountId)> {
         let mut out = Vec::new();
         self.walk_margins(accounts, |account, m, in_debt, slots| {
@@ -584,7 +690,7 @@ impl State {
         let key = (market, !long);
         let mut left = s.size.unsigned_abs();
         while left > 0 {
-            let queue = self.adl_queue(queues, key);
+            let queue = &mut self.adl_queue(queues, key).next;
             let other = *queue
                 .front()
                 .expect("open interest balances, so the other side covers it");
@@ -627,19 +733,29 @@ impl State {
         }
     }
 
-    /// The ADL queue for `key`, sorted from the scores the first time it's
-    /// used, or rebuilt if it has run out.
-    fn adl_queue<'q>(&self, q: &'q mut AdlQueues, key: (MarketId, bool)) -> &'q mut VecDeque<AccountId> {
-        if q.queues.get(&key).is_none_or(|v| v.is_empty()) {
-            let scored = q.scored.get_or_insert_with(|| self.adl_scores(None));
-            let mut v = match scored.remove(&key) {
-                Some(v) => v,
-                None => self.adl_scores(Some(key)).remove(&key).unwrap_or_default(),
-            };
-            v.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
-            q.queues.insert(key, v.into_iter().map(|(_, a)| a).collect());
+    /// The ADL queue for `key`, with its next entry in `next`: made from the
+    /// scores the first time it's used, or rebuilt if it has run out.
+    fn adl_queue<'q>(&self, q: &'q mut AdlQueues, key: (MarketId, bool)) -> &'q mut AdlQueue {
+        let batch = self.walks.adl_batch;
+        let queue = q.queues.entry(key).or_default();
+        if queue.next.is_empty() {
+            queue.refill(batch);
         }
-        q.queues.get_mut(&key).expect("just built")
+        if queue.next.is_empty() {
+            let scored = q
+                .scored
+                .get_or_insert_with(|| self.walk_parts(|accounts| self.adl_scores(accounts, None)));
+            let of_key = |parts: &mut Vec<Scores>| -> Vec<(u128, AccountId)> {
+                let parts: Vec<_> = parts.iter_mut().filter_map(|p| p.remove(&key)).collect();
+                parts.concat()
+            };
+            let mut scores = of_key(scored);
+            if scores.is_empty() {
+                scores = of_key(&mut self.walk_parts(|accounts| self.adl_scores(accounts, Some(key))));
+            }
+            *queue = AdlQueue::new(scores, batch);
+        }
+        queue
     }
 
     /// Every open position's ADL score, per market and side held (only
@@ -647,16 +763,15 @@ impl State {
     /// × effective leverage (notional over account equity). A queue takes
     /// the highest first, then the lowest account ID. Both factors are in
     /// bps and saturate; an account at or below zero equity counts as
-    /// infinitely leveraged. One walk of every account, run only when ADL
-    /// triggers.
-    fn adl_scores(&self, only: Option<(MarketId, bool)>) -> Scores {
+    /// infinitely leveraged. Run only when ADL triggers.
+    fn adl_scores(&self, accounts: RangeInclusive<AccountId>, only: Option<(MarketId, bool)>) -> Scores {
         let per_lot: BTreeMap<MarketId, u128> = self
             .markets
             .iter()
             .map(|(&id, mk)| (id, mk.mark().unwrap_or(0) as u128 * mk.config.tick_size as u128))
             .collect();
         let mut out: Scores = BTreeMap::new();
-        self.walk_margins(0..=AccountId::MAX, |a, m, _, slots| {
+        self.walk_margins(accounts, |a, m, _, slots| {
             for &(market, s) in slots {
                 let key = (market, s.size > 0);
                 if s.size == 0 || only.is_some_and(|k| k != key) {

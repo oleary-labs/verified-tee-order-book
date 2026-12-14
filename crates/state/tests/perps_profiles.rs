@@ -318,6 +318,21 @@ fn run(cfg: &PerpsConfig) -> Stats {
         log.push((block, out, root));
     }
 
+    // However the walks are split, and however small the batches ADL's
+    // queues are sorted in, the outputs are the same.
+    for (threads, adl_batch) in [(1, 1), (2, 3), (3, 1), (7, 64)] {
+        let mut split = State::new();
+        split.force_walks(threads, adl_batch);
+        for (block, out, _) in &log {
+            assert_eq!(
+                &split.apply(block).unwrap(),
+                out,
+                "{threads} threads, batches of {adl_batch}, height {}",
+                block.height
+            );
+        }
+    }
+
     let mut fresh = State::new();
     let mut image = Image::new();
     for (i, (block, out, root)) in log.iter().enumerate() {

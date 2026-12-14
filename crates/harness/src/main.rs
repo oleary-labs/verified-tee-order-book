@@ -139,6 +139,9 @@ enum Cmd {
         /// Replays of the whole workload; each block reports its medians.
         #[arg(long, default_value_t = 3)]
         runs: usize,
+        /// Threads for the liquidation pass's walks over every account.
+        #[arg(long, default_value_t = 4)]
+        walk_threads: usize,
         /// Also time a snapshot restore, on this many threads.
         #[arg(long)]
         restore: Option<usize>,
@@ -501,12 +504,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
             perps,
             block_ms,
             runs,
+            walk_threads,
             restore,
             blocks,
         } => {
             let o = perpsbench::Options {
                 block_ms,
                 runs,
+                walk_threads,
                 restore,
                 blocks,
             };

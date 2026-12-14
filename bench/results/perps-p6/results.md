@@ -1,19 +1,19 @@
 # Perps P6 results: workloads, scaling sweeps and the decision
 
-Dec 2026. In progress: steps 1 to 3 are done; step 4 is proposed, not built. Plan: [perps plan, chunk P6](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p6-workloads-scaling-sweeps-and-the-decision), where the nine decisions are recorded.
+Dec 2026. In progress: steps 1 to 4 are done; step 5, the TDX run and the decision, is next. Plan: [perps plan, chunk P6](../../../docs/verified-tee-order-book-perps-plan.md#chunk-p6-workloads-scaling-sweeps-and-the-decision), where the nine decisions are recorded.
 
 **In short** (Apple M4, 1M accounts, 3M positions, 200 ms blocks; not TDX):
-- **Every profile misses the 100 ms worst-block budget,** from 101 ms (`mark-storm`) to 434 ms (`perfect-storm`). Realistic flow takes 86–113 ms in a typical block.
-- **The liquidation scan is what saturates first.** It takes 75–109 ms a block at 3M positions with nobody to liquidate. Order processing isn't the problem: 660,000–990,000 inputs/s, against a budget of 250,000.
-- **Shock blocks walk every account twice:** once to scan, and again to rank positions for ADL. The liquidations and deleveraging themselves take about 20 ms.
-- **Above roughly 200,000 arrivals/s, orders become the larger cost.**
+- **Realistic flow now takes about 32 ms a block,** against a 100 ms budget for the worst block. Before step 4 it took 86–113 ms, and every profile missed.
+- **What changed:** the liquidation scan and the ADL ranking, which walk every account, run on four threads. The results are identical at every thread count.
+- **Four of nine profiles still miss:** one market falling 10% (123 ms), all markets falling (135 ms), a 70,000-input burst (132 ms), and everything at once (273 ms).
+- **Orders are now the limit in ordinary blocks.** They run at 700,000–930,000 inputs/s, against a budget of 250,000. At 1M accounts, about 145,000 arrivals/s would fit the 100 ms budget.
 
 | Step | What | Status |
 | --- | --- | --- |
 | 1 | Generator, leverage model, realistic mixed profile, profile files | **Done** |
 | 2 | Stress profiles and correctness gates | **Done** |
 | 3 | Stage timing, bench command, local sweeps | **Done** |
-| 4 | Any remedy the sweeps call for | Proposed below |
+| 4 | Any remedy the sweeps call for | **Done** |
 | 5 | TDX run, decision, write-up | |
 
 ## What step 1 built
@@ -65,6 +65,8 @@ Dec 2026. In progress: steps 1 to 3 are done; step 4 is proposed, not built. Pla
 **Not covered by these gates:** withdrawals, and TWAPs cancelled by their owner. The P1 and P5 tests still cover them.
 
 ## Step 3: the sweeps
+
+These are the numbers before step 4, which led to it.
 
 **Method.** `scripts/perps-sweep.sh` runs `vtob perps-bench`; the raw output is in [`m4/`](m4/). Each point replays the whole workload three times, and each block's times are its medians. 3 s of flow, 15 blocks. Maker depth grows with accounts (`maker_lots` = 20 × accounts), which keeps it at 3–8% of open interest as accounts grow. Machine: Apple M4, 32 GB, macOS 26.5.2, Rust 1.97.1, release profile with overflow checks. Other programs were running (load average 3–4).
 
@@ -151,21 +153,68 @@ About 30 ms for a million accounts, plus 21 ms per million positions.
 
 P3 reported its synthetic scan at 17 ns a position, 51 ms at 3M. The same bench now gives 21 ns and 64 ms. Funding, added in P4, explains about 7%; the rest wasn't investigated. The realistic state costs more again, at 75–109 ms.
 
-## Step 4: proposal
+## Step 4: both walks in parallel
 
-Estimates, from the timings above and the 3.2× that four threads gave P3's synthetic scan. Nothing here is built.
+**What was built** (`crates/state/src/liquidate.rs`):
 
-1. **Scan in parallel.** Split accounts into ranges, scan each on its own thread, and join the results in account order. The walk only reads, so the outcome doesn't depend on the number of threads. About 100 → 30 ms.
-2. **ADL ranking in parallel, keeping only the top of each queue.** Each thread keeps the best few thousand positions per market and side, and the merged list is sorted. If a queue runs out, it's rebuilt deeper from the same scores, so the order of deleveraging must come out exactly as now. About 190 → 35 ms.
-3. **Then rerun the gates and the sweep,** with a new gate that every thread count gives identical results.
+- **The scan and the ADL scores run on several threads.** Accounts are split into eight parts per thread, and threads take parts as they finish, since accounts hold different numbers of positions and cores differ in speed. The walks only read, and their parts are joined in account order. Everything that changes state stays on one thread.
+- **ADL queues are sorted 4,096 entries at a time.** The rest are kept unsorted and drawn on if a queue runs low, so the order is the same as sorting everything.
+- **Four threads by default** (`State::set_walk_threads`), and one below 10,000 accounts. The setting isn't part of the state, so replicas may differ in it.
 
-| Worst block | Now | Estimate after 1 and 2 |
+**How we know the results are unchanged:**
+
+| Check | Result |
+| --- | --- |
+| Every profile with 1, 2, 3 and 7 threads, and ADL batches of 1, 3 and 64 | **Pass**: every output of every block is the same (`state/tests/perps_profiles.rs`) |
+| `perfect-storm` at 1M accounts with 1, 3 and 8 threads | **Pass**: the same final state root |
+| Margin and liquidation model, 3M inputs | **Pass**. It has 12 accounts, so it checks the batched queues and not the threads. |
+| The sweep before and after | The same inputs, closes, ADL and deferrals in every row |
+| Planted bugs | Three of four caught: ties in the wrong order, leftover scores dropped, an account skipped between parts. The fourth, joining parts out of order, can't change the outcome: both users of the result sort it fully. |
+
+**Results.** The same sweep, four threads; raw output in [`m4-parallel/`](m4-parallel/).
+
+| Worst block, 1M accounts | Before | After | Within 100 ms |
+| --- | --- | --- | --- |
+| mark-storm | 101 ms | 30 ms | Yes |
+| realistic | 116 ms | 31 ms | Yes |
+| twap-heavy | 117 ms | 45 ms | Yes |
+| many-positions (8M positions) | 181 ms | 52 ms | Yes |
+| trigger-cluster | 126 ms | 54 ms | Yes |
+| price-shock | 327 ms | 123 ms | **No** |
+| funding-tick | 209 ms | 132 ms | **No** |
+| correlated-shock | 377 ms | 135 ms | **No** |
+| perfect-storm | 434 ms | 273 ms | **No** |
+
+In `perfect-storm` the first shock block takes 273 ms, and the four after it 137–148 ms.
+
+| Typical block, realistic flow | Before | After |
 | --- | --- | --- |
-| realistic | 116 ms | 45 ms |
-| many-positions (8M) | 181 ms | 65 ms |
-| funding-tick | 209 ms | 140 ms |
-| price-shock | 327 ms | 130 ms |
-| correlated-shock | 377 ms | 135 ms |
-| perfect-storm | 434 ms | 235 ms |
+| 10,000 accounts | 9 ms | 9 ms |
+| 100,000 accounts | 18 ms | 12 ms |
+| 300,000 accounts | 37 ms | 17 ms |
+| 1M accounts | 111 ms | 32 ms |
+| 1M accounts, 10M positions | 256 ms | 68 ms |
+| 1M accounts, 100,000 arrivals/s | 150 ms | 74 ms |
+| 1M accounts, 300,000 arrivals/s | 261 ms | 188 ms |
+| 1M accounts, 600,000 arrivals/s | 448 ms | 362 ms |
 
-Ordinary blocks would fit. Shock blocks would still miss by about a third, and blocks of 70,000 orders would still miss. Candidates after that, if wanted: keeping positions in a flat array rather than a B-tree, which would speed up the walk itself; a cap on inputs per block; or a higher budget for rare blocks.
+**By thread count,** worst `correlated-shock` block, single runs: 300 ms on one thread, 199 on two, 142–162 on four, 133 on eight. The M4 has four performance cores. One thread already beats the old 377 ms, because the queues no longer sort everything.
+
+**Tried and dropped:** looking markets up by direct index in the walks instead of in a tree. It was no faster (160 ms), so the walk's cost is probably reaching memory.
+
+### What's left in the blocks that miss
+
+| Worst block | Inputs | Triggers | Liquidation | Output | TWAPs |
+| --- | --- | --- | --- | --- | --- |
+| price-shock | 10 ms | 13 ms | 85 ms | 15 ms | 0 |
+| correlated-shock | 10 ms | 13 ms | 95 ms | 17 ms | 0 |
+| funding-tick | 90 ms | 0 | 20 ms | 22 ms | 0 |
+| perfect-storm | 96 ms | 10 ms | 115 ms | 42 ms | 10 ms |
+
+In a shock, the liquidation stage is about 24 ms of scan, 6 of ranking, 35 of ADL scoring, 9 of building queues and 20 of liquidating.
+
+**Options, none built:**
+1. **Score during the scan when ADL looks likely,** for example when the last block had some. One walk instead of two; about 20 ms off a shock block after the first. Results can't change, since a wrong guess only costs time.
+2. **Lower caps** on liquidations and fired triggers. Roughly 10–15 ms at half of each, but shocks then take longer to work through, and they already last for seconds.
+3. **A cap on inputs per block,** for bursts. At 700,000/s, 70,000 inputs can't fit in 100 ms with everything else.
+4. **Accept rare blocks over 100 ms.** The budget is half of a 200 ms block interval. Only the first block of `perfect-storm` is longer than the interval itself.

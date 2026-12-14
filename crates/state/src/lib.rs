@@ -268,6 +268,8 @@ pub struct State {
     liquidation_cap: u32,
     /// Fired triggers and TWAP children one block may run.
     scheduled_cap: u32,
+    /// How walks over every account are run; not part of the state.
+    walks: liquidate::Walks,
     /// Tests only: leave out the liquidation pass, to see the state it starts from.
     #[cfg(feature = "test-hooks")]
     skip_liquidation: bool,
@@ -327,6 +329,7 @@ impl State {
             net_deposits: BTreeMap::new(),
             liquidation_cap: DEFAULT_LIQUIDATION_CAP,
             scheduled_cap: DEFAULT_SCHEDULED_CAP,
+            walks: liquidate::Walks::default(),
             #[cfg(feature = "test-hooks")]
             skip_liquidation: false,
         }
@@ -434,6 +437,24 @@ impl State {
     /// Long lots in a perp market, which equal short lots.
     pub fn open_interest(&self, market: MarketId) -> Option<u64> {
         self.markets.get(&market)?.perp.as_ref().map(|p| p.open_interest)
+    }
+
+    /// Threads for the walks over every account in the liquidation pass
+    /// (default 4). Only speed depends on it, so replicas may differ. Not
+    /// part of the state: a restored one starts at the default.
+    pub fn set_walk_threads(&mut self, threads: usize) {
+        self.walks.threads = threads.max(1);
+    }
+
+    /// Tests only: split the walks however few accounts there are, and sort
+    /// the ADL queues `adl_batch` entries at a time.
+    #[cfg(feature = "test-hooks")]
+    pub fn force_walks(&mut self, threads: usize, adl_batch: usize) {
+        self.walks = liquidate::Walks {
+            threads,
+            min_accounts: 0,
+            adl_batch,
+        };
     }
 
     /// Tests only: whether `apply` leaves out the liquidation pass, so a test
